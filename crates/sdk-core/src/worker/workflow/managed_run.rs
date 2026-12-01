@@ -274,8 +274,7 @@ impl ManagedRun {
             }
             r
         };
-        self.streams
-            .dispatch(self.wfm.machines.drain_stream_requests());
+        self.dispatch_stream_calls();
 
         if activation.jobs.is_empty() {
             if self.wfm.machines.outstanding_local_work() > 0 {
@@ -814,6 +813,9 @@ impl ManagedRun {
             )));
         }
 
+        // A heartbeat, and a query answer while work is open, force the next task, so they stop no
+        // read.
+        let forces_next_task = completing_la_heartbeat || !data.query_responses.is_empty();
         let outcome = (|| {
             // Send commands from lang into the machines then check if the workflow run needs
             // another activation and mark it if so
@@ -833,16 +835,22 @@ impl ManagedRun {
             let mut new_local_acts = self.wfm.drain_queued_local_activities();
             self.stamp_dispatching_task(&mut new_local_acts);
             self.sink_la_requests(new_local_acts)?;
-            self.streams
-                .dispatch(self.wfm.machines.drain_stream_requests());
 
+            if !forces_next_task {
+                self.wfm.machines.prepare_stream_read_checks()?;
+            }
+            // A read of a task that completes now starts only if the completion lets it go on.
             if self.wfm.machines.outstanding_local_work() == 0 {
                 Ok(None)
             } else {
+                self.dispatch_stream_calls();
                 // A forced task for a call that waits on a Store in an outage would only add
                 // events. So the task fails at its heartbeat, and the server retries it.
-                if heartbeat_timeout_pending && let Some(outage) = self.streams.outage() {
-                    return Err(WFMachinesError::Stream(outage));
+                if heartbeat_timeout_pending {
+                    if let Some(outage) = self.streams.outage() {
+                        return Err(WFMachinesError::Stream(outage));
+                    }
+                    self.wfm.machines.check_stream_read_outage()?;
                 }
                 let wft_timeout: Duration = self
                     .wfm
@@ -946,13 +954,22 @@ impl ManagedRun {
             return self._check_more_activations();
         }
         self.wfm.notify_of_local_result(res)?;
-        self.streams
-            .dispatch(self.wfm.machines.drain_stream_requests());
+        self.dispatch_stream_calls();
         if self.activation.is_none() {
             self._check_more_activations()
         } else {
             Ok(None)
         }
+    }
+
+    fn stop_streams(&mut self) {
+        self.wfm.machines.stop_streams();
+        self.streams.cancel();
+    }
+
+    fn dispatch_stream_calls(&mut self) {
+        self.streams
+            .dispatch(self.wfm.machines.drain_stream_requests());
     }
 
     pub(super) fn heartbeat_timeout(&mut self) -> RunUpdateAct {
@@ -1049,11 +1066,6 @@ impl ManagedRun {
         (replaces_held_task || after_other_tasks)
             && (machines.has_unrecorded_stream_work()
                 || update.get_events().iter().any(is_stream_marker))
-    }
-
-    fn stop_streams(&mut self) {
-        self.wfm.machines.stop_streams();
-        self.streams.cancel();
     }
 
     /// Stops the Stream calls of the run, and evicts it. The run that replaces it processes `work`,
@@ -1390,7 +1402,7 @@ impl ManagedRun {
                 dbg_panic!("Attempted to report a successful completion for a broken evicted run");
                 (vec![], vec![], vec![])
             } else {
-                machines_wft_response.mark_open_stream_calls();
+                machines_wft_response.end_stream_calls_of_task(force_new_wft);
                 let mut commands: Vec<_> = machines_wft_response.commands().collect();
                 // The server already has the replayed task that lang's queued commands came from,
                 // so sending them again would repeat or contradict its history. Core pushes the
