@@ -24,9 +24,9 @@ use temporalio_common::protos::{
         history::v1::{History, history_event::Attributes},
         taskqueue::v1::TaskQueue,
         workflowservice::v1::{
-            PollWorkflowTaskQueueRequest, PollWorkflowTaskQueueResponse,
-            RespondWorkflowTaskCompletedRequest, RespondWorkflowTaskFailedRequest,
-            SignalWorkflowExecutionRequest,
+            GetWorkflowExecutionHistoryRequest, PollWorkflowTaskQueueRequest,
+            PollWorkflowTaskQueueResponse, RespondWorkflowTaskCompletedRequest,
+            RespondWorkflowTaskFailedRequest, SignalWorkflowExecutionRequest,
         },
     },
 };
@@ -155,6 +155,49 @@ fn drain(activation: &WorkflowActivation) -> Vec<Command> {
     commands
 }
 
+/// The Records of the Stream that a replay of a paged History reads.
+const PAGED_RECORDS: usize = 400;
+
+/// Returns the next commands of a Workflow that reads `s` one Record at a time, with a timer at
+/// each page that never fires in the test. The timer is a command, so each page has a Workflow
+/// Task and a batch of History of its own. At the last Record of the Stream, which the data of
+/// the Record tells, it starts timer 1, and it completes once timer 1 fires.
+fn drain_a_page_in_each_task(activation: &WorkflowActivation) -> Vec<Command> {
+    let last = (PAGED_RECORDS - 1).to_be_bytes().to_vec();
+    let mut commands = vec![];
+    for job in activation
+        .jobs
+        .iter()
+        .filter_map(|job| job.variant.as_ref())
+    {
+        match job {
+            Job::InitializeWorkflow(_) => commands.push(read(1, &[])),
+            Job::ResolveStreamRead(result) => {
+                let Some(resolve_stream_read::Status::Page(page)) = &result.status else {
+                    continue;
+                };
+                let ends = (page.records.iter())
+                    .any(|record| record.body.as_ref().is_some_and(|body| body.data == last));
+                let (seq, wait) = match ends {
+                    true => (1, 1),
+                    false => (1000 + result.seq, 3600),
+                };
+                let timer = StartTimer {
+                    seq,
+                    start_to_fire_timeout: Some(prost_dur!(from_secs(wait))),
+                };
+                commands.push(timer.into());
+                if !ends && let Some(last) = page.records.last() {
+                    commands.push(read(result.seq + 1, &last.offset));
+                }
+            }
+            Job::FireTimer(fired) if fired.seq == 1 => commands.push(complete()),
+            _ => {}
+        }
+    }
+    commands
+}
+
 /// Returns the entries of each read marker of `history`, and the event id of the marker.
 fn read_markers(history: &History) -> Vec<(i64, StreamReadMarkerData)> {
     (history.events.iter())
@@ -171,6 +214,92 @@ fn read_markers(history: &History) -> Vec<(i64, StreamReadMarkerData)> {
             _ => None,
         })
         .collect()
+}
+
+// A run that leaves the cache replays a long History, which the server pages, and reads the
+// Records of each read marker from the Store again.
+#[tokio::test]
+async fn a_replay_of_a_paged_history_gives_each_page_of_the_first_run() {
+    let (store, runtimes) = store(PAGED_RECORDS).await;
+    let mut starter = CoreWfStarter::new("a_replay_of_a_paged_history");
+    starter.workflow_options.task_timeout = Some(Duration::from_secs(30));
+    let of_worker = runtimes.clone();
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = of_worker.clone());
+    let core = starter.get_core_worker().await;
+    let run_id = starter.start_wf().await;
+    // The first run drains the Stream, and the run leaves the cache once timer 1 is out.
+    let (mut lives, mut evictions) = (vec![vec![]], vec![]);
+    let drive = async {
+        loop {
+            let activation = core.poll_workflow_activation().await.unwrap();
+            let run_id = activation.run_id.clone();
+            if let Some(Job::RemoveFromCache(evict)) =
+                activation.jobs.first().and_then(|job| job.variant.as_ref())
+            {
+                evictions.push(evict.message.clone());
+                lives.push(vec![]);
+                let evicted = WorkflowActivationCompletion::empty(run_id);
+                core.complete_workflow_activation(evicted).await.unwrap();
+                continue;
+            }
+            lives.last_mut().unwrap().push(jobs_of(&activation));
+            let commands = drain_a_page_in_each_task(&activation);
+            let starts_timer = commands
+                .iter()
+                .any(|command| matches!(command, Command::StartTimer(timer) if timer.seq == 1));
+            let ends = commands
+                .iter()
+                .any(|command| matches!(command, Command::CompleteWorkflowExecution(_)));
+            let completion = WorkflowActivationCompletion::from_cmds(run_id.clone(), commands);
+            core.complete_workflow_activation(completion).await.unwrap();
+            if ends {
+                return;
+            }
+            if starts_timer && evictions.is_empty() {
+                core.request_workflow_eviction(&run_id);
+            }
+        }
+    };
+    let finished = tokio::time::timeout(Duration::from_secs(120), drive)
+        .await
+        .is_ok();
+    let history = starter.get_history().await;
+    // The server gives the History in pages.
+    let mut client = starter.get_core_client().await;
+    let request = GetWorkflowExecutionHistoryRequest {
+        namespace: client.namespace(),
+        execution: Some(WorkflowExecution {
+            workflow_id: starter.get_wf_id().to_string(),
+            run_id,
+        }),
+        ..Default::default()
+    };
+    let first_page =
+        WorkflowService::get_workflow_execution_history(&mut client, tonic::Request::new(request))
+            .await
+            .unwrap()
+            .into_inner();
+    let first_page_events = first_page.history.map_or(0, |history| history.events.len());
+    assert!(
+        !first_page.next_page_token.is_empty(),
+        "The server gave all {} events in one page",
+        history.events.len()
+    );
+    let markers = read_markers(&history).len();
+    let first = lives[0].clone();
+    let replayed = lives.get(1).cloned().unwrap_or_default();
+    let fired = vec!["FireTimer".to_string()];
+    let label = format!(
+        "History has {} events in pages of {first_page_events}, and {markers} read markers. \
+         Evictions {evictions:?}. The first run had {} activations, and the replay {}. The Store \
+         got {} reads",
+        history.events.len(),
+        first.len(),
+        replayed.len(),
+        store.reads().len()
+    );
+    assert!(finished, "The Workflow didn't complete. {label}");
+    assert_eq!(replayed, [first, vec![fired]].concat(), "{label}");
 }
 
 // A read in the same completion as a command doesn't hold the task. With no later event for the
