@@ -396,7 +396,7 @@ where
 
 /// Returns the waits between the tries of a call, which double from `retry_initial_interval` up to
 /// `retry_max_interval`.
-fn retry_waits(settings: &StreamSettings) -> ExponentialBackoff {
+pub(super) fn retry_waits(settings: &StreamSettings) -> ExponentialBackoff {
     ExponentialBuilder::new()
         .with_min_delay(settings.retry_initial_interval)
         .with_factor(2.0)
@@ -408,7 +408,7 @@ fn retry_waits(settings: &StreamSettings) -> ExponentialBackoff {
 /// Returns the next wait of `waits`, made longer or shorter at random by up to
 /// [`RETRY_RANDOMIZATION`] of its length, so that the calls of many runs don't all try again at
 /// the same moment.
-fn next_wait(waits: &mut ExponentialBackoff) -> Duration {
+pub(super) fn next_wait(waits: &mut ExponentialBackoff) -> Duration {
     let wait = waits.next().unwrap_or_default();
     let jitter = 1.0 + RETRY_RANDOMIZATION * (2.0 * rand::random::<f64>() - 1.0);
     Duration::try_from_secs_f64(wait.as_secs_f64() * jitter).unwrap_or(wait)
@@ -507,7 +507,7 @@ fn failure<R: Copy + Into<StreamErrorReason>>(error: &StreamError<R>) -> Failure
 
 /// Cuts `text` on a character boundary to at most [`MAX_FAILURE_MESSAGE_BYTES`], with `...` at the
 /// end.
-fn cut(text: String) -> String {
+pub(super) fn cut(text: String) -> String {
     if text.len() <= MAX_FAILURE_MESSAGE_BYTES {
         return text;
     }
