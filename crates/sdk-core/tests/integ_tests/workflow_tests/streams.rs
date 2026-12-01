@@ -6,7 +6,7 @@ use temporalio_common::protos::{
     constants::STREAM_READ_MARKER_NAME,
     coresdk::{
         FromJsonPayloadExt,
-        external_data::StreamReadMarkerData,
+        external_data::{StreamReadMarkerData, stream_read_result},
         workflow_activation::{
             WorkflowActivation, resolve_stream_read, workflow_activation_job::Variant as Job,
         },
@@ -22,7 +22,10 @@ use temporalio_common::protos::{
         history::v1::{History, history_event::Attributes},
     },
 };
-use temporalio_sdk_core::{StreamRuntimes, prost_dur, test_help::stream_store::MemoryStore};
+use temporalio_sdk_core::{
+    StreamRuntimes, prost_dur,
+    test_help::stream_store::{MemoryStore, Op},
+};
 use temporalio_streams::{
     StreamRuntime, StreamStore,
     proto::{
@@ -110,6 +113,39 @@ fn jobs_of(activation: &WorkflowActivation) -> Vec<String> {
         .collect()
 }
 
+/// Returns the next commands of a Workflow that drains `s` one Record at a time. It starts timer 1
+/// once a read gives no Record or fails, and completes once the timer fires.
+fn drain(activation: &WorkflowActivation) -> Vec<Command> {
+    let mut commands = vec![];
+    for job in activation
+        .jobs
+        .iter()
+        .filter_map(|job| job.variant.as_ref())
+    {
+        match job {
+            Job::InitializeWorkflow(_) => commands.push(read(1, &[])),
+            Job::ResolveStreamRead(result) => {
+                if let Some(resolve_stream_read::Status::Page(page)) = &result.status
+                    && let Some(last) = page.records.last()
+                {
+                    commands.push(read(result.seq + 1, &last.offset));
+                } else {
+                    commands.push(
+                        StartTimer {
+                            seq: 1,
+                            start_to_fire_timeout: Some(prost_dur!(from_secs(1))),
+                        }
+                        .into(),
+                    );
+                }
+            }
+            Job::FireTimer(_) => commands.push(complete()),
+            _ => {}
+        }
+    }
+    commands
+}
+
 /// Returns the entries of each read marker of `history`, and the event id of the marker.
 fn read_markers(history: &History) -> Vec<(i64, StreamReadMarkerData)> {
     (history.events.iter())
@@ -190,6 +226,70 @@ async fn a_read_with_a_memo_upsert_in_the_first_task_gets_its_page() {
     );
 }
 
+// Workflow code drains a Stream one Record at a time. The runtime cut the first page while the
+// Store had more, and then the Store gives no answer. A read outage fails the task as an append
+// outage does, so Core must not make a new task with an empty marker at each read limit, and
+// History must keep no failure of the read.
+#[tokio::test]
+async fn a_read_outage_after_a_cut_page_fails_the_task_on_the_server() {
+    let (store, mut runtimes) = store(4).await;
+    runtimes.settings.read_time = Some(Duration::from_millis(250));
+    runtimes.settings.set_try_deadline(Duration::from_secs(2));
+    // The Store answers the first read only.
+    store.hold(Op::Read);
+    store.pass(Op::Read, 1);
+    let mut starter = CoreWfStarter::new("a_read_outage_after_a_cut_page");
+    let of_worker = runtimes.clone();
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = of_worker.clone());
+    let core = starter.get_core_worker().await;
+    starter.start_wf().await;
+    let mut seen = vec![];
+    let drive = async {
+        loop {
+            let activation = core.poll_workflow_activation().await.unwrap();
+            let run_id = activation.run_id.clone();
+            if activation.is_only_eviction() {
+                seen.push(vec!["eviction".to_string()]);
+                let evicted = WorkflowActivationCompletion::empty(run_id);
+                core.complete_workflow_activation(evicted).await.unwrap();
+                continue;
+            }
+            seen.push(jobs_of(&activation));
+            // The Workflow completes at a failed read in place of the timer.
+            let commands: Vec<Command> = (drain(&activation).into_iter())
+                .map(|command| match command {
+                    Command::StartTimer(_) => complete(),
+                    other => other,
+                })
+                .collect();
+            let ends = matches!(commands[..], [Command::CompleteWorkflowExecution(_)]);
+            let completion = WorkflowActivationCompletion::from_cmds(run_id, commands);
+            core.complete_workflow_activation(completion).await.unwrap();
+            if ends {
+                return;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(5), drive).await;
+    let history = starter.get_history().await;
+    let markers = read_markers(&history);
+    let empty = markers
+        .iter()
+        .filter(|(_, data)| data.reads.is_empty())
+        .count();
+    let recorded_failure = (markers.iter().flat_map(|(_, data)| &data.reads))
+        .any(|entry| matches!(entry.result, Some(stream_read_result::Result::Failure(_))));
+    let failed_tasks = (history.events.iter())
+        .filter(|event| event.event_type() == EventType::WorkflowTaskFailed)
+        .count();
+    let events: Vec<EventType> = history.events.iter().map(|e| e.event_type()).collect();
+    assert!(
+        empty == 0 && !recorded_failure && failed_tasks > 0,
+        "{empty} read markers with no entry, a read marker with a failure: {recorded_failure}, \
+         {failed_tasks} failed tasks. Activations {seen:?}, History {events:?}"
+    );
+}
+
 /// Returns the number of each type of event in `history`.
 fn count_of(history: &History, event_type: EventType) -> usize {
     (history.events.iter())
@@ -259,4 +359,71 @@ async fn a_read_of_an_idle_stream_makes_no_task_on_the_server() {
         "{label}"
     );
     assert_eq!(read_markers(&history), [], "{label}");
+}
+
+// Workflow code drains a Stream with no wait, and answers its last page after the read limit of
+// the task. The next read is a check, and its page with no Record ends the drain in the same task.
+#[tokio::test]
+async fn a_drain_that_crosses_the_read_limit_ends_in_its_task_on_the_server() {
+    let (store, mut runtimes) = store(2).await;
+    runtimes.settings.read_time = Some(Duration::from_millis(250));
+    let mut starter = CoreWfStarter::new("a_drain_that_crosses_the_read_limit");
+    let of_worker = runtimes.clone();
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = of_worker.clone());
+    let core = starter.get_core_worker().await;
+    starter.start_wf().await;
+    let mut seen = vec![];
+    let mut page_sizes = vec![];
+    let drive = async {
+        loop {
+            let activation = core.poll_workflow_activation().await.unwrap();
+            let run_id = activation.run_id.clone();
+            let jobs = jobs_of(&activation);
+            for job in &activation.jobs {
+                if let Some(Job::ResolveStreamRead(result)) = &job.variant {
+                    let Some(resolve_stream_read::Status::Page(page)) = &result.status else {
+                        panic!("The read failed. {result:?}");
+                    };
+                    page_sizes.push(page.records.len());
+                    if result.seq == 2 {
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                    }
+                }
+            }
+            seen.push(jobs);
+            // The Workflow completes at the page with no Record in place of the timer.
+            let commands: Vec<Command> = (drain(&activation).into_iter())
+                .map(|command| match command {
+                    Command::StartTimer(_) => complete(),
+                    other => other,
+                })
+                .collect();
+            let ends = matches!(commands[..], [Command::CompleteWorkflowExecution(_)]);
+            let completion = WorkflowActivationCompletion::from_cmds(run_id, commands);
+            core.complete_workflow_activation(completion).await.unwrap();
+            if ends {
+                return;
+            }
+        }
+    };
+    let finished = tokio::time::timeout(Duration::from_secs(20), drive)
+        .await
+        .is_ok();
+    let history = starter.get_history().await;
+    let events: Vec<EventType> = history.events.iter().map(|e| e.event_type()).collect();
+    let label = format!(
+        "activations {seen:?}, History {events:?}, {} reads of the Store",
+        store.reads().len()
+    );
+    assert!(finished, "{label}");
+    assert_eq!(page_sizes, [1, 1, 0], "{label}");
+    assert_eq!(
+        count_of(&history, EventType::WorkflowTaskCompleted),
+        1,
+        "{label}"
+    );
+    let entries: usize = (read_markers(&history).iter())
+        .map(|(_, data)| data.reads.len())
+        .sum();
+    assert_eq!(entries, 3, "{label}");
 }

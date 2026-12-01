@@ -3,10 +3,10 @@
 
 use super::{
     DEFAULT_PAGE_BYTES, DEFAULT_PAGE_RECORDS, MAX_STORE_NAME_BYTES, MarkerReads, StreamRuntimes,
-    TaskState, WorkflowTask,
+    StreamSettings, TaskState, WorkflowTask,
     manager::{Call, LastTry, Op, Outcome, ReadCall, Request, StreamResolution},
     marker::{PeekedMarker, append_job},
-    read::{ReadDone, read_job},
+    read::{After, ReadDone, read_job},
     replay::{ReplayError, needs_records, offset_text},
 };
 use crate::worker::workflow::{WFMachinesError, activation_order::ResultActivation};
@@ -104,6 +104,8 @@ struct Read {
     request: ReadRecordsRequest,
     /// How long the read waits for a Record, as its command asks.
     wait: Duration,
+    /// How long the call that runs asks the Store to wait, which the read limit can cut.
+    sent_wait: Duration,
     /// True once the read had a check in the task in hand. A read that its check parked doesn't
     /// start again in that task.
     checked: bool,
@@ -269,6 +271,10 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     queues: HashMap<(String, String), VecDeque<CallKey>>,
     last_append: u32,
     last_read: u32,
+    /// True once the task in hand passed its read limit, so its reads hold it no longer.
+    read_limit_passed: bool,
+    /// A read from the last delivered Record can skip the wait if the Store had another Record.
+    more_after: HashMap<(String, String), Vec<u8>>,
     /// The live calls whose result waits for an activation.
     done: BTreeSet<CallKey>,
     replay: ReplayResults,
@@ -305,6 +311,8 @@ impl WorkflowStreamState {
             queues: HashMap::new(),
             last_append: 0,
             last_read: 0,
+            read_limit_passed: false,
+            more_after: HashMap::new(),
             done: BTreeSet::new(),
             replay: ReplayResults::default(),
             marker: StreamAppendMarkerData::default(),
@@ -318,6 +326,9 @@ impl WorkflowStreamState {
     pub(crate) fn set_task(&mut self, state: TaskState) {
         if state == TaskState::NoTask {
             self.marked = false;
+        }
+        if !matches!(state, TaskState::Completing(_)) {
+            self.read_limit_passed = false;
         }
         if state.is_open() {
             for read in self.reads.values_mut() {
@@ -370,6 +381,8 @@ impl WorkflowStreamState {
         Ok(())
     }
 
+    /// Handles a read command. A live read starts at once, and its Store waits at most the time
+    /// that its task has left to its read limit.
     pub(crate) fn read(&mut self, command: ReadStream) -> Result<(), WFMachinesError> {
         if self.phase == Phase::Stopped {
             return Ok(());
@@ -415,6 +428,7 @@ impl WorkflowStreamState {
             stream,
             request,
             wait,
+            sent_wait: wait,
             checked: false,
             state: ReadState::Waiting,
         };
@@ -437,7 +451,7 @@ impl WorkflowStreamState {
         } = resolution;
         let (call, queue) = match outcome {
             // A read is in no queue.
-            Outcome::Read(result) => {
+            Outcome::Read(mut result) => {
                 let Some(read) = self.reads.get_mut(&seq) else {
                     return Ok(());
                 };
@@ -455,6 +469,9 @@ impl WorkflowStreamState {
                     read.state = ReadState::Waiting;
                     self.run_read(seq);
                     return Ok(());
+                }
+                if result.is_empty_page() && read.sent_wait < read.wait {
+                    result.set_wait_cut();
                 }
                 if check && result.is_empty_page() && !read.wait.is_zero() {
                     read.state = ReadState::Waiting;
@@ -668,7 +685,18 @@ impl WorkflowStreamState {
 
     /// Returns true while a call has no result in a marker, so the run needs another task.
     pub(crate) fn needs_next_task(&self) -> bool {
-        !self.appends.is_empty()
+        !self.appends.is_empty() || (self.reads.values()).any(|read| self.knows_more(read))
+    }
+
+    fn knows_more(&self, read: &Read) -> bool {
+        match &read.state {
+            ReadState::Done(done) => !done.records.is_empty(),
+            ReadState::Waiting | ReadState::Running(..) => {
+                (self.more_after.get(&key(&read.stream)))
+                    .is_some_and(|after| *after == read.request.after_offset)
+            }
+            ReadState::Replayed => false,
+        }
     }
 
     pub(crate) fn check_open_reads(&mut self) -> Result<(), WFMachinesError> {
@@ -728,7 +756,7 @@ impl WorkflowStreamState {
                 )
             })
             .count();
-        let reads_hold = !has_work_for_server;
+        let reads_hold = !has_work_for_server && !self.read_limit_passed;
         let reads = (self.reads.values())
             .filter(|read| match read.state {
                 ReadState::Running(_, _, check) => check || reads_hold,
@@ -736,6 +764,37 @@ impl WorkflowStreamState {
             })
             .count();
         appends + reads
+    }
+
+    pub(crate) fn is_live(&self) -> bool {
+        self.phase == Phase::Live
+    }
+
+    pub(crate) fn settings(&self) -> &StreamSettings {
+        &self.runtimes.settings
+    }
+
+    pub(crate) fn read_runs(&self) -> bool {
+        self.phase == Phase::Live
+            && self.task.is_open()
+            && (self.reads.values()).any(|read| matches!(read.state, ReadState::Running(..)))
+    }
+
+    /// Ends the task's reads that wait and have no answer, at its read limit. A read that waits to
+    /// try again after a failed try fails the task. From the limit on only a check holds the task,
+    /// and each later read of the task is a check.
+    pub(crate) fn read_limit(&mut self) -> Result<(), WFMachinesError> {
+        if self.phase != Phase::Live || !self.task.is_open() {
+            return Ok(());
+        }
+        self.check_read_outage()?;
+        self.read_limit_passed = true;
+        let mut reads: Vec<u32> = self.reads.keys().copied().collect();
+        reads.sort_unstable();
+        for seq in reads {
+            self.end_read(seq);
+        }
+        Ok(())
     }
 
     /// Returns the activation of the first result from History whose call Workflow code issued.
@@ -810,6 +869,23 @@ impl WorkflowStreamState {
         Some(marker)
     }
 
+    pub(crate) fn limit_read_waits(&mut self, max_wait: Duration) {
+        for request in &mut self.requests {
+            let Request::Run(Call {
+                seq,
+                op: Op::Read(call),
+                ..
+            }) = request
+            else {
+                continue;
+            };
+            call.wait = call.wait.min(max_wait);
+            if let Some(read) = self.reads.get_mut(seq) {
+                read.sent_wait = call.wait;
+            }
+        }
+    }
+
     pub(crate) fn take_requests(&mut self) -> Vec<Request> {
         mem::take(&mut self.requests)
     }
@@ -823,6 +899,8 @@ impl WorkflowStreamState {
         self.marker = StreamAppendMarkerData::default();
         self.read_marker = StreamReadMarkerData::default();
         self.marked = false;
+        self.read_limit_passed = false;
+        self.more_after.clear();
         self.requests.clear();
     }
 
@@ -869,7 +947,7 @@ impl WorkflowStreamState {
         if !matches!(read.state, ReadState::Waiting) || read.checked {
             return;
         }
-        self.start_read(seq, false);
+        self.start_read(seq, self.read_limit_passed);
     }
 
     fn start_read(&mut self, seq: u32, check: bool) {
@@ -877,6 +955,7 @@ impl WorkflowStreamState {
         let call_id = CALL_IDS.fetch_add(1, Ordering::Relaxed);
         let last_try = LastTry::default();
         read.state = ReadState::Running(call_id, last_try.clone(), check);
+        read.sent_wait = if check { Duration::ZERO } else { read.wait };
         read.checked |= check;
         let call = Call {
             call_id,
@@ -884,12 +963,31 @@ impl WorkflowStreamState {
             store: read.stream.store.clone(),
             op: Op::Read(ReadCall {
                 request: read.request.clone(),
-                wait: if check { Duration::ZERO } else { read.wait },
+                wait: read.sent_wait,
                 check,
                 last_try,
             }),
         };
         self.requests.push(Request::Run(call));
+    }
+
+    /// Ends read `seq` if it waits for a Record and has no answer, with a page with no Record. A
+    /// read that doesn't wait goes on, since only the Store can say that the Stream has no Record
+    /// after its offset.
+    fn end_read(&mut self, seq: u32) {
+        let Some(read) = self.reads.get_mut(&seq) else {
+            return;
+        };
+        let ReadState::Running(call_id, _, false) = read.state else {
+            return;
+        };
+        if read.sent_wait.is_zero() {
+            return;
+        }
+        stop_call(&mut self.requests, call_id);
+        let after_offset = read.request.after_offset.clone();
+        read.state = ReadState::Done(ReadDone::cut(&read.stream, seq, after_offset));
+        self.done.insert(CallKey::Read(seq));
     }
 
     /// Records a live result in the marker of the activation at `activation`, and returns its
@@ -922,6 +1020,16 @@ impl WorkflowStreamState {
                     activation_index: activation,
                     ..done.entry
                 };
+                let stream = key(&read.stream);
+                match (done.after, done.records.last()) {
+                    (After::More, Some(last)) => {
+                        self.more_after.insert(stream, last.offset.clone());
+                    }
+                    (After::AsBefore, _) => {}
+                    _ => {
+                        self.more_after.remove(&stream);
+                    }
+                }
                 let job = read_job(&entry, done.records).into();
                 self.read_marker.reads.push(entry);
                 job
