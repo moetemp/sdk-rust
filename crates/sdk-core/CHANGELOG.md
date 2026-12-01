@@ -45,6 +45,8 @@ relevant information.
   task queue and how many workflow, activity, and local activity slots were still held.
 
 ### Fixed
+* Local Activities report schedule-to-close timeouts before dispatch and during local backoff.
+  Expired queued attempts do not start.
 * Replayed Local Activity timeouts now report an Activity failure with the timeout as its cause,
   matching live execution.
 
