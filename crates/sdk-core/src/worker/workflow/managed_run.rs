@@ -1331,6 +1331,7 @@ impl ManagedRun {
                 dbg_panic!("Attempted to report a successful completion for a broken evicted run");
                 (vec![], vec![])
             } else {
+                machines_wft_response.mark_open_stream_calls();
                 let mut commands: Vec<_> = machines_wft_response.commands().collect();
                 if let Some(marker) = machines_wft_response.take_local_activity_origins() {
                     commands.insert(0, marker);
