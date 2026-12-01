@@ -62,6 +62,10 @@ relevant information.
 * Calling into a worker after its shutdown has been finalized, such as completing or heartbeating an
   activity that finishes late, now returns an error instead of aborting the process.
 
+* Workflow slot reservations share the cache limit, including waits for a custom slot supplier.
+* Shutdown drains accepted tasks and History fetches after Workflow polling has started.
+* Workers can use large cache limits without allocating entries up front.
+
 ## [0.12.0] - 2026-11-23
 
 ### Added

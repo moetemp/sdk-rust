@@ -111,7 +111,6 @@ use temporalio_common::{
     worker::WorkerTaskTypes,
 };
 use tokio::sync::{mpsc::unbounded_channel, watch};
-use tokio_stream::wrappers::UnboundedReceiverStream;
 use tokio_util::sync::CancellationToken;
 use tracing::Subscriber;
 use uuid::Uuid;
@@ -936,11 +935,22 @@ impl Worker {
                             let stream = if !client.is_mock() {
                                 // Some replay tests combine a mock client with real pollers,
                                 // and they don't need to use the external stream
-                                stream::select(
-                                    stream,
-                                    UnboundedReceiverStream::new(external_wft_rx),
-                                )
-                                .left_stream()
+                                let eager_stream = stream::unfold(
+                                    (external_wft_rx, shutdown_token.clone()),
+                                    |(mut rx, shutdown)| async move {
+                                        let next = tokio::select! {
+                                            biased;
+                                            _ = shutdown.cancelled() => {
+                                                // Accepted eager tasks still need a completion.
+                                                rx.close();
+                                                rx.recv().await
+                                            }
+                                            task = rx.recv() => task,
+                                        };
+                                        next.map(|task| (task, (rx, shutdown)))
+                                    },
+                                );
+                                stream::select(stream, eager_stream).left_stream()
                             } else {
                                 stream.right_stream()
                             };
@@ -1028,13 +1038,15 @@ impl Worker {
                         });
                         let wfs = wft_stream.map(|stream| {
                             let wft_semaphore = wft_slots.clone();
-                            let wfs = stream.then(move |s| {
-                                let wft_semaphore = wft_semaphore.clone();
-                                async move {
-                                    let permit = wft_semaphore.acquire_owned().await;
-                                    s.map(|s| (s, permit))
-                                }
-                            });
+                            let wfs = stream
+                                .take_until(shutdown_token.clone().cancelled_owned())
+                                .then(move |s| {
+                                    let wft_semaphore = wft_semaphore.clone();
+                                    async move {
+                                        let permit = wft_semaphore.acquire_owned().await;
+                                        s.map(|s| (s, permit))
+                                    }
+                                });
                             wfs.right_stream()
                         });
                         (
@@ -1632,6 +1644,7 @@ impl Worker {
             );
         }
         let already_initiated_shutdown = self.shutdown_token.is_cancelled();
+        self.client_worker_registrator.slot_provider.close();
         self.shutdown_token.cancel();
         {
             *self.status.write() = WorkerStatus::ShuttingDown;
@@ -2584,6 +2597,25 @@ mod tests {
         namespace::v1::namespace_info::Capabilities,
         workflowservice::v1::PollActivityTaskQueueResponse,
     };
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_releases_an_eager_slot_before_the_client_rpc_returns() {
+        let mut config = test_worker_cfg().build().unwrap();
+        config.task_types = WorkerTaskTypes::workflow_only();
+        let worker = Worker::new_test(config, mock_worker_client());
+        let reservation = worker
+            .client_worker_registrator
+            .try_reserve_wft_slot()
+            .unwrap();
+
+        worker.shutdown().await;
+
+        assert_eq!(
+            *worker.all_permits_tracker.lock().await.wft_permits.borrow(),
+            0
+        );
+        drop(reservation);
+    }
 
     #[tokio::test]
     async fn activity_timeouts_maintain_permit() {
