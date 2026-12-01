@@ -1401,6 +1401,8 @@ impl ManagedRun {
         let can_report_eviction =
             data.activation_was_eviction && self.wft.is_some() && !self.am_broken;
         // An evicted run with an open Stream call completes its task, and doesn't let it time out.
+        // Other runs ask for a new task for an open append, and for a read only if its Stream has
+        // more Records for it or the read result budget of the task holds it back.
         let stream_calls_open = self.wfm.machines.streams_need_next_task();
         let mut machines_wft_response = self.wfm.prepare_for_wft_response();
         let eviction_has_output = can_report_eviction
@@ -1499,6 +1501,9 @@ impl ManagedRun {
         if matches!(outcome, ActivationCompleteOutcome::ReportWFTSuccess(_)) {
             self.wfm.hold_local_resolutions_until_next_wft();
             self.wfm.machines.set_stream_task(TaskState::NoTask);
+            // The task is over, so a read that starts now asks the Store not to wait.
+            self.streams
+                .dispatch(self.wfm.machines.drain_stream_requests(Duration::ZERO));
         }
         if evict_after_report {
             // The activation is still outstanding, so the eviction is only issued once the
