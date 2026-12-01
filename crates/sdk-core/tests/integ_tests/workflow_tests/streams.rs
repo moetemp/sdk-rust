@@ -1,0 +1,262 @@
+//! The Stream reads of Workflow code against a dev server, which writes and pages the History.
+
+use crate::common::CoreWfStarter;
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use temporalio_common::protos::{
+    constants::STREAM_READ_MARKER_NAME,
+    coresdk::{
+        FromJsonPayloadExt,
+        external_data::StreamReadMarkerData,
+        workflow_activation::{
+            WorkflowActivation, resolve_stream_read, workflow_activation_job::Variant as Job,
+        },
+        workflow_commands::{
+            CompleteWorkflowExecution, ModifyWorkflowProperties, ReadStream, StartTimer,
+            workflow_command::Variant as Command,
+        },
+        workflow_completion::WorkflowActivationCompletion,
+    },
+    temporal::api::{
+        common::v1::{Memo, Payload},
+        enums::v1::EventType,
+        history::v1::{History, history_event::Attributes},
+    },
+};
+use temporalio_sdk_core::{StreamRuntimes, prost_dur, test_help::stream_store::MemoryStore};
+use temporalio_streams::{
+    StreamRuntime, StreamStore,
+    proto::{
+        AppendRecord, AppendRecordsRequest, ClientProducer, CreateStreamRequest, Producer,
+        producer::Kind, sdk::StreamRef,
+    },
+    record::StoreLimits,
+};
+
+const STORE: &str = "mem";
+
+fn stream() -> StreamRef {
+    StreamRef {
+        id: "s".to_string(),
+        store: STORE.to_string(),
+    }
+}
+
+/// Returns a Store with the Stream `s` of `count` Records, and its runtime for a Worker.
+async fn store(count: usize) -> (Arc<MemoryStore>, StreamRuntimes) {
+    let store = Arc::new(MemoryStore::default());
+    let create = CreateStreamRequest {
+        stream_id: "s".to_string(),
+        ..Default::default()
+    };
+    store.create_stream(create, "s".to_string()).await.unwrap();
+    let producer = Producer {
+        kind: Some(Kind::Client(ClientProducer {
+            namespace: "default".to_string(),
+            id: "test".to_string(),
+        })),
+    };
+    // A batch has at most 1000 Records.
+    for start in (0..count).step_by(1000) {
+        let records = (start..count.min(start + 1000))
+            .map(|at| AppendRecord {
+                body: Some(Payload::from(at.to_be_bytes().to_vec())),
+            })
+            .collect();
+        let fill = AppendRecordsRequest {
+            stream_id: "s".to_string(),
+            producer: Some(producer.clone()),
+            records,
+        };
+        store.append_records(fill, String::new()).await.unwrap();
+    }
+    let runtime = Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()));
+    let runtimes = StreamRuntimes::new([(STORE.to_string(), runtime)]);
+    (store, runtimes)
+}
+
+/// Returns the read of one Record of `s` after `after_offset`, with no wait.
+fn read(seq: u32, after_offset: &[u8]) -> Command {
+    ReadStream {
+        seq,
+        stream: Some(stream()),
+        after_offset: after_offset.to_vec(),
+        max_records: 1,
+        ..Default::default()
+    }
+    .into()
+}
+
+fn complete() -> Command {
+    CompleteWorkflowExecution { result: None }.into()
+}
+
+/// Returns each job of `activation` as text, with the number of Records of a page.
+fn jobs_of(activation: &WorkflowActivation) -> Vec<String> {
+    (activation.jobs.iter())
+        .filter_map(|job| job.variant.as_ref())
+        .map(|job| match job {
+            Job::ResolveStreamRead(read) => match &read.status {
+                Some(resolve_stream_read::Status::Page(page)) => {
+                    format!("read {} of {}", read.seq, page.records.len())
+                }
+                _ => format!("read {} failed", read.seq),
+            },
+            other => format!("{other:?}")
+                .split(['(', ' '])
+                .next()
+                .unwrap()
+                .to_string(),
+        })
+        .collect()
+}
+
+/// Returns the entries of each read marker of `history`, and the event id of the marker.
+fn read_markers(history: &History) -> Vec<(i64, StreamReadMarkerData)> {
+    (history.events.iter())
+        .filter_map(|event| match event.attributes.as_ref()? {
+            Attributes::MarkerRecordedEventAttributes(marker)
+                if marker.marker_name == STREAM_READ_MARKER_NAME =>
+            {
+                let data = &marker.details["data"].payloads[0];
+                Some((
+                    event.event_id,
+                    StreamReadMarkerData::from_json_payload(data).unwrap(),
+                ))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+// A read in the same completion as a command doesn't hold the task. With no later event for the
+// Workflow, the Records of the Stream must still reach the read.
+#[tokio::test]
+async fn a_read_with_a_memo_upsert_in_the_first_task_gets_its_page() {
+    let (store, runtimes) = store(3).await;
+    let mut starter = CoreWfStarter::new("a_read_with_a_memo_upsert");
+    let of_worker = runtimes.clone();
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = of_worker.clone());
+    let core = starter.get_core_worker().await;
+    starter.start_wf().await;
+    let mut seen = vec![];
+    let drive = async {
+        loop {
+            let activation = core.poll_workflow_activation().await.unwrap();
+            let run_id = activation.run_id.clone();
+            seen.push(jobs_of(&activation));
+            let commands: Vec<Command> = match activation.jobs[0].variant.as_ref() {
+                Some(Job::InitializeWorkflow(_)) => {
+                    let fields = HashMap::from([("k".to_string(), Payload::from(vec![1]))]);
+                    let memo = ModifyWorkflowProperties {
+                        upserted_memo: Some(Memo { fields }),
+                    };
+                    vec![memo.into(), read(1, &[])]
+                }
+                _ => {
+                    let result = activation.jobs.iter().find_map(|job| match &job.variant {
+                        Some(Job::ResolveStreamRead(result)) => Some(result),
+                        _ => None,
+                    });
+                    if let Some(result) = result {
+                        assert_eq!(result.seq, 1);
+                        let Some(resolve_stream_read::Status::Page(page)) = &result.status else {
+                            panic!("The read failed. {result:?}");
+                        };
+                        assert_eq!(page.records.as_slice(), &store.records("s")[..1]);
+                        vec![complete()]
+                    } else {
+                        vec![]
+                    }
+                }
+            };
+            let ends = matches!(commands[..], [Command::CompleteWorkflowExecution(_)]);
+            let completion = WorkflowActivationCompletion::from_cmds(run_id, commands);
+            core.complete_workflow_activation(completion).await.unwrap();
+            if ends {
+                return;
+            }
+        }
+    };
+    let finished = tokio::time::timeout(Duration::from_secs(20), drive)
+        .await
+        .is_ok();
+    let history = starter.get_history().await;
+    let events: Vec<EventType> = history.events.iter().map(|e| e.event_type()).collect();
+    assert!(
+        finished,
+        "The read got no page in 20 s: activations {seen:?}, History {events:?}, {} reads of the \
+         Store",
+        store.reads().len()
+    );
+}
+
+/// Returns the number of each type of event in `history`.
+fn count_of(history: &History, event_type: EventType) -> usize {
+    (history.events.iter())
+        .filter(|event| event.event_type() == event_type)
+        .count()
+}
+
+// A read with a wait on a Stream with no Record gets a check before each completion with a timer.
+// The check gets no Record, so the read starts again in the task that the timer makes, and the
+// Worker asks the server for no other task.
+#[tokio::test]
+async fn a_read_of_an_idle_stream_makes_no_task_on_the_server() {
+    let (store, runtimes) = store(0).await;
+    let mut starter = CoreWfStarter::new("a_read_of_an_idle_stream");
+    let of_worker = runtimes.clone();
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = of_worker.clone());
+    let core = starter.get_core_worker().await;
+    starter.start_wf().await;
+    let timer = |seq| -> Command {
+        StartTimer {
+            seq,
+            start_to_fire_timeout: Some(prost_dur!(from_millis(500))),
+        }
+        .into()
+    };
+    let mut seen = vec![];
+    let drive = async {
+        loop {
+            let activation = core.poll_workflow_activation().await.unwrap();
+            let run_id = activation.run_id.clone();
+            seen.push(jobs_of(&activation));
+            let commands: Vec<Command> = match activation.jobs[0].variant.as_ref() {
+                Some(Job::InitializeWorkflow(_)) => {
+                    let read = ReadStream {
+                        seq: 1,
+                        stream: Some(stream()),
+                        wait: Some(prost_dur!(from_secs(60))),
+                        ..Default::default()
+                    };
+                    vec![read.into(), timer(1)]
+                }
+                Some(Job::FireTimer(fired)) if fired.seq < 3 => vec![timer(fired.seq + 1)],
+                _ => vec![complete()],
+            };
+            let ends = matches!(commands[..], [Command::CompleteWorkflowExecution(_)]);
+            let completion = WorkflowActivationCompletion::from_cmds(run_id, commands);
+            core.complete_workflow_activation(completion).await.unwrap();
+            if ends {
+                return;
+            }
+        }
+    };
+    let finished = tokio::time::timeout(Duration::from_secs(20), drive)
+        .await
+        .is_ok();
+    let history = starter.get_history().await;
+    let events: Vec<EventType> = history.events.iter().map(|e| e.event_type()).collect();
+    let label = format!(
+        "activations {seen:?}, History {events:?}, {} reads of the Store",
+        store.reads().len()
+    );
+    assert!(finished, "{label}");
+    // The first task and the task of each timer.
+    assert_eq!(
+        count_of(&history, EventType::WorkflowTaskCompleted),
+        4,
+        "{label}"
+    );
+    assert_eq!(read_markers(&history), [], "{label}");
+}
