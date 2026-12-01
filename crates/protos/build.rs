@@ -181,13 +181,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "coresdk.external_data.StreamAppendOrigin.started_time",
             "#[serde(with = \"sdk_helpers::opt_timestamp\")]",
         )
-        // A person reads a Stream marker's JSON in the web UI, so an offset is hex.
+        // A person reads a Stream marker's JSON in the web UI, so an offset or a digest is hex.
         .field_attribute(
             "coresdk.external_data.StreamAppendOffsets.first_offset",
             "#[serde(with = \"sdk_helpers::hex_bytes\")]",
         )
         .field_attribute(
             "coresdk.external_data.StreamAppendOffsets.last_offset",
+            "#[serde(with = \"sdk_helpers::hex_bytes\")]",
+        )
+        .field_attribute(
+            "coresdk.external_data.StreamReadResult.after_offset",
+            "#[serde(with = \"sdk_helpers::hex_bytes\")]",
+        )
+        .field_attribute(
+            "coresdk.external_data.StreamReadPage.digest",
             "#[serde(with = \"sdk_helpers::hex_bytes\")]",
         )
         .skip_debug(["temporal.api.common.v1.Payload"]);
@@ -199,6 +207,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // loop above, which adds the serde derive. A serde attribute before the derive is a warning.
     builder = builder.type_attribute(
         "coresdk.external_data.StreamAppendResult.result",
+        "#[serde(rename_all = \"snake_case\")]",
+    );
+    builder = builder.type_attribute(
+        "coresdk.external_data.StreamReadResult.result",
         "#[serde(rename_all = \"snake_case\")]",
     );
 
