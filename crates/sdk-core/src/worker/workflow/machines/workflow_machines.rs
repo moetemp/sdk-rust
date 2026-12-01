@@ -42,8 +42,8 @@ use crate::{
             },
             nondeterminism,
             streams::{
-                PeekedMarker, StreamRequest, TaskState, WorkflowStreamState, is_stream_marker,
-                peeked_marker,
+                PeekedMarker, READ_WAIT_SHARE, StreamRequest, StreamSettings, TaskState,
+                WorkflowStreamState, is_stream_marker, peeked_marker,
             },
         },
     },
@@ -478,7 +478,12 @@ impl WorkflowMachines {
                 > self.last_history_from_server.previous_wft_started_id
     }
 
-    pub(in crate::worker::workflow) fn drain_stream_requests(&mut self) -> Vec<StreamRequest> {
+    pub(in crate::worker::workflow) fn drain_stream_requests(
+        &mut self,
+        time_left: Duration,
+    ) -> Vec<StreamRequest> {
+        self.streams
+            .limit_read_waits(time_left.mul_f32(READ_WAIT_SHARE));
         self.streams.take_requests()
     }
 
@@ -505,8 +510,24 @@ impl WorkflowMachines {
         Ok(())
     }
 
+    pub(in crate::worker::workflow) fn has_running_stream_read(&self) -> bool {
+        self.streams.read_runs()
+    }
+
+    pub(in crate::worker::workflow) fn end_stream_read_wait(&mut self) -> Result<()> {
+        if self.can_execute_local_work() {
+            self.streams.read_limit()?;
+        }
+        Ok(())
+    }
+
     pub(in crate::worker::workflow) fn check_stream_read_outage(&self) -> Result<()> {
         self.streams.check_read_outage()
+    }
+
+    pub(in crate::worker::workflow) fn live_stream_settings(&self) -> Option<&StreamSettings> {
+        self.can_execute_local_work()
+            .then(|| self.streams.settings())
     }
 
     /// Returns true if the task has a command or a message for the server. A marker asks the server
@@ -1956,7 +1977,7 @@ impl WorkflowMachines {
                     );
                 }
                 WFCommandVariant::AppendToStream(attrs) => {
-                    self.streams.append(attrs, !self.can_execute_local_work())?;
+                    self.streams.append(attrs, !self.can_execute_local_work())?
                 }
                 WFCommandVariant::ReadStream(attrs) => {
                     self.streams.read(attrs, !self.can_execute_local_work())?;
