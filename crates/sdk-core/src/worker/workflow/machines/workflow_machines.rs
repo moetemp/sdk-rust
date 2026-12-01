@@ -41,7 +41,8 @@ use crate::{
             },
             nondeterminism,
             streams::{
-                StreamRequest, TaskState, WorkflowStreamState, marker_details, peeked_marker,
+                PeekedMarker, StreamRequest, TaskState, WorkflowStreamState, marker_details,
+                peeked_marker,
             },
         },
     },
@@ -62,10 +63,9 @@ use std::{
 use temporalio_common::{
     protos::{
         VERSION_SEARCH_ATTR_KEY,
-        constants::STREAM_APPEND_MARKER_NAME,
+        constants::{STREAM_APPEND_MARKER_NAME, STREAM_READ_MARKER_NAME},
         coresdk::{
             common::{LocalActivityOrigin, NamespacedWorkflowExecution, VersioningIntent},
-            external_data::StreamAppendMarkerData,
             workflow_activation::{
                 self, NotifyHasPatch, UpdateRandomSeed, WorkflowActivation, workflow_activation_job,
             },
@@ -77,7 +77,7 @@ use temporalio_common::{
                 command::Attributes as ProtoCmdAttrs,
             },
             common::v1::SearchAttributes,
-            enums::v1::EventType,
+            enums::v1::{CommandType, EventType},
             history::v1::{HistoryEvent, history_event},
             protocol::v1::{Message as ProtocolMessage, message::SequencingId},
             sdk::v1::WorkflowTaskCompletedMetadata,
@@ -203,7 +203,7 @@ pub(crate) struct WorkflowMachines {
     streams: WorkflowStreamState,
     // Lookahead gives Workflow code its results before History reaches the marker. Its event ID
     // lets replay acknowledge those appends without consuming the next queued command.
-    peeked_stream_markers: HashMap<i64, StreamAppendMarkerData>,
+    peeked_stream_markers: HashMap<i64, PeekedMarker>,
     activation_order: ActivationOrder,
 
     /// The workflow that is being driven by this instance of the machines
@@ -224,28 +224,32 @@ struct CommandAndMachine {
 #[derive(Debug)]
 enum CommandOwner {
     Machine(MachineKey),
-    StreamAppendBatch(StreamAppendMarkerData),
+    StreamBatch(PeekedMarker),
 }
 
 impl CommandOwner {
     fn machine(&self) -> Option<MachineKey> {
         match self {
             Self::Machine(key) => Some(*key),
-            Self::StreamAppendBatch(_) => None,
+            Self::StreamBatch(_) => None,
         }
     }
 }
 
 impl CommandAndMachine {
-    fn stream_batch(data: StreamAppendMarkerData) -> Result<Self> {
+    fn stream_batch(data: PeekedMarker) -> Result<Self> {
+        let (name, details) = match &data {
+            PeekedMarker::Append(data) => (STREAM_APPEND_MARKER_NAME, marker_details(data)?),
+            PeekedMarker::Read(data) => (STREAM_READ_MARKER_NAME, marker_details(data)?),
+        };
         let attrs = RecordMarkerCommandAttributes {
-            marker_name: STREAM_APPEND_MARKER_NAME.to_owned(),
-            details: marker_details(&data)?,
+            marker_name: name.to_owned(),
+            details,
             ..Default::default()
         };
         Ok(Self {
             command: ProtoCommand::new(attrs.into(), Default::default()),
-            owner: CommandOwner::StreamAppendBatch(data),
+            owner: CommandOwner::StreamBatch(data),
         })
     }
 }
@@ -477,7 +481,7 @@ impl WorkflowMachines {
                 self.local_activities.done_executing(seq);
             }
             LocalResolution::Stream(resolution) => {
-                result_important = self.streams.resolve(resolution)
+                result_important = self.streams.resolve(resolution)?
             }
         }
         Ok(result_important)
@@ -497,7 +501,8 @@ impl WorkflowMachines {
     /// Returns the number of Local Activities and live Stream calls, which hold the Workflow Task
     /// open.
     pub(crate) fn outstanding_local_work(&self) -> usize {
-        self.local_activities.outstanding_la_count() + self.streams.outstanding()
+        self.local_activities.outstanding_la_count()
+            + self.streams.outstanding(self.has_work_for_server())
     }
 
     pub(in crate::worker::workflow) fn set_stream_task(&mut self, task: TaskState) {
@@ -522,7 +527,7 @@ impl WorkflowMachines {
     }
 
     pub(in crate::worker::workflow) fn outstanding_stream_operations(&self) -> usize {
-        self.streams.outstanding()
+        self.streams.outstanding(false)
     }
 
     pub(in crate::worker::workflow) fn streams_need_next_task(&self) -> bool {
@@ -533,10 +538,45 @@ impl WorkflowMachines {
         self.streams_need_next_task() || self.streams.has_marker()
     }
 
+    pub(in crate::worker::workflow) fn prepare_stream_read_checks(&mut self) -> Result<()> {
+        if self.outstanding_local_work() == 0 {
+            self.streams.check_open_reads()?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::worker::workflow) fn check_stream_read_outage(&self) -> Result<()> {
+        self.streams.check_read_outage()
+    }
+
+    /// Returns true if the task has a command or a message for the server. A marker asks the server
+    /// for nothing.
+    pub(crate) fn has_work_for_server(&self) -> bool {
+        let has_command = (self.commands.iter()).any(|c| {
+            c.owner
+                .machine()
+                .is_none_or(|key| !self.machine(key).is_final_state())
+                && c.command.command_type() != CommandType::RecordMarker
+        });
+        has_command || !self.message_outbox.is_empty()
+    }
+
     /// Adds the marker of a completion that leaves a live Stream call open with no marker in its
     /// task. The task's last `prepare_commands` already ran, so the command goes in directly.
-    fn mark_open_stream_calls(&mut self) {
-        let Some(data) = self.streams.take_completion_marker() else {
+    fn end_stream_calls_of_task(&mut self, forced: bool) {
+        if !self.can_execute_local_work() {
+            return;
+        }
+        let has_command_event = (self.commands.iter()).any(|c| {
+            c.owner
+                .machine()
+                .is_none_or(|key| !self.machine(key).is_final_state())
+        }) || !self.message_outbox.is_empty();
+        let chunking_disabled = self.last_history_from_server.chunking_disabled;
+        let marker =
+            self.streams
+                .take_completion_marker(forced, has_command_event, chunking_disabled);
+        let Some(data) = marker else {
             return;
         };
         let marker =
@@ -667,9 +707,11 @@ impl WorkflowMachines {
             let jobs = self
                 .activation_order
                 .order_results(jobs, results, group.index);
-            // A replay places these results by their marker, so the marker must go where Workflow
+            // A replay places these results by their markers, so the markers must go where Workflow
             // code gets them, before the commands of this activation.
-            if let Some(data) = self.streams.take_marker() {
+            let appends = self.streams.take_marker().map(PeekedMarker::Append);
+            let reads = self.streams.take_read_marker().map(PeekedMarker::Read);
+            for data in appends.into_iter().chain(reads) {
                 self.current_wf_task_commands
                     .push_back(CommandAndMachine::stream_batch(data)?);
             }
@@ -1082,7 +1124,7 @@ impl WorkflowMachines {
         enum DelayedAction {
             LocalActivityMarker(Box<CompleteLocalActivityData>),
             ProtocolMessage(IncomingProtocolMessage),
-            StreamMarker(i64, StreamAppendMarkerData),
+            StreamMarker(i64, PeekedMarker),
         }
         let mut delayed_actions = vec![];
         // Scan through to the next WFT, searching for any patch / la markers, so that we can
@@ -1158,7 +1200,7 @@ impl WorkflowMachines {
                     self.handle_protocol_message(pm)?;
                 }
                 DelayedAction::StreamMarker(id, data) => {
-                    self.streams.peeked(data.clone())?;
+                    self.streams.peeked(data.clone(), vec![])?;
                     self.peeked_stream_markers.insert(id, data);
                 }
             }
@@ -1341,9 +1383,7 @@ impl WorkflowMachines {
                         self.machines_by_event_id.insert(event_id, key);
                     }
                 }
-                CommandOwner::StreamAppendBatch(data) => {
-                    self.acknowledge_stream_marker(data, event)?
-                }
+                CommandOwner::StreamBatch(data) => self.acknowledge_stream_marker(data, event)?,
             }
             return Ok(EventHandlingOutcome::Normal);
         }
@@ -1351,7 +1391,7 @@ impl WorkflowMachines {
 
     fn acknowledge_stream_marker(
         &mut self,
-        expected: StreamAppendMarkerData,
+        expected: PeekedMarker,
         event: &HistoryEvent,
     ) -> Result<()> {
         let recorded = peeked_marker(event).transpose()?;
@@ -1533,9 +1573,7 @@ impl WorkflowMachines {
                         .handle_command(c.command.command_type())?;
                     self.process_machine_responses(*key, responses)?;
                 }
-                CommandOwner::StreamAppendBatch(data) => {
-                    self.streams.command_record_marker(data)?
-                }
+                CommandOwner::StreamBatch(data) => self.streams.command_record_marker(data)?,
             }
             self.commands.push_back(c);
         }
@@ -1976,6 +2014,9 @@ impl WorkflowMachines {
                 WFCommandVariant::AppendToStream(attrs) => {
                     self.streams.append(attrs, !self.can_execute_local_work())?;
                 }
+                WFCommandVariant::ReadStream(attrs) => {
+                    self.streams.read(attrs, !self.can_execute_local_work())?;
+                }
             }
         }
         Ok(())
@@ -2225,10 +2266,10 @@ impl MachinesWFTResponseContent<'_> {
         self.me.get_metadata_for_wft_complete()
     }
 
-    /// Adds a Stream marker with no entry if the task leaves a live call open and has no marker.
-    /// Call it only for a completion that goes to the server.
-    pub(crate) fn mark_open_stream_calls(&mut self) {
-        self.me.mark_open_stream_calls();
+    /// Readies the Stream calls of a completion, which asks for a new task if `forced`. Call it
+    /// only for a completion that goes to the server.
+    pub(crate) fn end_stream_calls_of_task(&mut self, forced: bool) {
+        self.me.end_stream_calls_of_task(forced);
     }
 }
 
