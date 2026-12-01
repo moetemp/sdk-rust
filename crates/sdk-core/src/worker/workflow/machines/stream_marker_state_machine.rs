@@ -1,5 +1,5 @@
-//! Several appends can resolve in one activation and share one marker command. The server
-//! acknowledges that batch after the append machines have delivered their results.
+//! Several calls of the same kind can resolve in one activation and share one marker command. The server
+//! acknowledges that batch after Core has delivered their results.
 
 use super::{
     EventInfo, HistEventData, NewMachineWithCommand, StateMachine, TransitionResult,
@@ -7,11 +7,10 @@ use super::{
 };
 use crate::worker::workflow::{
     nondeterminism,
-    streams::{is_stream_marker, marker_details},
+    streams::{PeekedMarker, is_stream_marker, marker_details},
 };
 use temporalio_common::protos::{
-    constants::STREAM_APPEND_MARKER_NAME,
-    coresdk::external_data::StreamAppendMarkerData,
+    constants::{STREAM_APPEND_MARKER_NAME, STREAM_READ_MARKER_NAME},
     temporal::api::{command::v1::RecordMarkerCommandAttributes, enums::v1::CommandType},
 };
 
@@ -49,12 +48,14 @@ impl From<CommandSent> for Recorded {
     }
 }
 
-pub(super) fn stream_marker(
-    data: &StreamAppendMarkerData,
-) -> Result<NewMachineWithCommand, WFMachinesError> {
+pub(super) fn stream_marker(data: &PeekedMarker) -> Result<NewMachineWithCommand, WFMachinesError> {
+    let (marker_name, details) = match data {
+        PeekedMarker::Append(data) => (STREAM_APPEND_MARKER_NAME, marker_details(data)?),
+        PeekedMarker::Read(data) => (STREAM_READ_MARKER_NAME, marker_details(data)?),
+    };
     let command = RecordMarkerCommandAttributes {
-        marker_name: STREAM_APPEND_MARKER_NAME.to_string(),
-        details: marker_details(data)?,
+        marker_name: marker_name.to_string(),
+        details,
         header: None,
         failure: None,
     };

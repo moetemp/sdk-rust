@@ -1,9 +1,18 @@
 //! Runs the Stream calls of a Worker's runs, one task for each call.
 
-use super::{StreamRuntimes, StreamSettings};
+use super::{StreamRuntimes, StreamSettings, read::ReadDone};
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
 use parking_lot::Mutex;
-use std::{collections::HashMap, fmt, future::Future, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    fmt,
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 use temporalio_common::protos::{
     coresdk::external_data::{StreamAppendOffsets, StreamFailure, stream_append_result},
     temporal::api::{
@@ -12,10 +21,13 @@ use temporalio_common::protos::{
     },
 };
 use temporalio_streams::{
-    AnyReason, StreamError, StreamRuntime,
-    proto::{StreamErrorReason, sdk::AppendRecordsRequest},
+    AnyReason, ReadError, ReadPage, StreamError, StreamRuntime,
+    proto::{
+        StreamErrorReason,
+        sdk::{AppendRecordsRequest, ReadRecordsRequest},
+    },
 };
-use tokio::{runtime::Handle, task::AbortHandle};
+use tokio::{runtime::Handle, task::AbortHandle, time::Instant};
 
 /// The maximum length of a failure message that Workflow code gets and a marker records, in bytes.
 /// A Store can return error text of any size, so the message needs a bound.
@@ -24,6 +36,10 @@ const MAX_FAILURE_MESSAGE_BYTES: usize = 4096;
 /// The maximum random change of the wait before the next try, as a fraction of that wait. A retry
 /// of a client call has the same value.
 const RETRY_RANDOMIZATION: f64 = 0.2;
+
+/// The shortest time between two asks of a read whose Store answers with no Record before the
+/// wait is up.
+pub(super) const MIN_ASK_AGAIN: Duration = Duration::from_millis(100);
 
 /// A request to start or stop a call of a run.
 #[derive(Debug)]
@@ -44,11 +60,35 @@ pub(crate) struct Call {
     pub(crate) op: Op,
 }
 
+impl Call {
+    // A late result from an evicted run must not match an append or read in its replacement.
+    pub(in crate::worker::workflow) fn next_id() -> u64 {
+        static CALL_IDS: AtomicU64 = AtomicU64::new(0);
+        CALL_IDS.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum Op {
     /// An append, with the request id that each of its tries passes.
     Append(AppendRecordsRequest, String),
+    Read(ReadCall),
 }
+
+#[derive(Debug)]
+pub(crate) struct ReadCall {
+    /// The request of each try, with the `after_offset` and the page size of the read.
+    pub(crate) request: ReadRecordsRequest,
+    /// How long the read waits for a Record.
+    pub(crate) wait: Duration,
+    /// True for a check, which is one try with no wait.
+    pub(crate) check: bool,
+    pub(crate) last_try: LastTry,
+}
+
+/// The failure of the last try of a read, while the read waits to try again. The run fails its task
+/// if a read has one at the read limit, at the completion or at the heartbeat.
+pub(crate) type LastTry = Arc<Mutex<Option<StreamFailure>>>;
 
 #[derive(Debug)]
 pub(crate) struct StreamResolution {
@@ -60,6 +100,7 @@ pub(crate) struct StreamResolution {
 #[derive(Debug)]
 pub(crate) enum Outcome {
     Append(stream_append_result::Result),
+    Read(ReadDone),
 }
 
 type Sink = Arc<dyn Fn(String, StreamResolution) + Send + Sync>;
@@ -162,8 +203,11 @@ impl StreamManager {
             store,
             op,
         } = call;
-        let Op::Append(request, _) = &op;
-        let stream_id = request.r#ref.as_ref().map_or("", |stream| &stream.id);
+        let (what, stream) = match &op {
+            Op::Append(request, _) => ("append", &request.r#ref),
+            Op::Read(read) => ("read", &read.request.r#ref),
+        };
+        let stream_id = stream.as_ref().map_or("", |stream| &stream.id);
         let runtime = (self.runtimes.get(&store).cloned())
             .expect("The run starts no call on a Store with no runtime");
         let settings = self.runtimes.settings;
@@ -171,11 +215,11 @@ impl StreamManager {
             tasks: self.tasks.clone(),
             run_id: run_id.to_string(),
             call_id,
-            what: format!("append of Stream \"{stream_id}\" on Store \"{store}\""),
+            what: format!("{what} of Stream \"{stream_id}\" on Store \"{store}\""),
         };
         let sink = self.sink.clone();
         let task = self.handle.spawn(async move {
-            let outcome = run(&runtime, op, settings, &note).await;
+            let outcome = run(&runtime, seq, op, settings, &note).await;
             if note.end() {
                 sink(
                     note.run_id,
@@ -201,7 +245,13 @@ impl Drop for StreamManager {
     }
 }
 
-async fn run(runtime: &StreamRuntime, op: Op, settings: StreamSettings, note: &Note) -> Outcome {
+async fn run(
+    runtime: &StreamRuntime,
+    seq: u32,
+    op: Op,
+    settings: StreamSettings,
+    note: &Note,
+) -> Outcome {
     match op {
         Op::Append(request, request_id) => {
             let send = || runtime.append_records(request.clone(), request_id.clone());
@@ -213,6 +263,85 @@ async fn run(runtime: &StreamRuntime, op: Op, settings: StreamSettings, note: &N
                 }),
                 Err(error) => stream_append_result::Result::Failure(recorded(&error)),
             })
+        }
+        Op::Read(read) => {
+            let stream = (read.request.r#ref.clone()).expect("A read has the ref of its command");
+            let after_offset = read.request.after_offset.clone();
+            let page = read_page(runtime, read, settings).await;
+            let page = page.map_err(|error| recorded(&error));
+            Outcome::Read(ReadDone::new(&stream, seq, after_offset, page))
+        }
+    }
+}
+
+// Back off after early empty pages to avoid repeated Store calls while no Records are available.
+// The run checks the last failure when the task ends, so read outages stay with the call.
+async fn read_page(
+    runtime: &StreamRuntime,
+    read: ReadCall,
+    settings: StreamSettings,
+) -> Result<ReadPage, ReadError> {
+    let ReadCall {
+        mut request,
+        wait,
+        check,
+        last_try,
+    } = read;
+    if check {
+        request.wait = None;
+        let deadline = settings.read_check_deadline();
+        return match tokio::time::timeout(deadline, runtime.read_records_with_more(request)).await {
+            Ok(answer) => answer,
+            Err(_) => Err(StreamError::store_unavailable(format!(
+                "The Store gave no answer in {deadline:?}"
+            ))),
+        };
+    }
+    // A time past the end of the clock never ends the wait.
+    let wait_until = Instant::now().checked_add(wait);
+    let mut waits = retry_waits(&settings);
+    let longest = prost_types::Duration {
+        seconds: i64::MAX,
+        nanos: 0,
+    };
+    loop {
+        let wait = wait_until.map_or(wait, |at| at.saturating_duration_since(Instant::now()));
+        request.wait = (!wait.is_zero()).then(|| wait.try_into().unwrap_or(longest));
+        // The Store can take the whole wait to answer, so the deadline of the try adds it.
+        let deadline = settings.try_deadline.saturating_add(wait);
+        let asked = Instant::now();
+        let read = runtime.read_records_with_more(request.clone());
+        let answer = match tokio::time::timeout(deadline, read).await {
+            Ok(Err(error)) if !is_outage(&error) => {
+                *last_try.lock() = None;
+                return Err(error);
+            }
+            Ok(answer) => answer,
+            Err(_) => Err(StreamError::store_unavailable(format!(
+                "The Store gave no answer in {deadline:?}"
+            ))),
+        };
+        match answer {
+            Ok(page) => {
+                *last_try.lock() = None;
+                let left = wait_until.map(|at| at.saturating_duration_since(Instant::now()));
+                if !page.response.records.is_empty() || left.is_some_and(|left| left.is_zero()) {
+                    return Ok(page);
+                }
+                let next = asked + MIN_ASK_AGAIN;
+                match wait_until {
+                    Some(at) if next >= at => {
+                        tokio::time::sleep_until(at).await;
+                        return Ok(page);
+                    }
+                    _ => tokio::time::sleep_until(next).await,
+                }
+                waits = retry_waits(&settings);
+            }
+            Err(error) => {
+                *last_try.lock() = Some(recorded(&error));
+                tokio::time::sleep(next_wait(&mut waits)).await;
+            }
         }
     }
 }
