@@ -2682,23 +2682,37 @@ async fn stream_markers_preserve_recorded_result_groups() {
 /// Returns Workflow code that a generated test runs: the commands of each activation that has a
 /// job other than a query or an Update, in order. The last of them ends the Workflow.
 fn script(rng: &mut StdRng) -> Vec<Vec<Command>> {
-    let (mut appends, mut locals, mut timers, mut activities) = (0, 0, 0, 0);
+    let (mut appends, mut reads, mut locals, mut timers, mut activities) = (0, 0, 0, 0, 0);
     let steps = rng.random_range(3..=10);
     (1..=steps)
         .map(|step| {
             let mut commands = vec![];
             for _ in 0..rng.random_range(0..=3) {
                 let id = format!("s{}", rng.random_range(0..3));
-                match rng.random_range(0..11) {
-                    0..=5 => {
+                match rng.random_range(0..13) {
+                    0..=4 => {
                         appends += 1;
                         commands.push(append(appends, &id));
                     }
-                    6..=8 => {
+                    // A read of the first Records of a Stream. Some reads wait for one if it has
+                    // none.
+                    5..=6 => {
+                        reads += 1;
+                        let wait = rng.random_bool(0.5).then(|| Duration::from_secs(60));
+                        let read = ReadStream {
+                            seq: reads,
+                            stream: Some(stream(&id)),
+                            wait: wait.map(|wait| wait.try_into().unwrap()),
+                            max_records: 2,
+                            ..Default::default()
+                        };
+                        commands.push(read.into());
+                    }
+                    7..=9 => {
                         locals += 1;
                         commands.push(local_activity(locals));
                     }
-                    9 => {
+                    10 => {
                         timers += 1;
                         commands.push(timer(timers));
                     }
@@ -2942,6 +2956,11 @@ struct Reached {
     forced: usize,
     /// The runs that a new Worker took over.
     taken_over: usize,
+    /// The pages of reads with Records, and those with none.
+    pages: usize,
+    empty_pages: usize,
+    /// The pages of reads that don't wait, of a Stream that had a Record.
+    no_wait_pages: usize,
 }
 
 // Generated Workflow code runs with Local Activities, queries, rejected Updates, Activities that it
@@ -3017,6 +3036,9 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
         let mut run = start(history(Duration::from_secs(1)), opts());
         let mut locals_rng = StdRng::seed_from_u64(seed + 1);
         let (mut earlier, mut progress, mut made) = (None, Progress::default(), HashMap::new());
+        // For each read that doesn't wait, true if its Stream had a Record when the first run sent
+        // it.
+        let mut had_records = HashMap::new();
         let live = loop {
             let mut number = 0;
             let workflow = |activation: &WorkflowActivation| {
@@ -3027,10 +3049,20 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
                 }
                 let commands = scripted(&script, &mut progress, earlier.as_mut(), activation);
                 for command in &commands {
-                    let Command::AppendToStream(append) = command else {
-                        continue;
+                    let (call, stream) = match command {
+                        Command::AppendToStream(append) => {
+                            (format!("append {}", append.seq), &append.stream)
+                        }
+                        Command::ReadStream(read) => {
+                            if read.wait.is_none() {
+                                let id = &read.stream.as_ref().unwrap().id;
+                                let had = !store.records(id).is_empty();
+                                had_records.entry(read.seq).or_insert(had);
+                            }
+                            (format!("read {}", read.seq), &read.stream)
+                        }
+                        _ => continue,
                     };
-                    let (call, stream) = (format!("append {}", append.seq), &append.stream);
                     made.insert(call, number);
                     if rng.random_bool(0.3) {
                         store.hold_stream(&stream.as_ref().unwrap().id);
@@ -3096,15 +3128,34 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
             assert_eq!(at, first.len(), "seed {seed}: {replayed:?} {first:?}");
         }
 
+        // Only the Store can end a read that doesn't wait with no Record, so such a read of a
+        // Stream that had a Record gets a page with one, or a failure.
+        let results = live.iter().flatten().filter_map(|job| match job {
+            Job::ResolveStreamRead(read) => Some(read),
+            _ => None,
+        });
+        for read in results.filter(|read| had_records.get(&read.seq) == Some(&true)) {
+            if let Some(resolve_stream_read::Status::Page(page)) = &read.status {
+                assert!(!page.records.is_empty(), "seed {seed}: {read:?}");
+                reached.no_wait_pages += 1;
+            }
+        }
         for (at, jobs) in live.iter().enumerate() {
             let summaries: Vec<String> = jobs.iter().map(summary).collect();
             for done in summaries
                 .iter()
-                .filter_map(|s| made.get(s.trim_end_matches(" failed")))
+                .filter_map(|s| made.get(&s.split(' ').take(2).collect::<Vec<_>>().join(" ")))
             {
                 match at == done + 1 {
                     true => reached.next += 1,
                     false => reached.later += 1,
+                }
+            }
+            for summary in summaries.iter().filter(|s| s.starts_with("read")) {
+                match summary.split(' ').nth(2) {
+                    Some("0") => reached.empty_pages += 1,
+                    Some("failed") => {}
+                    _ => reached.pages += 1,
                 }
             }
             for job in jobs {
@@ -3123,7 +3174,21 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
         cancels,
         forced,
         taken_over,
+        pages,
+        empty_pages,
+        no_wait_pages,
     } = reached;
-    let counts = [next, later, queries, updates, cancels, forced, taken_over];
+    let counts = [
+        next,
+        later,
+        queries,
+        updates,
+        cancels,
+        forced,
+        taken_over,
+        pages,
+        empty_pages,
+        no_wait_pages,
+    ];
     assert!(counts.iter().all(|count| *count > 0), "{reached:?}");
 }
