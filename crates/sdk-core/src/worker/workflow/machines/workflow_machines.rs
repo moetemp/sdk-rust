@@ -42,8 +42,8 @@ use crate::{
             },
             nondeterminism,
             streams::{
-                PeekedMarker, Phase, READ_WAIT_SHARE, StreamRequest, StreamSettings, TaskState,
-                WorkflowStreamState, is_stream_marker, peeked_marker,
+                PeekedMarker, Phase, READ_WAIT_SHARE, ReplayReads, StreamRequest, StreamSettings,
+                TaskState, WorkflowStreamState, is_stream_marker, peeked_marker,
             },
         },
     },
@@ -1083,7 +1083,7 @@ impl WorkflowMachines {
         enum DelayedAction {
             LocalActivityMarker(Box<CompleteLocalActivityData>),
             ProtocolMessage(IncomingProtocolMessage),
-            StreamMarker(PeekedMarker),
+            StreamMarker(i64, PeekedMarker),
         }
         let mut delayed_actions = vec![];
         // Scan through to the next WFT, searching for any patch / la markers, so that we can
@@ -1121,7 +1121,7 @@ impl WorkflowMachines {
                 }
             } else if let Some(data) = peeked_marker(e) {
                 self.activation_order.observe_stream_marker();
-                delayed_actions.push(DelayedAction::StreamMarker(data?));
+                delayed_actions.push(DelayedAction::StreamMarker(e.event_id, data?));
             } else if let Some(
                 history_event::Attributes::WorkflowExecutionUpdateAcceptedEventAttributes(ref atts),
             ) = e.attributes
@@ -1158,7 +1158,11 @@ impl WorkflowMachines {
                 DelayedAction::ProtocolMessage(pm) => {
                     self.handle_protocol_message(pm)?;
                 }
-                DelayedAction::StreamMarker(data) => self.streams.peeked(data, vec![])?,
+                DelayedAction::StreamMarker(event_id, data) => {
+                    let update = &mut self.last_history_from_server;
+                    let records = ReplayReads::take_from(update, event_id);
+                    self.streams.peeked(data, records)?;
+                }
             }
         }
         self.release_held_local_activity_resolutions_if_idle()?;
