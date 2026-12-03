@@ -222,9 +222,12 @@ struct CommandAndMachine {
     owner: CommandOwner,
 }
 
+/// What a command of the task belongs to. Its History event goes to the same owner.
 #[derive(Debug)]
 enum CommandOwner {
     Machine(MachineKey),
+    /// A Stream marker. It records the results of one activation, so no single machine owns it.
+    /// The command and its event go to the call of each of those results.
     StreamBatch(PeekedMarker),
 }
 
@@ -1611,6 +1614,7 @@ impl WorkflowMachines {
                         .handle_command(c.command.command_type())?;
                     self.process_machine_responses(*key, responses)?;
                 }
+                // The call of each result in the marker takes the command.
                 CommandOwner::StreamBatch(data) => self.streams.command_record_marker(data)?,
             }
             self.commands.push_back(c);

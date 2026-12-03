@@ -574,12 +574,6 @@ impl WorkflowStreamState {
             return Ok(());
         };
         if let Some(origin) = data.pending_origin {
-            if origin.last_seq > self.last_append {
-                return Err(WFMachinesError::Nondeterminism(format!(
-                    "History has a pending Stream append {} that Workflow code never issued",
-                    origin.last_seq
-                )));
-            }
             let task = WorkflowTask {
                 workflow_task_id: origin.workflow_task_id,
                 attempt: WorkflowTaskAttempt {
@@ -588,10 +582,9 @@ impl WorkflowStreamState {
                     started_time: origin.started_time,
                 },
             };
-            for (seq, append) in &mut self.appends {
-                if (origin.first_seq..=origin.last_seq).contains(seq) {
-                    append.restore_origin(task);
-                }
+            // An open append of an earlier task has its origin, so the others are of this task.
+            for append in self.appends.values_mut() {
+                append.restore_origin(task);
             }
         }
         for entry in &data.appends {
@@ -603,6 +596,7 @@ impl WorkflowStreamState {
         Ok(())
     }
 
+    /// Gives the marker command to the machine of each append in `data`.
     pub(crate) fn command_record_marker(
         &mut self,
         data: &PeekedMarker,
@@ -844,22 +838,15 @@ impl WorkflowStreamState {
 
     fn pending_origin(&self) -> Option<StreamAppendOrigin> {
         let task = self.task.task()?;
-        let mut pending = self
-            .appends
-            .iter()
-            .filter_map(|(&seq, a)| (a.origin() == Some(task)).then_some(seq));
-        let first = pending.next()?;
-        let (first_seq, last_seq) = pending.fold((first, first), |(min, max), seq| {
-            (min.min(seq), max.max(seq))
-        });
-        Some(StreamAppendOrigin {
-            first_seq,
-            last_seq,
-            workflow_task_id: task.workflow_task_id,
-            started_event_id: task.attempt.started_event_id,
-            attempt: task.attempt.attempt,
-            started_time: task.attempt.started_time,
-        })
+        let mut appends = self.appends.values();
+        appends
+            .any(|append| append.origin() == Some(task))
+            .then_some(StreamAppendOrigin {
+                workflow_task_id: task.workflow_task_id,
+                started_event_id: task.attempt.started_event_id,
+                attempt: task.attempt.attempt,
+                started_time: task.attempt.started_time,
+            })
     }
 
     // An empty marker preserves the task boundary so replay keeps activation indexes intact.
@@ -1822,6 +1809,13 @@ mod tests {
     type TaskJobs = Vec<(u64, Vec<Variant>)>;
 
     impl Task {
+        /// Returns true if an activation of the task issued append `seq`.
+        fn issued(&self, seq: u32) -> bool {
+            let mut commands =
+                (self.activations.iter()).flat_map(|activation| &activation.commands);
+            commands.any(|command| is_command_of(command, CallKey::Append(seq)))
+        }
+
         fn jobs(&self) -> TaskJobs {
             (self.activations.iter())
                 .map(|activation| (activation.index, activation.jobs.clone()))
@@ -2592,15 +2586,14 @@ mod tests {
                 let (key, _) = target(call);
                 assert!(!recorded.contains(&key), "seed {seed}: {key} ran again");
                 if let Op::Append(append, _) = &call.op {
-                    let original = self
-                        .history
-                        .iter()
-                        .flat_map(|task| &task.markers)
-                        .filter_map(|m| match m {
+                    let origin = |task: &Task| {
+                        task.markers.iter().find_map(|m| match m {
                             PeekedMarker::Append(m) => m.pending_origin,
                             _ => None,
                         })
-                        .find(|o| (o.first_seq..=o.last_seq).contains(&call.seq));
+                    };
+                    let issued = |task: &&Task| task.issued(call.seq);
+                    let original = self.history.iter().find(issued).and_then(origin);
                     let mut expected = live;
                     if let Some(o) = original {
                         expected.workflow_task_id = o.workflow_task_id;
