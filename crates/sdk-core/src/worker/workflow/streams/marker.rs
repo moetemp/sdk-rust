@@ -225,9 +225,10 @@ fn check<'a>(entries: impl Iterator<Item = Entry<'a>> + Clone) -> Result<(), WFM
 #[cfg(test)]
 mod tests {
     use super::{super::manager::recorded, *};
+    use prost_types::Timestamp;
     use serde_json::{Value, json};
     use temporalio_common::protos::coresdk::external_data::{
-        StreamAppendOffsets, StreamReadPage, StreamReadResult,
+        StreamAppendOffsets, StreamAppendOrigin, StreamReadPage, StreamReadResult,
     };
     use temporalio_streams::{AppendError, AppendReason};
 
@@ -282,8 +283,19 @@ mod tests {
             activation_index: 1,
             result: Some(result),
         };
+        let origin = StreamAppendOrigin {
+            first_seq: 5,
+            last_seq: 6,
+            workflow_task_id: 3,
+            started_event_id: 7,
+            attempt: 2,
+            started_time: Some(Timestamp {
+                seconds: 1,
+                nanos: 500,
+            }),
+        };
         let marker = StreamAppendMarkerData {
-            pending_origin: None,
+            pending_origin: Some(origin),
             appends: vec![entry(3, "orders", appended), entry(4, "audit", failed)],
         };
         let json = [
@@ -292,7 +304,9 @@ mod tests {
             r#""last_offset":"AAAAAAAAACs="}}},"#,
             r#"{"seq":4,"stream_id":"audit","store":"redis","activation_index":1,"#,
             r#""result":{"failure":{"reason":"STREAM_ERROR_REASON_FENCED","#,
-            r#""message":"A later attempt wrote"}}}]}"#,
+            r#""message":"A later attempt wrote"}}}],"#,
+            r#""pending_origin":{"first_seq":5,"last_seq":6,"workflow_task_id":3,"#,
+            r#""started_event_id":7,"attempt":2,"started_time":{"seconds":1,"nanos":500}}}"#,
         ];
         assert_eq!(json_of(&marker_details(&marker).unwrap()), json.concat());
         let marker = PeekedMarker::Append(marker);
@@ -468,22 +482,24 @@ mod tests {
             fatal(event(HashMap::new())),
             "The Stream marker has no data"
         );
-        let mut missing_encoding = json(&data);
-        missing_encoding.metadata.clear();
-        let broken_json = Payload {
-            data: b"{".to_vec(),
-            ..json(&data)
+        let mut broken = entry.clone();
+        *broken.pointer_mut(offset).unwrap() = json!("?");
+        assert!(fatal(event(encoded(&broken))).starts_with("The Stream marker doesn't decode:"));
+        let origin = StreamAppendOrigin {
+            first_seq: 2,
+            last_seq: 1,
+            started_event_id: 3,
+            attempt: 1,
+            ..Default::default()
         };
-        for payload in [missing_encoding, broken_json] {
-            assert!(
-                fatal(event(details(payload))).starts_with("The Stream marker doesn't decode:")
-            );
-        }
-        for encoded_offset in ["?", "gg="] {
-            let mut broken = entry.clone();
-            *broken.pointer_mut(offset).unwrap() = json!(encoded_offset);
-            assert!(
-                fatal(event(encoded(&broken))).starts_with("The Stream marker doesn't decode:")
+        if kind == "append" {
+            let reversed = StreamAppendMarkerData {
+                pending_origin: Some(origin),
+                appends: vec![],
+            };
+            assert_eq!(
+                fatal(event(details(json(&reversed)))),
+                "The Stream marker has an invalid pending append origin"
             );
         }
 

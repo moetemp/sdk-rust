@@ -440,13 +440,10 @@ async fn append(
         }
         match &answer {
             Err(error) if is_outage(error) => {
-                note.set(Some(error));
+                note.set(error);
                 tokio::time::sleep(next_wait(&mut waits)).await;
             }
-            _ => {
-                note.set(None);
-                return answer;
-            }
+            _ => return answer,
         }
     }
 }
@@ -477,19 +474,18 @@ struct Note {
 }
 
 impl Note {
-    fn set(&self, error: Option<&dyn fmt::Display>) {
+    /// Keeps the failure of a try while the call waits for the next one.
+    fn set(&self, error: &dyn fmt::Display) {
         let mut tasks = self.tasks.lock();
         let task = tasks
             .get_mut(&self.run_id)
             .and_then(|run| run.get_mut(&self.call_id));
         if let Some(task) = task {
-            task.outage = error.map(|error| {
-                format!(
-                    "StreamStoreUnavailable: {}: {}",
-                    self.what,
-                    cut(error.to_string())
-                )
-            });
+            task.outage = Some(format!(
+                "StreamStoreUnavailable: {}: {}",
+                self.what,
+                cut(error.to_string())
+            ));
         }
     }
 
@@ -527,9 +523,8 @@ pub(super) fn recorded<R: Copy + Into<StreamErrorReason>>(error: &StreamError<R>
     }
 }
 
-/// Returns the failure that Workflow code gets for a failed call that a marker recorded. Its type
-/// is the reason's token, and its details hold the encoded
-/// [`StreamErrorDetails`](temporalio_streams::proto::StreamErrorDetails).
+/// Returns the failure that Workflow code gets for a recorded one. Its type is the reason's
+/// token, and its details hold the encoded `StreamErrorDetails`.
 pub(super) fn failure_of(recorded: &StreamFailure) -> Failure {
     let reason = StreamErrorReason::from_str_name(&recorded.reason)
         .expect("The decode of a marker checks the reason of each failure");
@@ -587,7 +582,7 @@ pub(super) mod tests {
     };
     use crate::{
         telemetry::metrics::{MetricsCallBuffer, stream_store},
-        test_help::stream_store::{MemoryStore, Op as StoreOp},
+        test_help::stream_store::{MemoryStore, Op as StoreOp, Request as StoreRequest},
     };
     use prost::Message;
     use prost_types::Timestamp;
@@ -676,7 +671,7 @@ pub(super) mod tests {
                         body: Some(Payload::default()),
                     }],
                 },
-                "a".to_string(),
+                format!("r{call_id}"),
             ),
         })
     }
@@ -713,6 +708,20 @@ pub(super) mod tests {
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert!(manager.outage("a").is_some());
         manager.dispatch("a", vec![Request::Stop(3)], no_metrics);
+        let tries_of_3 = || {
+            let of_3 = |request: &StoreRequest| match request {
+                StoreRequest::Append(_, id) => id == "r3",
+                StoreRequest::Read(_) => false,
+            };
+            store
+                .requests()
+                .iter()
+                .filter(|request| of_3(request))
+                .count()
+        };
+        let tries = tries_of_3();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(tries_of_3(), tries);
         manager.cancel_run("a");
         assert_eq!(manager.outage("a"), None);
         assert!(manager.outage("b").is_some());
