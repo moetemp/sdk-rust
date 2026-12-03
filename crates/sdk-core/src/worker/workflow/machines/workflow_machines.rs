@@ -468,6 +468,15 @@ impl WorkflowMachines {
         self.streams.set_task(task);
     }
 
+    fn can_execute_local_work(&self) -> bool {
+        // Replay can finish on trailing events or an empty sequence. Only a newer Workflow Task
+        // gives local work an attempt to run on.
+        !self.replaying
+            && !self.update_only_task
+            && self.last_history_from_server.wft_started_id
+                > self.last_history_from_server.previous_wft_started_id
+    }
+
     pub(in crate::worker::workflow) fn drain_stream_requests(&mut self) -> Vec<StreamRequest> {
         self.streams.take_requests()
     }
@@ -787,8 +796,9 @@ impl WorkflowMachines {
             });
             if accepts_update {
                 self.update_only_task = false;
-                // Unmatched operations wait for acceptance when replay ends on an Update-only task.
-                self.streams.start_unrecorded_operations()?;
+                if self.can_execute_local_work() {
+                    self.streams.start_unrecorded_operations()?;
+                }
             } else if results.iter().any(|cmd| {
                 !matches!(
                     &cmd.variant,
@@ -1122,13 +1132,7 @@ impl WorkflowMachines {
         if !self.replaying && !pending_jobs.is_empty() {
             self.update_only_task = !Self::has_non_update_jobs(pending_jobs);
         }
-        // An empty sequence ends replay. Only a new Workflow Task can start unmatched local
-        // work. A legacy query may have consumed its started event already.
-        if !self.replaying
-            && !self.update_only_task
-            && self.last_history_from_server.wft_started_id
-                > self.last_history_from_server.previous_wft_started_id
-        {
+        if self.can_execute_local_work() {
             self.streams.start_unrecorded_operations()?;
             let mut resps = vec![];
             for (k, mach) in self.all_machines.iter_mut() {
@@ -1715,7 +1719,8 @@ impl WorkflowMachines {
                     .map_err(|e| {
                         fatal!("Invalid schedule local activity request (seq {seq}): {e}")
                     })?;
-                    if !self.replaying
+                    let execute = self.can_execute_local_work();
+                    if execute
                         && attrs.local_activity_origin.is_none()
                         && attrs.original_schedule_time.is_none()
                     {
@@ -1727,7 +1732,7 @@ impl WorkflowMachines {
                     }
                     let (la, mach_resp) = new_local_activity(
                         attrs,
-                        self.replaying,
+                        !execute,
                         self.current_wf_time,
                         self.observed_internal_flags.clone(),
                     )?;
@@ -1917,8 +1922,7 @@ impl WorkflowMachines {
                     );
                 }
                 WFCommandVariant::AppendToStream(attrs) => {
-                    self.streams
-                        .append(attrs, self.replaying || self.update_only_task)?;
+                    self.streams.append(attrs, !self.can_execute_local_work())?;
                 }
             }
         }
