@@ -1370,11 +1370,9 @@ impl ManagedRun {
                 && machines_wft_response.only_rejects_updates();
             // Broken evictions cannot pass should_respond or contain query responses. Keep this
             // fallback to avoid sending buffered output if those invariants regress.
-            let (commands, messages, pending_local_activity_seqs) = if self.am_broken
-                && data.activation_was_eviction
-            {
+            let (commands, messages) = if self.am_broken && data.activation_was_eviction {
                 dbg_panic!("Attempted to report a successful completion for a broken evicted run");
-                (vec![], vec![], vec![])
+                (vec![], vec![])
             } else {
                 machines_wft_response.mark_open_stream_calls();
                 let mut commands: Vec<_> = machines_wft_response.commands().collect();
@@ -1389,16 +1387,10 @@ impl ManagedRun {
                 {
                     commands = vec![commands.swap_remove(fail_ix)];
                 }
-                (
-                    commands,
-                    machines_wft_response.messages(),
-                    machines_wft_response.take_local_activity_origins(),
-                )
+                (commands, machines_wft_response.messages())
             };
 
             let attempt = self.wft.as_ref().map(|t| t.info.attempt).unwrap_or(1);
-            let mut sdk_metadata = machines_wft_response.metadata_for_complete();
-            sdk_metadata.pending_local_activity_seqs = pending_local_activity_seqs;
             ActivationCompleteOutcome::ReportWFTSuccess(ServerCommandsWithWorkflowInfo {
                 task_token: data.task_token,
                 workflow_id,
@@ -1407,7 +1399,7 @@ impl ManagedRun {
                     commands,
                     messages,
                     query_responses,
-                    sdk_metadata,
+                    sdk_metadata: machines_wft_response.metadata_for_complete(),
                     versioning_behavior: data.versioning_behavior,
                     attempt,
                 },

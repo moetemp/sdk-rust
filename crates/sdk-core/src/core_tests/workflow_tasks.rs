@@ -2158,15 +2158,14 @@ async fn eviction_requested_during_activation_cancels_la_before_evicting(
     let mut mock_cfg = la_cancel_mock_cfg();
     mock_cfg.num_expected_completions = Some(1.into());
     mock_cfg.completion_mock_fn = Some(Box::new(|c| {
-        let [result] = c.commands.as_slice() else {
+        let [marker] = c.commands.as_slice() else {
             panic!(
-                "Expected only the completed LA result, got {:?}",
+                "Expected only the completed LA's marker, got {:?}",
                 c.commands
             );
         };
-        assert_eq!(c.sdk_metadata.pending_local_activity_seqs, [2]);
-        let Some(Attributes::RecordMarkerCommandAttributes(marker)) = &result.attributes else {
-            panic!("Expected LA result marker, got {result:?}");
+        let Some(Attributes::RecordMarkerCommandAttributes(marker)) = &marker.attributes else {
+            panic!("Expected LA marker, got {marker:?}");
         };
         assert!(marker.failure.is_none());
         let (metadata, result) = extract_local_activity_marker_details(&mut marker.details.clone());
