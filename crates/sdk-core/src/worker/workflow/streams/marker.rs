@@ -283,7 +283,7 @@ mod tests {
         };
         let origin = StreamAppendOrigin {
             workflow_task_id: 3,
-            started_event_id: 7,
+            started_event_id: 9,
             attempt: 2,
             started_time: Some(Timestamp {
                 seconds: 1,
@@ -301,7 +301,7 @@ mod tests {
             r#"{"seq":4,"stream_id":"audit","store":"redis","activation_index":1,"#,
             r#""result":{"failure":{"reason":"STREAM_ERROR_REASON_FENCED","#,
             r#""message":"A later attempt wrote"}}}],"#,
-            r#""pending_origin":{"workflow_task_id":3,"started_event_id":7,"attempt":2,"#,
+            r#""pending_origin":{"workflow_task_id":3,"started_event_id":9,"attempt":2,"#,
             r#""started_time":{"seconds":1,"nanos":500}}}"#,
         ];
         assert_eq!(json_of(&marker_details(&marker).unwrap()), json.concat());
