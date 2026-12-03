@@ -1207,7 +1207,6 @@ impl Debug for ServerCommandsWithWorkflowInfo {
 }
 
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant)]
 pub(crate) enum ActivationAction {
     /// We should respond that the workflow task is complete
     WftComplete {
