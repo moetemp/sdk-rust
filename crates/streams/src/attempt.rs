@@ -23,8 +23,8 @@ use crate::proto::{
 /// The ids of each kind are:
 ///
 /// - A Workflow has a namespace, a Workflow id, a run id and a Workflow Task id.
-/// - A Local Activity has a namespace, a Workflow id, a run id, the seq of its first schedule and
-///   its original Activity id.
+/// - A Local Activity has a namespace, a Workflow id, a run id, its original Activity id and the
+///   seq of its first schedule.
 /// - An Activity that a Workflow scheduled has a namespace, a Workflow id, a run id, an Activity
 ///   id, and the id of its scheduled event as a number id.
 /// - A Standalone Activity has a namespace, an Activity id and a run id.
@@ -90,8 +90,8 @@ pub(crate) fn kind_ids(kind: &Kind) -> (u8, Vec<(&'static str, Id<'_>)>) {
                 (namespace_id, Id::Text(namespace)),
                 (workflow, Id::Text(workflow_id)),
                 (run, Id::Text(run_id)),
-                ("Local Activity seq", Id::Number(i64::from(*seq))),
                 (activity, Id::Text(activity_id)),
+                ("Local Activity seq", Id::Number(i64::from(*seq))),
             ],
         ),
         Kind::WorkflowActivity(WorkflowActivityProducer {
@@ -345,8 +345,8 @@ mod tests {
         };
         let hex =
             |bytes: &[u8]| -> String { bytes.iter().map(|byte| format!("{byte:02x}")).collect() };
-        // The ids `n`, `w`, `r` and `a` of the test Producers, and the scheduled event id 5, each
-        // after its length.
+        // The ids `n`, `w`, `r` and `a` of the test Producers, and the number id 5, each after its
+        // length.
         let (n, w, r, a) = ("000000016e", "0000000177", "0000000172", "0000000161");
         let e = "000000080000000000000005";
         let activity_attempt = "0000000068e778013b9ac9ff00000002000000000000000000000000";
@@ -363,8 +363,8 @@ mod tests {
                 "0000000000000008000000020000000068e778000000000500000000",
             ),
             (
-                local_activity(0, WorkflowTaskAttempt { attempt: 1, ..task }, 3),
-                Some(format!("02{n}{w}{r}000000080000000000000000{a}")),
+                local_activity(5, WorkflowTaskAttempt { attempt: 1, ..task }, 3),
+                Some(format!("02{n}{w}{r}{a}{e}")),
                 "0000000000000008000000010000000068e778000000000500000003",
             ),
             (
