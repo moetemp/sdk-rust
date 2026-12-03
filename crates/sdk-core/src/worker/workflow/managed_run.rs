@@ -274,6 +274,8 @@ impl ManagedRun {
             }
             r
         };
+        self.streams
+            .dispatch(self.wfm.machines.drain_stream_requests());
 
         if activation.jobs.is_empty() {
             if self.wfm.machines.outstanding_local_work() > 0 {
@@ -826,6 +828,8 @@ impl ManagedRun {
             let mut new_local_acts = self.wfm.drain_queued_local_activities();
             self.stamp_dispatching_task(&mut new_local_acts);
             self.sink_la_requests(new_local_acts)?;
+            self.streams
+                .dispatch(self.wfm.machines.drain_stream_requests());
 
             if self.wfm.machines.outstanding_local_work() == 0 {
                 Ok(None)
@@ -937,6 +941,8 @@ impl ManagedRun {
             return self._check_more_activations();
         }
         self.wfm.notify_of_local_result(res)?;
+        self.streams
+            .dispatch(self.wfm.machines.drain_stream_requests());
         if self.activation.is_none() {
             self._check_more_activations()
         } else {
@@ -1152,8 +1158,6 @@ impl ManagedRun {
                         }
                     }
                 }
-                self.streams
-                    .dispatch(self.wfm.machines.drain_stream_requests());
                 let r = match maybe_act {
                     Some(ActivationOrAuto::LangActivation(activation)) => {
                         if activation.jobs.is_empty() {
