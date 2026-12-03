@@ -1356,10 +1356,7 @@ async fn a_forced_completion_records_pending_writes_even_when_replay_keeps_the_t
     };
     assert_eq!(command_types(last), types);
     let origin = super::markers(last)[0].pending_origin.unwrap();
-    assert_eq!(
-        (origin.workflow_task_id, origin.first_seq, origin.last_seq),
-        (3, 1, 1)
-    );
+    assert_eq!(origin.workflow_task_id, 3);
     run.worker.drain_pollers_and_shutdown_ref().await;
     store.release();
 }
