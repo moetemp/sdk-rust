@@ -640,9 +640,15 @@ mod tests {
         assert!(manager.outage("a").is_some());
         manager.dispatch("a", vec![Request::Stop(3)]);
         let tries_of_3 = || {
-            let requests = store.requests().into_iter();
-            let of_3 = |request: &StoreRequest| matches!(request, StoreRequest::Append(_, id) if id == "r3");
-            requests.filter(of_3).count()
+            let of_3 = |request: &StoreRequest| match request {
+                StoreRequest::Append(_, id) => id == "r3",
+                StoreRequest::Read(_) => false,
+            };
+            store
+                .requests()
+                .iter()
+                .filter(|request| of_3(request))
+                .count()
         };
         let tries = tries_of_3();
         tokio::time::sleep(Duration::from_secs(10)).await;
