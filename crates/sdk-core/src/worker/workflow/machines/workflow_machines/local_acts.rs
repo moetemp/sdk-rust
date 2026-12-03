@@ -4,7 +4,7 @@ use crate::{
     worker::{ExecutingLAId, LocalActRequest, NewLocalAct},
 };
 use std::{
-    collections::{BTreeSet, HashSet, VecDeque},
+    collections::{HashSet, VecDeque},
     time::SystemTime,
 };
 use temporalio_common::protos::temporal::api::common::v1::WorkflowExecution;
@@ -18,9 +18,6 @@ struct Preresolution {
 
 #[derive(Default)]
 pub(super) struct LocalActivityData {
-    /// Seq #s of first attempts that the current WFT scheduled and that have no result yet. When
-    /// the WFT completes, Core records their origin, so a replay can give them the same origin.
-    pending_origins: BTreeSet<u32>,
     /// Queued local activity requests which need to be executed
     new_requests: Vec<ValidScheduleLA>,
     /// Queued cancels that need to be dispatched
@@ -40,23 +37,6 @@ pub(super) struct LocalActivityData {
 }
 
 impl LocalActivityData {
-    /// Notes a first attempt that the current WFT scheduled. If it has no result when the WFT
-    /// completes, the completion records its origin.
-    pub(super) fn add_pending_origin(&mut self, seq: u32) {
-        self.pending_origins.insert(seq);
-    }
-
-    /// The result marker of the local activity records its origin, so the WFT completion
-    /// doesn't have to.
-    pub(super) fn remove_pending_origin(&mut self, seq: u32) {
-        self.pending_origins.remove(&seq);
-    }
-
-    /// Takes the seq #s whose origin the WFT completion must record.
-    pub(super) fn take_pending_origins(&mut self) -> BTreeSet<u32> {
-        std::mem::take(&mut self.pending_origins)
-    }
-
     pub(super) fn enqueue(&mut self, act: ValidScheduleLA) {
         self.new_requests.push(act);
     }
