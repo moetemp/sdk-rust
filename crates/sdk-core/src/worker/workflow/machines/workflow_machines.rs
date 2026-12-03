@@ -169,9 +169,6 @@ pub(crate) struct WorkflowMachines {
     /// Set if the current WFT is already complete and that completion event had legacy build-id
     /// or a deployment version in it. Will use an empty deployment name if it's legacy build-id.
     current_wft_deployment_info: Option<WorkerDeploymentVersion>,
-    /// The `started_event_id` of the last task completion that this run applied from History.
-    /// It is the origin task of the Local Activities that the next completion lists as pending.
-    last_completed_wft_started_id: i64,
 
     all_machines: SlotMap<MachineKey, Machines>,
     /// If a machine key is in this map, that machine was created internally by core, not as a
@@ -384,7 +381,6 @@ impl WorkflowMachines {
             suggest_continue_as_new_reasons: Default::default(),
             target_worker_deployment_version_changed: false,
             current_wft_deployment_info: None,
-            last_completed_wft_started_id: 0,
             all_machines: Default::default(),
             machine_is_core_created: Default::default(),
             machines_by_event_id: Default::default(),
@@ -1117,22 +1113,6 @@ impl WorkflowMachines {
                 self.handle_protocol_message(msg)?;
             }
 
-            if let Some(history_event::Attributes::WorkflowTaskCompletedEventAttributes(wtc)) =
-                &event.attributes
-            {
-                // A pending Local Activity got its origin from the completion before this one, so
-                // restore it before this completion takes that place.
-                if let Some(metadata) = wtc.sdk_metadata.as_ref()
-                    && !metadata.pending_local_activity_seqs.is_empty()
-                {
-                    self.restore_local_activity_origins(
-                        &metadata.pending_local_activity_seqs,
-                        self.last_completed_wft_started_id,
-                    )?;
-                }
-                self.last_completed_wft_started_id = wtc.started_event_id;
-            }
-
             if do_handle_event {
                 let eho = self.handle_event(
                     HistEventData {
@@ -1539,26 +1519,6 @@ impl WorkflowMachines {
     /// already an event corresponding to the result of some protocol message which would have
     /// existed to create that result.
     #[instrument(skip(self))]
-    /// Gives the Local Activities that a completed task left without a result the origin that
-    /// they had when that task scheduled them. A live run already has the origin, so this changes
-    /// nothing there.
-    fn restore_local_activity_origins(
-        &mut self,
-        seqs: &[u32],
-        workflow_task_id: i64,
-    ) -> Result<()> {
-        for &seq in seqs {
-            let key = self.get_machine_key(CommandID::LocalActivity(seq))?;
-            let Machines::LocalActivityMachine(lam) = self.machine_mut(key) else {
-                return Err(nondeterminism!(
-                    "Local Activity {seq} in the task completion metadata has no matching schedule"
-                ));
-            };
-            lam.restore_origin(workflow_task_id);
-        }
-        Ok(())
-    }
-
     fn handle_protocol_message(&mut self, message: IncomingProtocolMessage) -> Result<()> {
         static SEQIDERR: &str = "Update request messages must contain an event sequencing id! \
                                  This is a server bug.";
@@ -1658,10 +1618,6 @@ impl WorkflowMachines {
                     );
                 }
                 MachineResponse::IssueNewCommand(c) => {
-                    if let Machines::LocalActivityMachine(lam) = self.machine(smk) {
-                        let seq = lam.seq();
-                        self.local_activity_data.remove_pending_origin(seq);
-                    }
                     self.current_wf_task_commands.push_back(CommandAndMachine {
                         command: c,
                         owner: CommandOwner::Machine(smk),
@@ -1854,15 +1810,15 @@ impl WorkflowMachines {
                         fatal!("Invalid schedule local activity request (seq {seq}): {e}")
                     })?;
                     let execute = self.can_execute_local_work();
-                    if execute
-                        && attrs.local_activity_origin.is_none()
+                    // The first schedule gives a Local Activity its origin, also on replay. A
+                    // retry after a backoff timer has the origin that lang passed on.
+                    if attrs.local_activity_origin.is_none()
                         && attrs.original_schedule_time.is_none()
                     {
                         attrs.local_activity_origin = Some(LocalActivityOrigin {
-                            workflow_task_id: self.last_history_from_server.previous_wft_started_id,
+                            seq,
                             activity_id: attrs.activity_id.clone(),
                         });
-                        self.local_activity_data.add_pending_origin(seq);
                     }
                     let (la, mach_resp) = new_local_activity(
                         attrs,
@@ -2269,20 +2225,6 @@ pub(crate) struct MachinesWFTResponseContent<'a> {
 }
 
 impl MachinesWFTResponseContent<'_> {
-    /// A task heartbeat can complete before an Activity result exists. The task completion lists
-    /// those Activities, so a replay gives them the origin that they had, also if it combines this
-    /// task with a later one. Their origin task is the completion before this one in History.
-    ///
-    /// The list is set only when first attempts that this task scheduled still have no result,
-    /// and each Local Activity is in at most one completion.
-    pub(crate) fn take_local_activity_origins(&mut self) -> Vec<u32> {
-        let seqs = self.me.local_activity_data.take_pending_origins();
-        if self.me.workflow_is_finished() {
-            return vec![];
-        }
-        seqs.into_iter().collect()
-    }
-
     pub(crate) fn commands(&self) -> Peekable<impl Iterator<Item = ProtoCommand> + '_> {
         self.me.get_commands().peekable()
     }

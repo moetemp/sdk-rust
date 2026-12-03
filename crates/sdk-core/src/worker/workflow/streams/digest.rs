@@ -104,7 +104,7 @@ fn producer_fields(h: &mut Sha256, kind: Option<&Kind>) {
             for id in [&a.namespace, &a.workflow_id, &a.run_id] {
                 part(h, id.as_bytes());
             }
-            h.update(a.workflow_task_id.to_be_bytes());
+            h.update(i64::from(a.seq).to_be_bytes());
             part(h, a.activity_id.as_bytes());
             return optional(h, a.attempt, |h, a| {
                 optional(h, a.task, task);
@@ -241,10 +241,10 @@ mod tests {
                 assert!(hashes.insert(digest(&[record])));
             }
         }
-        for workflow_task_id in [0, 1] {
+        for seq in [0, 1] {
             let kind = Kind::LocalActivity(LocalActivityProducer {
                 activity_id: "scheduled".into(),
-                workflow_task_id,
+                seq,
                 ..Default::default()
             });
             let record = StreamRecord {
