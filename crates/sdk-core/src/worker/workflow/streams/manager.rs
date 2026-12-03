@@ -381,10 +381,8 @@ async fn read_page(
     }
 }
 
-/// Resends the request while the Store is in an outage. The loop needs no time limit, because the
-/// run fails its Workflow Task at the heartbeat if a call still has no answer after a failed try.
-/// Resending is safe, because a Store doesn't write a batch again while it remembers the request
-/// id.
+/// Resends the request while the Store is in an outage. The run fails its Workflow Task at the
+/// heartbeat, so the loop needs no time limit. The request id keeps a resend from a second write.
 async fn tries<T, R, F>(
     settings: StreamSettings,
     note: &Note,
@@ -398,16 +396,13 @@ where
     loop {
         let error = match tokio::time::timeout(settings.try_deadline, send()).await {
             Ok(Err(error)) if is_outage(&error) => error,
-            Ok(answer) => {
-                note.set(None);
-                return answer;
-            }
+            Ok(answer) => return answer,
             Err(_) => StreamError::store_unavailable(format!(
                 "The Store gave no answer in {:?}",
                 settings.try_deadline
             )),
         };
-        note.set(Some(&error));
+        note.set(&error);
         tokio::time::sleep(next_wait(&mut waits)).await;
     }
 }
@@ -438,19 +433,18 @@ struct Note {
 }
 
 impl Note {
-    fn set(&self, error: Option<&dyn fmt::Display>) {
+    /// Keeps the failure of a try while the call waits for the next one.
+    fn set(&self, error: &dyn fmt::Display) {
         let mut tasks = self.tasks.lock();
         let task = tasks
             .get_mut(&self.run_id)
             .and_then(|run| run.get_mut(&self.call_id));
         if let Some(task) = task {
-            task.outage = error.map(|error| {
-                format!(
-                    "StreamStoreUnavailable: {}: {}",
-                    self.what,
-                    cut(error.to_string())
-                )
-            });
+            task.outage = Some(format!(
+                "StreamStoreUnavailable: {}: {}",
+                self.what,
+                cut(error.to_string())
+            ));
         }
     }
 
@@ -481,9 +475,8 @@ pub(super) fn recorded<R: Copy + Into<StreamErrorReason>>(error: &StreamError<R>
     }
 }
 
-/// Returns the failure that Workflow code gets for a failed call that a marker recorded. Its type
-/// is the reason's token, and its details hold the encoded
-/// [`StreamErrorDetails`](temporalio_streams::proto::StreamErrorDetails).
+/// Returns the failure that Workflow code gets for a recorded one. Its type is the reason's
+/// token, and its details hold the encoded `StreamErrorDetails`.
 pub(super) fn failure_of(recorded: &StreamFailure) -> Failure {
     let reason = StreamErrorReason::from_str_name(&recorded.reason)
         .expect("The decode of a marker checks the reason of each failure");
@@ -539,7 +532,7 @@ mod tests {
         },
         *,
     };
-    use crate::test_help::stream_store::{MemoryStore, Op as StoreOp};
+    use crate::test_help::stream_store::{MemoryStore, Op as StoreOp, Request as StoreRequest};
     use prost::Message;
     use prost_types::Timestamp;
     use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -609,7 +602,7 @@ mod tests {
                         body: Some(Payload::default()),
                     }],
                 },
-                "a".to_string(),
+                format!("r{call_id}"),
             ),
         })
     }
@@ -646,6 +639,14 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert!(manager.outage("a").is_some());
         manager.dispatch("a", vec![Request::Stop(3)]);
+        let tries_of_3 = || {
+            let requests = store.requests().into_iter();
+            let of_3 = |request: &StoreRequest| matches!(request, StoreRequest::Append(_, id) if id == "r3");
+            requests.filter(of_3).count()
+        };
+        let tries = tries_of_3();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(tries_of_3(), tries);
         manager.cancel_run("a");
         assert_eq!(manager.outage("a"), None);
         assert!(manager.outage("b").is_some());

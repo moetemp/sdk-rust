@@ -11,11 +11,10 @@ use super::{
 };
 use crate::worker::workflow::{
     WFMachinesError,
-    activation_order::ResultActivation,
     machines::stream_append_state_machine::{AppendPlacement, StreamAppendMachine},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     fmt, mem,
     time::Duration,
 };
@@ -142,14 +141,6 @@ impl ReplayResults {
         Ok(())
     }
 
-    fn first_unmatched(&self) -> Option<(u64, CallKey)> {
-        let appends = (self.unmatched_appends.iter())
-            .map(|(seq, a)| (a.activation_index, CallKey::Append(*seq)));
-        let reads = (self.unmatched_reads.iter())
-            .map(|(seq, r)| (r.entry.activation_index, CallKey::Read(*seq)));
-        appends.chain(reads).min()
-    }
-
     fn match_read(&mut self, seq: u32, read: &mut Read) -> Result<(), WFMachinesError> {
         let Some(held) = self.unmatched_reads.remove(&seq) else {
             return Ok(());
@@ -177,14 +168,12 @@ impl ReplayResults {
         Ok(())
     }
 
-    fn has_due_result(&self, group: ResultActivation) -> bool {
-        self.ready
-            .first_key_value()
-            .is_some_and(|((index, _), _)| group.stream_is_due(*index))
+    fn has_due_result(&self, activation: u64) -> bool {
+        (self.ready.first_key_value()).is_some_and(|((index, _), _)| *index <= activation)
     }
 
-    fn take_due_result(&mut self, group: ResultActivation) -> Option<((u64, CallKey), Ready)> {
-        if self.has_due_result(group) {
+    fn take_due_result(&mut self, activation: u64) -> Option<((u64, CallKey), Ready)> {
+        if self.has_due_result(activation) {
             self.ready.pop_first()
         } else {
             None
@@ -485,44 +474,52 @@ impl WorkflowStreamState {
             }
         };
         self.done.insert(call);
-        self.leave_queue(&queue, call);
+        // Only the head of a queue runs, so this call is the head, and the next one can start.
+        if let Some(calls) = self.queues.get_mut(&queue) {
+            calls.pop_front();
+            if calls.is_empty() {
+                self.queues.remove(&queue);
+            }
+        }
+        self.start_head(&queue);
         Ok(true)
     }
 
-    pub(in crate::worker::workflow) fn has_jobs(&self, group: ResultActivation) -> bool {
+    /// Returns true if the activation with the index `activation` has a Stream result to give.
+    pub(in crate::worker::workflow) fn has_jobs(&self, activation: u64) -> bool {
         // A run that stopped its calls gives no result, even one that History has.
         !self.stopped
-            && (self.replay.has_due_result(group)
+            && (self.replay.has_due_result(activation)
                 || (self.task.is_open() && self.done.first().is_some_and(|c| self.fits(*c))))
     }
 
     pub(in crate::worker::workflow) fn take_jobs(
         &mut self,
-        group: ResultActivation,
-    ) -> Vec<(u64, workflow_activation_job::Variant)> {
+        activation: u64,
+    ) -> Vec<workflow_activation_job::Variant> {
         // Another job can ask for an activation after the last command dropped the calls.
         if self.stopped {
             return vec![];
         }
         let mut jobs = vec![];
-        while let Some(((index, call), ready)) = self.replay.take_due_result(group) {
+        while let Some(((index, call), ready)) = self.replay.take_due_result(activation) {
             let job = match ready {
                 Ready::Append(seq) => self.deliver_append(seq, index),
                 Ready::Read(entry, records) => read_job(&entry, records).into(),
             };
             self.leave(call);
-            jobs.push((index, job));
+            jobs.push(job);
         }
         if !self.task.is_open() {
             return jobs;
         }
         while let Some(&call) = self.done.first() {
-            let Some(job) = self.record(call, group.index) else {
+            let Some(job) = self.record(call, activation) else {
                 break;
             };
             self.done.remove(&call);
             self.leave(call);
-            jobs.push((group.index, job));
+            jobs.push(job);
         }
         jobs
     }
@@ -576,18 +573,6 @@ impl WorkflowStreamState {
         let PeekedMarker::Append(data) = data else {
             return Ok(());
         };
-        for entry in &data.appends {
-            if !self
-                .notified_appends
-                .get(&entry.seq)
-                .is_some_and(StreamAppendMachine::waiting_for_marker)
-            {
-                return Err(WFMachinesError::Nondeterminism(format!(
-                    "History records Stream append {} before its result or after its marker",
-                    entry.seq
-                )));
-            }
-        }
         if let Some(origin) = data.pending_origin {
             if origin.last_seq > self.last_append {
                 return Err(WFMachinesError::Nondeterminism(format!(
@@ -612,7 +597,7 @@ impl WorkflowStreamState {
         for entry in &data.appends {
             self.notified_appends
                 .remove(&entry.seq)
-                .expect("A validated append is present")
+                .expect("Workflow code got each result of the marker")
                 .marker_recorded();
         }
         Ok(())
@@ -639,7 +624,8 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// Starts unmatched calls after replay. Calls from a completed task keep its original stamp.
+    /// Starts the calls that History has no result for. A call that a completed task issued keeps
+    /// that task as its origin.
     pub(crate) fn start_unrecorded_operations(&mut self) -> Result<(), WFMachinesError> {
         if self.stopped {
             return Ok(());
@@ -676,26 +662,20 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// Drops each call at a command that ends the Workflow, as Core drops a Local Activity there.
-    /// The markers keep the results that Workflow code already got in the task.
-    pub(crate) fn stop_for_terminal(&mut self) {
-        let mut unsent = HashSet::new();
-        self.requests.retain(|request| match request {
-            Request::Run(call) => {
-                unsent.insert(call.call_id);
-                false
-            }
-            Request::Stop(_) => true,
-        });
+    /// Drops each call, as Core drops a Local Activity at a command that ends the Workflow. The
+    /// markers keep the results that Workflow code already got in the task.
+    pub(crate) fn stop(&mut self) {
+        // A call that Core didn't send yet must not start.
+        self.requests
+            .retain(|request| matches!(request, Request::Stop(_)));
         let appends = mem::take(&mut self.appends)
             .into_values()
-            .filter_map(StreamAppendMachine::stop);
+            .filter_map(|append| append.call_id());
         let reads = (self.reads.values()).filter_map(|read| match read.state {
             ReadState::Running(call_id, ..) => Some(call_id),
             _ => None,
         });
         let running = appends.chain(reads);
-        let running = running.filter(|call_id| !unsent.contains(call_id));
         self.requests.extend(running.map(Request::Stop));
         self.stopped = true;
         self.reads.clear();
@@ -805,10 +785,6 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    pub(crate) fn has_marker(&self) -> bool {
-        self.marked
-    }
-
     /// Returns the number of live calls that hold the task open, as a Local Activity does. A read
     /// holds it only before its read limit and while the task has no work for the server
     /// (`has_work_for_server`), so a command waits for no more than one check. A check always holds
@@ -854,12 +830,6 @@ impl WorkflowStreamState {
     /// Returns the activation of the first result from History whose call Workflow code issued.
     pub(crate) fn next_ready_activation(&self) -> Option<u64> {
         self.replay.ready.keys().next().map(|(at, _)| *at)
-    }
-
-    /// Returns the activation of the first result from History whose call Workflow code hasn't
-    /// issued.
-    pub(crate) fn first_held_activation(&self) -> Option<u64> {
-        self.replay.first_unmatched().map(|(at, _)| at)
     }
 
     /// Returns the append marker of the live results that the last [`Self::take_jobs`] gave, if it
@@ -939,25 +909,6 @@ impl WorkflowStreamState {
 
     pub(crate) fn take_requests(&mut self) -> Vec<Request> {
         mem::take(&mut self.requests)
-    }
-
-    /// Drops every call, the markers of the activation and the entries of History, and leaves the
-    /// run with no task, as a failed task does. The run records no call after this.
-    pub(crate) fn stop(&mut self) {
-        self.stop_for_terminal();
-        self.task = TaskState::NoTask;
-        self.notified_appends.clear();
-        self.replay = ReplayResults::default();
-        self.marker = StreamAppendMarkerData::default();
-        self.read_marker = StreamReadMarkerData::default();
-        self.marked = false;
-        self.read_limit_passed = false;
-        self.task_record_bytes = 0;
-        self.task_read_results = 0;
-        self.hold_checks = false;
-        self.held_pages.clear();
-        self.more_after.clear();
-        self.requests.clear();
     }
 
     /// Gives a ref with no Store name the Store of the Worker's runtime under the empty name, else
@@ -1101,9 +1052,8 @@ impl WorkflowStreamState {
         Some(job)
     }
 
-    /// Starts the call at the head of each queue, and each read that waits, once the run is live
-    /// and its task is open. It runs only when the task opens and at go-live, since every other
-    /// change starts its own calls.
+    /// Starts the head of each queue and each read that waits, when the task opens and when the
+    /// run goes live. Any other change starts its own calls.
     fn start_heads(&mut self) {
         if !self.task.is_open() {
             return;
@@ -1168,24 +1118,6 @@ impl WorkflowStreamState {
             CallKey::Read(seq) => {
                 self.reads.remove(&seq);
             }
-        }
-    }
-
-    /// Removes `call` from its queue. If it was the head, the next call of the queue starts.
-    fn leave_queue(&mut self, queue: &(String, String), call: CallKey) {
-        let Some(calls) = self.queues.get_mut(queue) else {
-            return;
-        };
-        let was_head = calls.front() == Some(&call);
-        if was_head {
-            calls.pop_front();
-        } else {
-            calls.retain(|queued| *queued != call);
-        }
-        if calls.is_empty() {
-            self.queues.remove(queue);
-        } else if was_head {
-            self.start_head(queue);
         }
     }
 }
@@ -1573,13 +1505,6 @@ mod tests {
             .unwrap();
     }
 
-    fn result_group(index: u64) -> ResultActivation {
-        ResultActivation {
-            index,
-            next_local_marker: None,
-        }
-    }
-
     fn answer_read(calls: &mut TestCalls, seq: u32, done: ReadDone) {
         let ReadState::Running(call_id, ..) = calls.reads[&seq].state else {
             panic!("read {seq} doesn't run");
@@ -1596,8 +1521,8 @@ mod tests {
     /// Returns the results of the activation at `activation`, as `append 1`, `append 2: <text>` or
     /// `read 3 of 2`, with the number of its Records.
     fn jobs(calls: &mut TestCalls, activation: u64) -> Vec<String> {
-        (calls.take_jobs(result_group(activation)).into_iter())
-            .map(|(_, job)| match job {
+        (calls.take_jobs(activation).into_iter())
+            .map(|job| match job {
                 Variant::ResolveStreamAppend(ResolveStreamAppend {
                     seq,
                     status: Some(resolve_stream_append::Status::Failed(failure)),
@@ -1665,6 +1590,19 @@ mod tests {
         assert_eq!(started(&mut calls), ["append 3 of s at 7"]);
     }
 
+    // An evicted run can answer after its replacement started the same append.
+    #[test]
+    fn a_result_of_an_evicted_run_matches_no_call_of_its_replacement() {
+        let (mut evicted, mut replacement) = (calls(Phase::Live, 3), calls(Phase::Live, 3));
+        let (mut old, mut new) = (vec![], vec![]);
+        evicted.append(append(1, "s")).unwrap();
+        dispatch(&mut evicted, &mut old);
+        replacement.append(append(1, "s")).unwrap();
+        dispatch(&mut replacement, &mut new);
+        assert!(!replacement.resolve(answer(&old[0], None)).unwrap());
+        assert!(replacement.resolve(answer(&new[0], None)).unwrap());
+    }
+
     #[test]
     fn pending_appends_from_two_completed_tasks_resume_with_their_original_requests() {
         let requests = |calls: &mut TestCalls| -> BTreeMap<_, _> {
@@ -1718,11 +1656,11 @@ mod tests {
         finish(&mut live, 2, None);
         finish(&mut live, 1, None);
         live.set_task(TaskState::Completing(task_attempt(3)));
-        assert!(!live.has_jobs(result_group(4)));
+        assert!(!live.has_jobs(4));
         assert_eq!(jobs(&mut live, 4), Vec::<String>::new());
         assert_eq!(live.take_marker(), None);
         next_task(&mut live, 7);
-        assert!(live.has_jobs(result_group(0)));
+        assert!(live.has_jobs(0));
         assert_eq!(jobs(&mut live, 0), ["append 1", "append 2"]);
         assert_eq!(entries(live.take_marker()), [(1, 0), (2, 0)]);
         live.append(append(3, "s")).unwrap();
@@ -1812,7 +1750,7 @@ mod tests {
         answer_read(&mut live, 2, page(2, "t", b"", records(b"", 1, 60), false));
         assert_eq!(jobs(&mut live, 0), ["read 1 of 1"]);
         assert_eq!(live.task_record_bytes, bytes);
-        assert!(!live.has_jobs(result_group(1)));
+        assert!(!live.has_jobs(1));
         assert_eq!(live.outstanding(false), 0);
         assert!(live.needs_next_task());
         live.stop_idle_reads();
@@ -1846,7 +1784,7 @@ mod tests {
         assert_eq!(jobs(&mut live, 0), ["read 2 of 0"]);
         live.read(read(3, "s", b"")).unwrap();
         assert!(live.needs_next_task());
-        live.stop_for_terminal();
+        live.stop();
         assert!(!live.needs_next_task());
     }
 
@@ -1941,12 +1879,7 @@ mod tests {
             &mut self,
             commands: &[Command],
         ) -> Result<(Vec<Variant>, Vec<PeekedMarker>), WFMachinesError> {
-            let jobs = (self
-                .calls
-                .take_jobs(result_group(self.activation))
-                .into_iter())
-            .map(|(_, job)| job)
-            .collect();
+            let jobs = self.calls.take_jobs(self.activation);
             let appends = self.calls.take_marker().map(PeekedMarker::Append);
             let reads = self.calls.take_read_marker().map(PeekedMarker::Read);
             self.activation += 1;
@@ -1955,7 +1888,7 @@ mod tests {
                     Command::Append(append) => self.calls.append(append.clone())?,
                     Command::Read(read) => self.calls.read(read.clone())?,
                     Command::Terminal => {
-                        self.calls.stop_for_terminal();
+                        self.calls.stop();
                         self.ended = true;
                     }
                 }
@@ -2014,7 +1947,7 @@ mod tests {
             let mut activations = vec![];
             let mut first = task.has_events;
             while !run.ended {
-                if !first && !run.calls.has_jobs(result_group(run.activation)) {
+                if !first && !run.calls.has_jobs(run.activation) {
                     // For a History with chunking off, Core sets its activation index to that of
                     // the next result from History when nothing else needs an activation.
                     match run.calls.next_ready_activation() {
@@ -2191,7 +2124,7 @@ mod tests {
         fn run_task(&mut self) -> Result<(), ()> {
             self.task.has_events = self.history.is_empty() || self.rng.random_bool(0.6);
             self.has_work = self.rng.random_bool(0.4);
-            if self.task.has_events || self.run.calls.has_jobs(result_group(self.run.activation)) {
+            if self.task.has_events || self.run.calls.has_jobs(self.run.activation) {
                 self.activate()?;
             }
             let mut checked = false;
@@ -2200,7 +2133,7 @@ mod tests {
                     self.complete(false);
                     return Ok(());
                 }
-                if self.run.calls.has_jobs(result_group(self.run.activation)) {
+                if self.run.calls.has_jobs(self.run.activation) {
                     self.activate()?;
                     continue;
                 }
@@ -2754,7 +2687,7 @@ mod tests {
                     }
                     16 => {
                         // The last command of the Workflow stops each call.
-                        calls.stop_for_terminal();
+                        calls.stop();
                         queues.clear();
                         ended = true;
                     }
@@ -2786,7 +2719,8 @@ mod tests {
                     let oldest = queues.get(&id).and_then(|queue| queue.front().copied());
                     assert_eq!(running, Vec::from_iter(oldest), "seed {seed}: Stream {id}");
                 }
-                let streams: HashSet<&str> = in_flight.iter().map(|call| target(call).1).collect();
+                let streams: std::collections::HashSet<&str> =
+                    in_flight.iter().map(|call| target(call).1).collect();
                 together += usize::from(streams.len() > 1);
             }
         }
@@ -2798,6 +2732,8 @@ mod tests {
     enum Change {
         /// The command of a call is on another Stream.
         Stream,
+        /// The command of a call is on another Store.
+        Store,
         /// Workflow code never issues a call that History has an entry of.
         Missing,
         /// History has an entry twice.
@@ -2826,13 +2762,14 @@ mod tests {
         let (task, at_marker, call) = entries[rng.random_range(0..entries.len())];
         let change = [
             Change::Stream,
+            Change::Store,
             Change::Missing,
             Change::Twice,
             Change::Seq,
             Change::Activation,
             Change::AfterOffset,
-        ][rng.random_range(0..6)];
-        if let Change::Stream | Change::Missing | Change::AfterOffset = change {
+        ][rng.random_range(0..7)];
+        if let Change::Stream | Change::Store | Change::Missing | Change::AfterOffset = change {
             let commands = (history.iter_mut())
                 .flat_map(|task| task.activations.iter_mut())
                 .map(|activation| &mut activation.commands)
@@ -2846,6 +2783,10 @@ mod tests {
                 }
                 (Change::AfterOffset, Command::Read(read)) => read.after_offset.push(0),
                 (Change::AfterOffset, _) => return None,
+                (Change::Store, Command::Append(append)) => {
+                    append.stream.as_mut().unwrap().store.push('!')
+                }
+                (Change::Store, _) => return None,
                 (_, Command::Append(append)) => append.stream.as_mut().unwrap().id.push('!'),
                 (_, Command::Read(read)) => read.stream.as_mut().unwrap().id.push('!'),
                 (_, Command::Terminal) => return None,
@@ -2917,7 +2858,7 @@ mod tests {
         let mut replay = calls(Phase::Replaying, 3);
         replay.append(append(1, "s")).unwrap();
         replay.peeked(marker(1, 1, "s"), vec![]).unwrap();
-        replay.stop_for_terminal();
+        replay.stop();
         assert!(jobs(&mut replay, 1).is_empty());
         assert!(matches!(
             replay.marker_recorded(&marker(1, 1, "s")),
