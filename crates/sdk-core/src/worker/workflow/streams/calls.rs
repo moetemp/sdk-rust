@@ -1693,13 +1693,15 @@ mod tests {
         assert!(live.needs_next_task());
         live.stop_idle_reads();
         assert_eq!(started(&mut live), ["stop"]);
-        // A forced completion with no marker in its task leaves a marker of the read kind.
-        live.set_task(TaskState::NoTask);
+        // A forced completion leaves a marker of the read kind only if its task gave no result.
+        assert_eq!(live.take_completion_marker(true, false, false), None);
+        next_task(&mut live, 11);
+        started(&mut live);
         assert_eq!(
             live.take_completion_marker(true, false, false),
             Some(PeekedMarker::Read(Default::default()))
         );
-        live.set_task(TaskState::Open(task_attempt(11)));
+        next_task(&mut live, 15);
         started(&mut live);
         // An empty page that Core made at the read limit keeps what the Stream had.
         live.read_limit().unwrap();
@@ -2030,6 +2032,8 @@ mod tests {
         committed: (u32, u32, BTreeSet<CallKey>),
         /// True if the task in hand has a command for the server.
         has_work: bool,
+        /// True if the last completion asked for a new task, which can then have no event.
+        forced: bool,
         /// The reads that the read result budget of the last task held back.
         held_back: Vec<u32>,
     }
@@ -2066,6 +2070,7 @@ mod tests {
                 unresolved: BTreeSet::new(),
                 committed: Default::default(),
                 has_work: false,
+                forced: false,
                 held_back: vec![],
             }
         }
@@ -2119,7 +2124,7 @@ mod tests {
 
         /// Runs the current task until it completes, and returns an error if it fails.
         fn run_task(&mut self) -> Result<(), ()> {
-            self.task.has_events = self.history.is_empty() || self.rng.random_bool(0.6);
+            self.task.has_events = !self.forced || self.rng.random_bool(0.6);
             self.has_work = self.rng.random_bool(0.4);
             if self.task.has_events || self.run.calls.has_jobs(self.run.activation) {
                 self.activate()?;
@@ -2448,11 +2453,17 @@ mod tests {
                 None => {
                     let count = self.rng.random_range(0..=request.max_records.min(3) as u8);
                     let size = self.rng.random_range(0..100);
-                    let page_records = records(&request.after_offset, count, size);
+                    let mut page_records = records(&request.after_offset, count, size);
+                    // The runtime cuts a page to the bytes of its read, and keeps one Record.
+                    let max = usize::try_from(request.max_bytes).unwrap_or(usize::MAX);
+                    let fits = |n: &usize| *n == 1 || record_bytes(&page_records[..*n]) <= max;
+                    let kept = (1..=page_records.len()).take_while(fits).count();
+                    let cut = kept < page_records.len();
+                    page_records.truncate(kept);
                     if let Some(last) = page_records.last() {
                         self.offsets.insert(id.clone(), last.offset[0]);
                     }
-                    let more = count > 0 && self.rng.random_bool(0.4);
+                    let more = (count > 0 && self.rng.random_bool(0.4)) || cut;
                     page(call.seq, &id, &request.after_offset, page_records, more)
                 }
             };
@@ -2472,6 +2483,7 @@ mod tests {
         fn complete(&mut self, heartbeat: bool) {
             let needs_next_task = self.run.calls.needs_next_task();
             let forced = heartbeat || needs_next_task;
+            self.forced = forced;
             // A read that the budget holds back forces the next task, and gets no check first.
             let calls = &self.run.calls;
             let budget = calls.runtimes.settings.max_task_read_results;
@@ -2494,7 +2506,7 @@ mod tests {
                 self.run.calls.stop_idle_reads();
                 self.dispatch();
             }
-            let open = self.run.calls.take_completion_marker(forced, false, false);
+            let open = (self.run.calls).take_completion_marker(forced, self.has_work, false);
             self.task.markers.extend(open);
             // Workflow code never gets the outage of a Store from a live read.
             let outage = |marker: &PeekedMarker| match marker {
@@ -2550,6 +2562,11 @@ mod tests {
         /// Fails the current task. A new run replays History and goes live in the next attempt.
         fn retry(&mut self) {
             self.seen.failed_tasks += 1;
+            // The server writes the failure of a first attempt, so the second attempt starts at a
+            // new event. Each later attempt has the events of the second one.
+            if self.task_attempt.attempt.attempt == 1 {
+                self.task_attempt.attempt.started_event_id += 3;
+            }
             self.run.calls.stop();
             self.in_flight.clear();
             self.deferred.clear();
