@@ -29,9 +29,10 @@
 //!
 //! # Markers
 //!
-//! One marker holds all the append results of one activation. So the marker command, and later
-//! the marker event, go to every machine that has a result in that marker. A `StreamMarkerMachine`
-//! owns the marker command and passes both on.
+//! One marker holds all the append results of one activation, and an append sends no command to
+//! the server. So an append can't own its marker as a Local Activity does. A `StreamMarkerMachine`
+//! owns the marker command instead. It passes the command, and later the marker event, to each
+//! append that has a result in the marker. Its module docs say why it's a machine of its own.
 //!
 //! The run's `WorkflowStreamState` owns the machines and sends them their events. It decides when
 //! an append starts, because the appends to one Stream run one at a time, in command order. A

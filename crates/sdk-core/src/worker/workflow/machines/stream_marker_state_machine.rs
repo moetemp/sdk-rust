@@ -13,10 +13,20 @@
 //! another Worker sends them again as the same requests. Like any Stream marker, it also makes a
 //! replay of the task give each result in its recorded activation. See `StreamAppendMachine`.
 //!
-//! Each append has its own machine, which the run's `WorkflowStreamState` owns, but one marker
-//! command can cover several appends. This machine owns the command, so each command that Core
-//! sends has one machine. It passes the command, and later the marker event, to the appends that
-//! the marker holds.
+//! # Why a second machine
+//!
+//! Core pairs each command that it sends with one machine, and gives a History event to the machine
+//! of the command that the event answers. An append sends no command to the server, so the marker
+//! command is the only one that its machine could own. But one marker holds the results of several
+//! appends, and a marker with no result holds none. So no append machine can own the marker
+//! command, and this machine owns it instead. It checks that History has the marker that it sent,
+//! and passes the command, and later the marker event, to each append that the marker holds. The
+//! state of each append stays in its `StreamAppendMachine`, which the run's `WorkflowStreamState`
+//! owns.
+//!
+//! A Local Activity needs no second machine, because each one has a marker of its own. If Core gave
+//! each append a marker of its own, a burst of results would add one History event per append, and
+//! a marker with no result would still belong to no append.
 //!
 //! A replay sends no marker command, so it creates no marker machine. Lookahead finds the marker
 //! and gives its results to the appends, and Core matches the marker event by its event id. So a
