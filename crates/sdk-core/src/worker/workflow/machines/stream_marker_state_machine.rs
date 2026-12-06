@@ -8,11 +8,13 @@
 //! History, not one per append. A `core_stream_read` marker records the read results of an
 //! activation in the same way.
 //!
-//! Core also records a marker with no result when a Workflow Task completes while an append still
-//! waits for its result, unless the task already has a Stream marker and no append that started in
-//! it still waits. The marker records the task as the origin of the appends that started in it, so
-//! another Worker sends them again as the same requests. Like any Stream marker, it also makes a
-//! replay of the task give each result in its recorded activation. See `StreamAppendMachine`.
+//! Core also records a marker with no result in two cases. When a Workflow Task completes while an
+//! append that started in it still waits, the append marker records the task as the
+//! `pending_origin` of that append, so another Worker sends it again as the same request. And when
+//! a completion that asks for a new Workflow Task has no event of its own while Workflow code waits
+//! for a call, the marker gives the completion an event. Without it, a replay joins the completion
+//! to the next task and counts that task's activations from the wrong start. See
+//! `take_completion_marker`.
 //!
 //! # Why a second machine
 //!
@@ -77,10 +79,10 @@ pub(super) fn stream_marker(data: PeekedMarker) -> Result<NewMachineWithCommand,
 
 #[derive(Debug, derive_more::Display)]
 pub(super) enum StreamMarkerCommand {
-    /// Give the marker command to the calls that the marker holds.
+    /// Give the marker command to the appends that the marker holds.
     #[display("Issued")]
     Issued(PeekedMarker),
-    /// History has the marker, so its calls are done.
+    /// History has the marker, so its appends are done.
     #[display("Recorded")]
     Recorded(PeekedMarker),
 }
