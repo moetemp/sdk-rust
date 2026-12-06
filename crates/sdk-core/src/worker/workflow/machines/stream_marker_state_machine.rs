@@ -17,20 +17,20 @@
 //! # Why a second machine
 //!
 //! Core pairs each command that it sends with one machine, and gives a History event to the machine
-//! of the command that the event answers. An append sends no command to the server, so the marker
-//! command is the only one that its machine could own. But one marker holds the results of several
-//! appends, and a marker with no result holds none. So no append machine can own the marker
-//! command, and this machine owns it instead. It checks that History has the marker that it sent,
-//! and passes the command, and later the marker event, to each append that the marker holds. The
-//! state of each append stays in its `StreamAppendMachine`, which the run's `WorkflowStreamState`
-//! owns.
+//! of the command that the event answers. An append or a read sends no command to the server, so
+//! the marker command is the only one that it could own. But one marker holds the results of
+//! several calls, and a marker with no result holds none. So no call can own the marker command,
+//! and this machine owns it instead. It checks that History has the marker that it sent, and passes
+//! the command, and later the marker event, to each append that the marker holds. A read gets
+//! neither, because Core drops a read once Workflow code has its result. The run's
+//! `WorkflowStreamState` keeps a `StreamAppendMachine` for each append and the state of each read.
 //!
 //! A Local Activity needs no second machine, because each one has a marker of its own. If Core gave
-//! each append a marker of its own, a burst of results would add one History event per append, and
-//! a marker with no result would still belong to no append.
+//! each call a marker of its own, a burst of results would add one History event per call, and a
+//! marker with no result would still belong to no call.
 //!
 //! A replay sends no marker command, so it creates no marker machine. Lookahead finds the marker
-//! and gives its results to the appends, and Core matches the marker event by its event id. So a
+//! and gives its results to the calls, and Core matches the marker event by its event id. So a
 //! replay doesn't check where a marker sits among the command events.
 
 use super::{
@@ -183,7 +183,8 @@ mod tests {
     use crate::worker::workflow::machines::Machines;
     use temporalio_common::protos::{
         coresdk::external_data::{
-            StreamAppendMarkerData, StreamAppendOffsets, StreamAppendResult, stream_append_result,
+            StreamAppendMarkerData, StreamAppendOffsets, StreamAppendResult, StreamReadMarkerData,
+            StreamReadResult, stream_append_result, stream_read_result,
         },
         temporal::api::{
             enums::v1::EventType,
@@ -210,13 +211,26 @@ mod tests {
         })
     }
 
+    fn read_marker(seq: u32) -> PeekedMarker {
+        PeekedMarker::Read(StreamReadMarkerData {
+            reads: vec![StreamReadResult {
+                seq,
+                stream_id: "s".to_string(),
+                store: "mem".to_string(),
+                result: Some(stream_read_result::Result::Page(Default::default())),
+                ..Default::default()
+            }],
+        })
+    }
+
     fn recorded(data: &PeekedMarker) -> HistEventData {
-        let PeekedMarker::Append(append) = data else {
-            panic!("The tests record append markers");
+        let (marker_name, details) = match data {
+            PeekedMarker::Append(append) => (STREAM_APPEND_MARKER_NAME, marker_details(append)),
+            PeekedMarker::Read(read) => (STREAM_READ_MARKER_NAME, marker_details(read)),
         };
         let attrs = MarkerRecordedEventAttributes {
-            marker_name: STREAM_APPEND_MARKER_NAME.to_string(),
-            details: marker_details(append).unwrap(),
+            marker_name: marker_name.to_string(),
+            details: details.unwrap(),
             ..Default::default()
         };
         event(EventType::MarkerRecorded, Some(attrs.into()))
@@ -248,13 +262,26 @@ mod tests {
 
     #[test]
     fn the_marker_event_that_was_sent_completes_the_marker() {
+        for sent in [marker(1), read_marker(1)] {
+            let mut machine = issued(sent.clone());
+            let responses = machine.handle_event(recorded(&sent)).unwrap();
+            assert!(matches!(
+                responses.as_slice(),
+                [MachineResponse::StreamMarkerRecorded(got)] if *got == sent
+            ));
+            assert!(machine.is_final_state());
+        }
+    }
+
+    // A read marker and an append marker for calls with the same seq are two markers.
+    #[test]
+    fn a_marker_of_the_other_kind_in_history_is_a_nondeterminism_error() {
         let mut machine = issued(marker(1));
-        let responses = machine.handle_event(recorded(&marker(1))).unwrap();
-        assert!(matches!(
-            responses.as_slice(),
-            [MachineResponse::StreamMarkerRecorded(got)] if *got == marker(1)
-        ));
-        assert!(machine.is_final_state());
+        let error = machine.handle_event(recorded(&read_marker(1))).unwrap_err();
+        assert!(
+            matches!(error, WFMachinesError::Nondeterminism(_)),
+            "{error:?}"
+        );
     }
 
     #[test]
