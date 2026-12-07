@@ -354,11 +354,25 @@ mod tests {
         let data = serde_json::to_value(&append).unwrap();
         assert_eq!(
             peeked_marker(&event(details)),
-            Some(Ok(PeekedMarker::Append(append)))
+            Some(Ok(PeekedMarker::Append(append.clone())))
         );
         let entry = &data["appends"][0];
         let details = |payload: Payload| HashMap::from([("data".to_string(), payload.into())]);
         let encoded = |entry: &Value| details(json(&json!({"appends": [entry]})));
+        // An entry with no position decodes at position 0. A key that this Core doesn't know,
+        // such as the reserved `before_local_activity`, changes nothing.
+        for unknown in [None, Some(json!(1))] {
+            let mut entry = entry.clone();
+            let fields = entry.as_object_mut().unwrap();
+            fields.remove("activation_sub_index");
+            if let Some(value) = unknown {
+                fields.insert("before_local_activity".to_string(), value);
+            }
+            assert_eq!(
+                peeked_marker(&event(encoded(&entry))),
+                Some(Ok(PeekedMarker::Append(append.clone())))
+            );
+        }
         assert_eq!(
             fatal(event(HashMap::new())),
             "The Stream marker has no data"

@@ -213,7 +213,22 @@ impl WorkflowStreamState {
         }
         self.last_append = seq;
         let call = CallKey::Append(seq);
-        let stream = valid_stream(call, stream)?;
+        // A command with no Stream, with a Stream id that isn't valid, or with a Store name that
+        // is too long fails its Workflow Task.
+        let stream =
+            stream.ok_or_else(|| WFMachinesError::Fatal(format!("Stream {call} has no Stream")))?;
+        let checked = validate_stream_id(&stream.id).and_then(|()| {
+            if stream.store.len() > MAX_STORE_NAME_BYTES {
+                return Err(AnyError::invalid_argument(format!(
+                    "The Store name has {} bytes, more than {MAX_STORE_NAME_BYTES}",
+                    stream.store.len()
+                )));
+            }
+            Ok(())
+        });
+        checked.map_err(|error| {
+            WFMachinesError::Fatal(format!("Stream {call} is invalid: {}", error.message))
+        })?;
         let recorded = self.replay.unmatched_appends.remove(&seq);
         let append = if let Some(entry) = recorded {
             // Lookahead found the result before Workflow code issued the command.
@@ -528,26 +543,6 @@ impl WorkflowStreamState {
             self.requests.push(Request::Run(call));
         }
     }
-}
-
-/// Returns the Stream of a command. A command with no Stream, with a Stream id that isn't valid,
-/// or with a Store name that is too long fails its Workflow Task.
-fn valid_stream(call: CallKey, stream: Option<StreamRef>) -> Result<StreamRef, WFMachinesError> {
-    let stream =
-        stream.ok_or_else(|| WFMachinesError::Fatal(format!("Stream {call} has no Stream")))?;
-    let checked = validate_stream_id(&stream.id).and_then(|()| {
-        if stream.store.len() > MAX_STORE_NAME_BYTES {
-            return Err(AnyError::invalid_argument(format!(
-                "The Store name has {} bytes, more than {MAX_STORE_NAME_BYTES}",
-                stream.store.len()
-            )));
-        }
-        Ok(())
-    });
-    checked.map_err(|error| {
-        WFMachinesError::Fatal(format!("Stream {call} is invalid: {}", error.message))
-    })?;
-    Ok(stream)
 }
 
 fn key(stream: &StreamRef) -> (String, String) {

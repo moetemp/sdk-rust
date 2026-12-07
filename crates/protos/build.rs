@@ -178,6 +178,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "#[serde(skip_serializing_if = \"Option::is_none\")]",
         )
         .field_attribute(
+            "coresdk.external_data.StreamAppendResult.activation_sub_index",
+            "#[serde(default)]",
+        )
+        .field_attribute(
             "coresdk.external_data.StreamAppendOrigin.started_time",
             "#[serde(with = \"sdk_helpers::opt_timestamp\")]",
         )

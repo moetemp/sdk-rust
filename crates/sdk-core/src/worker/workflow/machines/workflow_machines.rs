@@ -631,9 +631,8 @@ impl WorkflowMachines {
 
     /// Moves the Stream results that are due into the job queue of the next activation, each at
     /// its position among the Stream results and Local Activity resolutions. Also queues the
-    /// marker command that records the live ones. Call it right before
-    /// [`Self::get_wf_activation`]. Fails if the marker is over its size limit.
-    pub(crate) fn queue_stream_results(&mut self) -> Result<()> {
+    /// marker command that records the live ones. Fails if the marker is over its size limit.
+    fn queue_stream_results(&mut self) -> Result<()> {
         for StreamJob { sub_index, job } in self.streams.take_jobs(self.result_activation()) {
             self.drive_me
                 .send_job(OutgoingJob::at(Some(sub_index), job));
@@ -651,12 +650,15 @@ impl WorkflowMachines {
     }
 
     /// Returns the next activation that needs to be performed by the lang sdk. Things like unblock
-    /// timer, etc. This does *not* cause any advancement of the state machines, it merely drains
-    /// from the outgoing queue of activation jobs.
+    /// timer, etc. It drains the outgoing queue of activation jobs. The only machines it advances
+    /// are those of the Stream results that are due: it first moves them into the queue, with the
+    /// marker command that records them, because [`Self::activation_needed`] counts them before
+    /// they're there. Fails if that marker is over its size limit.
     ///
     /// The job list may be empty, in which case it is expected the caller handles what to do in a
     /// "no work" situation. Possibly, it may know about some work the machines don't, like queries.
-    pub(crate) fn get_wf_activation(&mut self) -> WorkflowActivation {
+    pub(crate) fn get_wf_activation(&mut self) -> Result<WorkflowActivation> {
+        self.queue_stream_results()?;
         let jobs = if self.activation_needed() {
             self.drive_me.drain_jobs()
         } else {
@@ -693,7 +695,7 @@ impl WorkflowMachines {
             self.current_wft_deployment_info = self.worker_config.computed_deployment_version();
             self.current_wft_deployment_info.clone()
         };
-        WorkflowActivation {
+        Ok(WorkflowActivation {
             timestamp: self.current_wf_time.map(Into::into),
             is_replaying,
             run_id: self.run_id.clone(),
@@ -711,7 +713,7 @@ impl WorkflowMachines {
                 .to_owned(),
             suggest_continue_as_new_reasons: self.suggest_continue_as_new_reasons.clone(),
             target_worker_deployment_version_changed: self.target_worker_deployment_version_changed,
-        }
+        })
     }
 
     fn result_activation(&self) -> u64 {
