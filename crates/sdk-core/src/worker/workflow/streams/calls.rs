@@ -22,10 +22,10 @@
 //!
 //! Before the first activation of a Workflow Task, Core looks ahead in History for the markers of
 //! the task and gives them to [`WorkflowStreamState::peeked`]. A result whose command Workflow code
-//! hasn't issued yet waits for the command. When the replay is over, each append that has no
-//! result in History goes live, in `seq` order.
+//! hasn't issued yet waits for the command. When the replay is over, each append whose result
+//! isn't in History goes live, in `seq` order.
 //!
-//! A cached run can't take a result that another attempt or Worker recorded. Its live appends wait
+//! A cached run can't take a result that another attempt or Worker records. Its live appends wait
 //! for the answers of their own Store calls, and only a replaying append takes a result from
 //! History. So when a new Workflow Task brings a marker that this run didn't write, Core evicts the
 //! run, and the run that replaces it replays from History.
@@ -74,12 +74,13 @@ pub(in crate::worker::workflow) struct StreamJob {
     pub(in crate::worker::workflow) job: workflow_activation_job::Variant,
 }
 
-/// What Core found in the Stream markers of History, until the replay uses it.
+/// What Core finds in the Stream markers of History, until the replay uses it.
 #[derive(Default)]
 struct ReplayResults {
     /// The results whose command Workflow code hasn't issued yet, by seq.
     unmatched_appends: HashMap<u32, StreamAppendResult>,
-    /// The results whose command came, by the index of the activation that delivers them.
+    /// The results whose command Workflow code has issued, by the index of the activation that
+    /// delivers them.
     ready: BTreeSet<(u64, CallKey)>,
     /// The markers by event id. When the replay reaches one of these events, the event goes to
     /// its appends and takes no command from the queue, because a replay sends no marker command.
@@ -124,8 +125,8 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     /// and delivers no result.
     stopped: bool,
     task: TaskState,
-    /// The appends by seq, until History has the marker event of their result. An append whose
-    /// result was delivered stays when a command ends the Workflow, because the marker event can
+    /// The appends by seq, until History has the marker event of their result. An append that has
+    /// delivered its result stays when a command ends the Workflow, because the marker event can
     /// still come.
     appends: BTreeMap<u32, StreamAppendMachine>,
     /// The live appends to each Stream, by Store name and Stream id, in command order. Only the
@@ -231,7 +232,7 @@ impl WorkflowStreamState {
         })?;
         let recorded = self.replay.unmatched_appends.remove(&seq);
         let append = if let Some(entry) = recorded {
-            // Lookahead found the result before Workflow code issued the command.
+            // Lookahead finds the result before Workflow code issues the command.
             let mut append = StreamAppendMachine::replaying(seq, stream, bodies);
             let index = append.peek(entry)?;
             self.replay.ready.insert((index, call));
@@ -291,7 +292,7 @@ impl WorkflowStreamState {
 
     /// Returns true if the activation with the index `activation` has a Stream result to deliver.
     pub(in crate::worker::workflow) fn has_jobs(&self, activation: u64) -> bool {
-        // A run that stopped its calls delivers no result, even one that History has.
+        // A run that has stopped its calls delivers no result, even one that History has.
         !self.stopped
             && (self.replay.has_due_result(activation)
                 || (self.task.is_open() && !self.done.is_empty()))
@@ -317,7 +318,7 @@ impl WorkflowStreamState {
         jobs.into_iter().map(|(.., job)| job).collect()
     }
 
-    /// Takes a marker that Core found at the event `event_id` when it looked ahead in History.
+    /// Takes a marker that Core finds at the event `event_id` when it looks ahead in History.
     /// Each result goes to its append. If Workflow code hasn't issued the command yet, the result
     /// waits for it.
     pub(crate) fn peeked(
@@ -345,7 +346,7 @@ impl WorkflowStreamState {
     }
 
     /// Takes the event `event_id` if lookahead found a Stream marker there, and returns true.
-    /// The run that replays sent no command for that marker, so the event must not go to the
+    /// The run that replays sends no command for that marker, so the event must not go to the
     /// command queue.
     pub(crate) fn replayed_marker_event(&mut self, event_id: i64) -> Result<bool, WFMachinesError> {
         let Some(marker) = self.replay.markers.remove(&event_id) else {
@@ -399,7 +400,7 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// Makes each append live that History has no result for, once the replay is over. An append
+    /// Makes each append live whose result isn't in History, once the replay is over. An append
     /// that started in an earlier Workflow Task keeps that task as its origin.
     pub(crate) fn start_unrecorded_operations(&mut self) -> Result<(), WFMachinesError> {
         // A command with a Store name and one without can be for the same Stream, so the appends
@@ -418,8 +419,8 @@ impl WorkflowStreamState {
 
     /// Drops each unfinished call, because a command ended the Workflow or Core evicts the run.
     /// Core drops a running Local Activity in the same way. After an eviction, the run that
-    /// replays sends those appends again. The results that were already delivered stay in their
-    /// markers.
+    /// replays sends those appends again. The results that Core has already delivered stay in
+    /// their markers.
     pub(crate) fn stop(&mut self) {
         // A call that Core didn't send yet must not start.
         self.requests
@@ -454,8 +455,8 @@ impl WorkflowStreamState {
         self.replay.ready.first().map(|(at, _)| *at)
     }
 
-    /// Returns the marker of the live results that the last [`Self::take_jobs`] delivered, if
-    /// there were any.
+    /// Returns the marker of the live results that the last [`Self::take_jobs`] delivers, if
+    /// there are any.
     pub(crate) fn take_marker(&mut self) -> Option<StreamAppendMarkerData> {
         (!self.marker.appends.is_empty()).then(|| std::mem::take(&mut self.marker))
     }

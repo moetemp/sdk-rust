@@ -49,7 +49,7 @@ impl DrivenWorkflow {
     /// Enqueue a new job to be sent to the driven workflow. A job with a position goes before the
     /// first queued job with a higher one, so the Local Activity resolutions and Stream results of
     /// an activation keep their recorded order, whatever order Core queues them in. Jobs of other
-    /// kinds have no position, because Core sorts them apart from these when it ships the
+    /// kinds carry no position, because Core sorts them apart from these when it ships the
     /// activation.
     pub(super) fn send_job(&mut self, job: OutgoingJob) {
         let jobs = &mut self.outgoing_wf_activation_jobs;
@@ -148,7 +148,7 @@ mod tests {
     }
 
     // A resolution from a marker with no position goes last, as in a History from older Core. A
-    // result with a position then can't go before it, because it has no position to compare.
+    // result with a position then can't go before it, because there's no position to compare.
     #[test]
     fn a_result_with_no_position_keeps_its_place() {
         let mut workflow = DrivenWorkflow::default();

@@ -77,7 +77,7 @@ fn count_of(history: &History, event_type: EventType) -> usize {
         .count()
 }
 
-// The Worker evicts a run after the Store wrote append 2 and before Core got the answer. The
+// The Worker evicts a run after the Store writes append 2 and before Core receives the answer. The
 // replay sends append 2 again with the same Producer and the same request id, so the Store keeps
 // one Record for it. Later a Workflow Task fails after append 3. Its retry writes append 3 again
 // as a later attempt of the same Producer, so a reader can tell that the first Record is from the
@@ -167,7 +167,7 @@ async fn workflow_task_producers_survive_eviction_and_replace_only_failed_attemp
             };
             core.complete_workflow_activation(completion).await.unwrap();
             if lose_response {
-                // The eviction comes after the Store wrote append 2, and before Core has its
+                // The eviction comes after the Store writes append 2, and before Core has its
                 // answer.
                 store.wait_for_records("s", 2).await;
                 core.request_workflow_eviction(&run_id);
@@ -379,7 +379,7 @@ fn append_results(activation: &WorkflowActivation) -> Vec<ResolveStreamAppend> {
 }
 
 /// Runs [`five_appends`] on `worker` until the run is evicted or the Worker shuts down. Returns
-/// the append results of each activation, and the reason of the eviction if there was one.
+/// the append results of each activation, and the reason of the eviction if there is one.
 async fn drive_five_appends(
     worker: &Worker,
     stream_of: fn(u32) -> &'static str,
@@ -407,7 +407,7 @@ async fn drive_five_appends(
 
 // Workflow code sends appends to two Streams in one activation, with no Store name. Each Stream
 // gets its Records in command order. A replay Worker with no Stream runtime then replays the
-// History that the server wrote. It delivers the same results in the same activations, so a
+// History that the server writes. It delivers the same results in the same activations, so a
 // replay needs no Store, and it fails changed Workflow code as nondeterministic.
 #[tokio::test]
 async fn appends_keep_their_order_and_replay_with_no_store() {

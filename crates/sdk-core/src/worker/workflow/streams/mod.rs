@@ -278,7 +278,7 @@ impl RunStreams {
             let _ = local_tx.send(LocalInput { input, span });
         };
         // The timer runs on the thread of the runs, so a timer that the run aborted sends nothing.
-        // A timeout that it sent before the abort arrives before the run's next task.
+        // A timeout that it sends before the abort arrives before the run's next task.
         tokio::spawn(Abortable::new(timer, abort));
     }
 }

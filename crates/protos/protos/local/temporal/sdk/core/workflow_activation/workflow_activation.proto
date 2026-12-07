@@ -49,10 +49,10 @@ import "temporal/sdk/core/nexus/nexus.proto";
 //  this to ensure the LA resolution happens after that cancel (or whatever else it may be) as it
 //  normally would have when executing.
 // * Stream results go in the same slot as local activity resolutions, for the same reason. Inside
-//  the slot, the results of both kinds are ordered by when Core received them. The marker entry of
-//  a Stream result records the index of its activation, counted from 0 in its workflow task, and
-//  its position in the slot. When Core replays a workflow task that has a Stream marker, it
-//  delivers each result in the activation with that index, at that position.
+//  the slot, the results of both kinds are ordered by when Core receives them. The marker of each
+//  result records the index of its activation, counted from 0 in its workflow task, and its
+//  position in the slot. When Core replays a workflow task that has a Stream marker, it delivers
+//  each result in the activation with that index, at that position.
 // * Queries always go last (and, in fact, always come in their own activation)
 // * Evictions also always come in their own activation
 //
@@ -152,7 +152,7 @@ message WorkflowActivationJob {
         ResolveNexusOperationStart resolve_nexus_operation_start = 15;
         // A nexus operation resolved.
         ResolveNexusOperation resolve_nexus_operation = 16;
-        // An append to a Stream finished.
+        // The result of an append to a Stream.
         ResolveStreamAppend resolve_stream_append = 17;
         // Remove the workflow identified by the [WorkflowActivation] containing this job from the
         // cache after performing the activation. It is guaranteed that this will be the only job
@@ -446,14 +446,14 @@ message ResolveStreamAppend {
     uint32 seq = 1;
     oneof status {
         StreamAppended appended = 2;
-        // Why the append failed. It's an `ApplicationFailureInfo` with the type `stream_<reason>`,
+        // Why the append fails. It's an `ApplicationFailureInfo` with the type `stream_<reason>`,
         // such as `stream_fenced`, and with `non_retryable` set. Its details are one
         // `binary/protobuf` payload that holds a `temporal.api.stream.v1.StreamErrorDetails`.
         temporal.api.failure.v1.Failure failed = 3;
     }
 }
 
-// The offsets of the first and the last Record that the append wrote.
+// The offsets of the first and the last Record that the append writes.
 message StreamAppended {
     bytes first_offset = 1;
     bytes last_offset = 2;

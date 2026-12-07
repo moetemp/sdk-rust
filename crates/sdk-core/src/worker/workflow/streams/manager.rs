@@ -8,7 +8,7 @@
 //! At the heartbeat of the task, if a call still waits out an outage, the run fails the Workflow
 //! Task with `StreamStoreUnavailable` instead of completing it. Completing the task would force a
 //! new task, which only adds events to History while the Store is down. The server then retries
-//! the task, and its new attempt sends the append again. A call whose task ended with no answer,
+//! the task, and its new attempt sends the append again. A call whose task ends with no answer,
 //! as after a panic, counts as an outage at the heartbeat too.
 //!
 //! Any other answer is final. Workflow code receives it as the result, and a marker records it.
@@ -164,7 +164,7 @@ impl StreamManager {
         }
     }
 
-    /// Stops every call of the run. The run ignores a result that a call already sent.
+    /// Stops every call of the run. The run ignores a result that a call has already sent.
     pub(crate) fn cancel_run(&self, run_id: &str) {
         if let Some(run) = self.tasks.lock().remove(run_id) {
             for task in run.into_values() {
@@ -310,7 +310,7 @@ impl Note {
         }
     }
 
-    /// Removes the task. Returns false for a call that the run stopped, which gives no result.
+    /// Removes the task. Returns false for a call that the run has stopped, which gives no result.
     fn end(&self) -> bool {
         let mut tasks = self.tasks.lock();
         let Some(run) = tasks.get_mut(&self.run_id) else {

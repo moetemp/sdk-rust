@@ -438,16 +438,16 @@ message RequestCancelNexusOperation {
 //   in which the append started. All the attempts of that task are one Producer, and a later
 //   attempt sorts after an earlier one. Once a later attempt writes to the Stream, a Store that
 //   fences answers FENCED to the earlier attempts, and Workflow code receives a `stream_fenced`
-//   failure. So a Worker that lost its task to a retry can't write after the retry did.
+//   failure. So a Worker that loses its task to a retry can't write after the retry does.
 // * Resends: While the Store is down or gives no answer, Core sends the append again. The first
-//   try may have written even if its answer was lost, so the resend has the same request id. A
+//   try can write even when its answer is lost, so the resend has the same request id. A
 //   Store keeps the last few batches of each Producer on each Stream, and answers a resend of one
 //   of them with the first offsets instead of writing the Records twice. A resend of an older
-//   batch can write again. The retry of a Workflow Task that failed or timed out also sends each
-//   append again that has no result in History. An append that started in the failed attempt
-//   writes as the retry's later attempt. A Record that the failed attempt wrote stays in the
-//   Stream, and its Producer attempt tells a reader where it came from. An append that an earlier
-//   completed task left running, and recorded in `pending_origin`, writes as the attempt that
+//   batch can write again. The retry of a Workflow Task that fails or times out also sends again
+//   each append whose result isn't in History. An append that started in the failed attempt
+//   writes as the retry's later attempt. A Record from the failed attempt stays in the Stream,
+//   and its Producer attempt tells a reader which attempt it's from. An append that runs past the
+//   end of an earlier task, and that `pending_origin` records, writes as the attempt that
 //   `pending_origin` names, with the same request id.
 // * Failures: An append that the Store refuses resolves with a failure. These fail the Workflow
 //   Task:
@@ -460,10 +460,10 @@ message RequestCancelNexusOperation {
 //   the first run, and makes no Store call. A command for another Stream than the one in History
 //   is a nondeterminism error.
 // * End of the Workflow: The command that ends the Workflow drops each unfinished append, as Core
-//   does for a running Local Activity. Lang receives no result for it, and History has no marker
-//   for it. An append that already reached the Store may still write.
-// * Results nobody waits for: Until the Workflow ends, lang must accept a result even when
-//   Workflow code dropped the future that waited for it.
+//   does for a running Local Activity. Lang receives no result for it, and no marker records it in
+//   History. An append that already reached the Store may still write.
+// * Results nobody waits for: Until the Workflow ends, lang must accept a result even after
+//   Workflow code drops the future that waits for it.
 message AppendToStream {
     // Lang's incremental sequence number for appends. It starts at 1. Core fails the Workflow Task
     // on a `seq` that isn't above the last one, because the `seq` is part of the request id, and

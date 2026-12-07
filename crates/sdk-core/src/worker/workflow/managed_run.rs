@@ -1023,7 +1023,7 @@ impl ManagedRun {
     }
 
     /// Returns true if `work` doesn't continue the History that the run has, and has a Stream
-    /// marker. That marker came from another attempt or Worker, and a cached run can't take its
+    /// marker. That marker comes from another attempt or Worker, and a cached run can't take its
     /// results, so the run must replay from History. The docs of `streams::calls` say why.
     pub(super) fn stream_work_is_stale_for(&self, work: &PreparedWFT) -> bool {
         let machines = &self.wfm.machines;
@@ -1043,7 +1043,8 @@ impl ManagedRun {
                 ]
             })
             .fold(machines.get_last_wft_started_id(), i64::max);
-        // Another Worker completed a task if the events of `work` start after the run's last one.
+        // Another Worker has completed a task if the events of `work` start after the run's last
+        // one.
         let after_other_tasks = update.is_real() && update.previous_wft_started_id > held;
         (replaces_held_task || after_other_tasks)
             && update.get_events().iter().any(is_stream_marker)
@@ -1055,7 +1056,7 @@ impl ManagedRun {
     }
 
     /// Stops the run's Stream calls and evicts it. The replacement run processes `work` and replays
-    /// what the other attempt or Worker recorded.
+    /// what the other attempt or Worker records.
     pub(super) fn evict_for_stale_stream_work(&mut self, work: PermittedWFT) -> RunUpdateAct {
         // A broken run doesn't give lang a query, and a run with a legacy query must still answer
         // it before it's evicted.
@@ -2391,7 +2392,7 @@ mod tests {
             })
         }
 
-        // A History can end in events that no Workflow Task completed, and the machines treat
+        // A History can end in events that no Workflow Task completes, and the machines treat
         // them as live. A replay Worker must still start no Local Activity and no Stream call.
         #[test]
         fn a_replay_worker_starts_no_local_work_for_the_events_after_the_last_completed_task() {

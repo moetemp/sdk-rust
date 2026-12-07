@@ -1,29 +1,29 @@
 //! The state machine of one `AppendToStream` command.
 //!
 //! An append writes Records to a Stream in a Store. It works like a Local Activity. The command
-//! has no event of its own in History. Core makes the Store call while the Workflow Task is open,
+//! adds no event of its own to History. Core makes the Store call while the Workflow Task is open,
 //! delivers the result to Workflow code in an activation, and records the result in a
 //! `core_stream_append` marker. A replay takes the result from the marker and makes no Store call,
 //! so it never writes the Records a second time.
 //!
 //! # Producer and attempt
 //!
-//! The Store keeps the Producer of each Record, which says who wrote it. The Producer of an append
+//! The Store keeps the Producer of each Record, which says who writes it. The Producer of an append
 //! is the run, plus the Workflow Task in which the append started. Core identifies that task by the
-//! started event id of the last task that completed before it. Every attempt of the task has that
-//! same id, so all the attempts are one Producer. The attempt (its started event id, number and
-//! start time) tells them apart, and later attempts sort after earlier ones.
+//! started event id of the last completed task before it. Every attempt of the task has that same
+//! id, so all the attempts are one Producer. The attempt (its started event id, number and start
+//! time) tells them apart, and later attempts sort after earlier ones.
 //!
 //! A Store may fence: once a later attempt of a Producer writes to a Stream, it answers FENCED to
-//! the earlier attempts. So a Worker that lost its task to a retry can't write after the retry
-//! did.
+//! the earlier attempts. So a Worker that loses its task to a retry can't write after the retry
+//! does.
 //!
 //! # Request id
 //!
 //! Each append sends a request id: the run id, the attempt key of its Producer, and its `seq`, as
 //! in `run-1/<attempt key>/3`. When the Store is down or gives no answer, Core sends the request
-//! again. The first try may have written even though its answer was lost, so the resend has the
-//! same request id. A Store keeps the last few batches of each Producer on each Stream, and
+//! again. The first try can write even when its answer is lost, so the resend has the same
+//! request id. A Store keeps the last few batches of each Producer on each Stream, and
 //! answers a resend of one of them with the first offsets instead of writing the Records twice. A
 //! resend of an older batch can write again.
 //!
@@ -56,7 +56,7 @@
 //! If another Worker takes over the run, it replays, and its machine for that append waits in
 //! `WaitingResolveFromMarkerLookAhead`. The marker gives the machine its origin. Once the run is
 //! live, the machine writes as the Producer attempt of that origin, so it sends the same request
-//! id as the first Worker. If the first write reached the Store and the Store still keeps that
+//! id as the first Worker. If the first write reaches the Store and the Store still keeps that
 //! batch, it answers with the first offsets and doesn't write the Records again.
 
 use super::{OnEventWrapper, StateMachine, TransitionResult, WFMachinesError, fsm};
@@ -105,8 +105,8 @@ fsm! {
     RecordedResult --(Deliver(u64), deliver) --> ResolvedFromMarkerLookAheadWaitingMarkerEvent;
     ResolvedFromMarkerLookAheadWaitingMarkerEvent --(MarkerRecorded) --> MarkerRecorded;
 
-    // The replay reached a new Workflow Task, and History has no result for the append. It goes
-    // live, and writes as the attempt that a marker recorded as its origin, if any.
+    // The replay reaches a new Workflow Task before History records a result for the append. It
+    // goes live, and writes as the attempt that a marker records as its origin, if any.
     WaitingResolveFromMarkerLookAhead --(StartedNonReplayWFT(LiveTask),
                                          shared on_started_non_replay_wft) --> Queued;
 }
@@ -180,7 +180,7 @@ pub(crate) struct Writing {
     call_id: u64,
 }
 
-/// The Store answered, and the result waits for the next activation.
+/// The Store has answered, and the result waits for the next activation.
 #[derive(Clone)]
 pub(crate) struct StoreResultReady(StreamAppendResult);
 
@@ -192,7 +192,7 @@ pub(crate) struct RecordedResult(StreamAppendResult);
 #[derive(Default, Clone)]
 pub(crate) struct ResultNotified;
 
-/// Core sent the marker command with the completion of the Workflow Task.
+/// The completion of the Workflow Task has the marker command, and the machine waits for its event.
 #[derive(Default, Clone)]
 pub(crate) struct WaitingMarkerEvent;
 
@@ -253,8 +253,8 @@ impl WaitingResolveFromMarkerLookAhead {
     }
 }
 
-/// Gives a live append its Store, and the current Workflow Task as its origin unless a marker
-/// already gave it one.
+/// Gives a live append its Store, and the current Workflow Task as its origin unless it already
+/// has one from a marker.
 fn go_live(data: &mut AppendData, live: LiveTask, bodies: Vec<Payload>) -> Queued {
     data.stream.store = live.store;
     data.origin.get_or_insert(live.task);
@@ -380,14 +380,14 @@ impl StreamAppendMachine {
         self.shared_state.origin
     }
 
-    /// Sets the Workflow Task in which the append started, from the marker that recorded it. An
+    /// Sets the Workflow Task in which the append started, from the marker that records it. An
     /// append that has an origin keeps it.
     pub(crate) fn restore_origin(&mut self, task: WorkflowTask) {
         self.shared_state.origin.get_or_insert(task);
     }
 
-    /// Makes a replayed append live, because the replay is over and History has no result for it.
-    /// Returns true if the append then waits in the queue of its Stream, and false if it wasn't
+    /// Makes a replayed append live, because the replay is over and History records no result for
+    /// it. Returns true if the append then waits in the queue of its Stream, and false if it isn't
     /// waiting for a result from History. Fails if the run has no Workflow Task, or if the Worker
     /// has no runtime for its Store.
     pub(crate) fn encountered_non_replay_wft(
@@ -459,7 +459,7 @@ impl StreamAppendMachine {
 
     /// Takes the Store's answer to the call `call_id`, with the position `sub_index` of the
     /// result in its activation. Returns false if the append doesn't run that call. That happens
-    /// when the answer is for a run that Core evicted and replaced.
+    /// when the answer is for a run that Core has evicted and replaced.
     pub(crate) fn resolve(
         &mut self,
         call_id: u64,
@@ -532,8 +532,8 @@ impl StreamAppendMachine {
             })
     }
 
-    /// Returns true while a live append has no result yet. Such an append keeps its Workflow Task
-    /// open, as a running Local Activity does.
+    /// Returns true while a live append is still waiting for its result. Such an append keeps its
+    /// Workflow Task open, as a running Local Activity does.
     pub(crate) fn holds_task(&self) -> bool {
         matches!(
             self.state(),

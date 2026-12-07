@@ -506,7 +506,7 @@ impl WorkflowMachines {
     }
 
     /// Returns true if the run can start a Local Activity or a Stream call now. A replay Worker
-    /// never can. Its History can end in a Workflow Task that never completed, which the machines
+    /// never can. Its History can end in a Workflow Task that never completes, which the machines
     /// treat as a live task, and a replay must not write to a Store.
     fn can_execute_local_work(&self) -> bool {
         !self.replaying && !self.update_only_task && !self.worker_config.replay_only
@@ -2144,7 +2144,7 @@ impl MachinesWFTResponseContent<'_> {
     /// activation, also when the Workflow Task stays open, so it can't add this marker. It already
     /// ran for this completion, so the command goes straight to the command queue.
     pub(crate) fn end_stream_calls_of_task(&mut self) {
-        // The marker has no result, so it's small and gives the command to no append.
+        // The marker records no result, so it's small and gives the command to no append.
         self.me
             .end_stream_calls_of_task()
             .expect("A Stream marker with no result takes its command");

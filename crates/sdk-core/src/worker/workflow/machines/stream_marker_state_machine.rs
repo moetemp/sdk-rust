@@ -4,7 +4,7 @@
 //! marker holds all of them, each with the index of its activation. For example, if Workflow code
 //! receives the results of appends 1 and 2 in one activation and of append 3 in the next, the
 //! completion has two markers: one for 1 and 2, and one for 3. A replay then delivers 1 and 2
-//! together and 3 after them, as the first run did. A burst of results adds one event to History,
+//! together and 3 after them, as the first run does. A burst of results adds one event to History,
 //! not one per append.
 //!
 //! Core also records a marker with no result when a Workflow Task completes while an append is
@@ -20,14 +20,14 @@
 //! of the command that the event answers. An append sends no command to the server, so the marker
 //! command is the only one that its machine could own. But one marker holds the results of several
 //! appends, and a marker with no result holds none. So no append machine can own the marker
-//! command, and this machine owns it instead. It checks that History has the marker that it sent,
+//! command, and this machine owns it instead. It checks that History has the marker that it sends,
 //! and passes the command, and later the marker event, to each append that the marker holds. The
 //! state of each append stays in its `StreamAppendMachine`, which the run's `WorkflowStreamState`
 //! owns.
 //!
-//! A Local Activity needs no second machine, because each one has a marker of its own. If Core gave
-//! each append a marker of its own, a burst of results would add one History event per append, and
-//! a marker with no result would still belong to no append.
+//! A Local Activity needs no second machine, because each one has a marker of its own. With a
+//! marker for each append, a burst of results would add one History event per append, and a
+//! marker with no result would still belong to no append.
 //!
 //! A replay sends no marker command, so it creates no marker machine. Lookahead finds the marker
 //! and gives its results to the appends, and Core matches the marker event by its event id. So a

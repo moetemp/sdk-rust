@@ -54,13 +54,14 @@ message PatchedMarkerData {
 // results from the marker and gives them in the same activation.
 //
 // A marker can have no result. Core records one when a Workflow Task completes while an append
-// is still waiting for its result. See `pending_origin`.
+// is still waiting for its result, unless the task already has a Stream marker and no append that
+// started in it is still waiting. See `pending_origin`.
 message StreamAppendMarkerData {
-  // The results that the activation delivered to Workflow code.
+  // The results that the activation delivers to Workflow code.
   repeated StreamAppendResult appends = 1;
-  // Core sets this when the Workflow Task completed while an append that started in it was still
+  // Core sets this when the Workflow Task completes while an append that started in it is still
   // waiting for its result. If another Worker takes over the run, it sends that append again
-  // with the same Producer attempt and the same request id. If the first write reached the Store
+  // with the same Producer attempt and the same request id. If the first write reaches the Store
   // and the Store still keeps that batch, it answers with the first offsets instead of writing the
   // Records twice.
   StreamAppendOrigin pending_origin = 2;
@@ -69,8 +70,8 @@ message StreamAppendMarkerData {
 // The Workflow Task attempt in which an append started. Its fields are the task fields of the
 // `WorkflowProducer` that writes the append.
 message StreamAppendOrigin {
-  // `WorkflowProducer.workflow_task_id`. Core uses the started event id of the last Workflow Task
-  // that completed before this one, or 0 for the first task of the run. Every attempt of a task
+  // `WorkflowProducer.workflow_task_id`. Core uses the started event id of the last completed
+  // Workflow Task before this one, or 0 for the first task of the run. Every attempt of a task
   // shares it, so a retry writes as the same Producer.
   int64 workflow_task_id = 1;
   // The started event id of this attempt.
@@ -86,9 +87,9 @@ message StreamAppendResult {
   // The `seq` of the `AppendToStream` command.
   uint32 seq = 1;
   string stream_id = 2;
-  // The name of the Store that the append used.
+  // The name of the Store that the append writes to.
   string store = 3;
-  // The index of the activation that delivered the result, counted from 0 in its Workflow Task.
+  // The index of the activation that delivers the result, counted from 0 in its Workflow Task.
   // A replay delivers the result in the activation with this index.
   uint64 activation_index = 4;
   oneof result {
@@ -97,13 +98,13 @@ message StreamAppendResult {
   }
   reserved 7;
   reserved "before_local_activity";
-  // The position of this result among the Stream results and local activity resolutions of its
+  // The position of this result among the Stream results and Local Activity resolutions of its
   // activation, counted from 0. Workflow code must receive the result at this position, live and
-  // on replay, so code that races a Stream result and a local activity sees a consistent order.
+  // on replay, so code that races a Stream result and a Local Activity sees a consistent order.
   uint32 activation_sub_index = 8;
 }
 
-// The offsets of the first and the last Record that an append wrote.
+// The offsets of the first and the last Record that an append writes.
 message StreamAppendOffsets {
   bytes first_offset = 1;
   bytes last_offset = 2;

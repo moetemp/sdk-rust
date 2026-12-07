@@ -11,14 +11,14 @@
 //!
 //! Inside one activation, Stream results and Local Activity results share one slot of the job
 //! order, and Workflow code that races two of them can branch on which one comes first. So their
-//! order is the order in which Core received them, and the marker of each result records its
+//! order is the order in which Core receives them, and the marker of each result records its
 //! position in the slot as `activation_sub_index`. A replay puts each result back at its
 //! position. For example, if Core receives Local Activity 1, then append 1, then Local Activity
 //! 2, Workflow code receives them in that order, and their markers record positions 0, 1 and 2.
 //!
 //! In a Workflow Task with no Stream marker, a replay can give the results of several
 //! activations together, so it ignores the positions and queues the Local Activity results in the
-//! order of their markers. A marker from older Core has no position either.
+//! order of their markers. A marker from older Core records no position either.
 
 /// Counts the activations of the current Workflow Task. See the module docs.
 #[derive(Default)]
