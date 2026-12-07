@@ -1897,6 +1897,58 @@ async fn an_update_whose_append_has_its_result_in_its_task_replays_as_its_first_
     assert_eq!(store.requests().len(), writes);
 }
 
+// Append 1 waits, because its result isn't in History, when a task with only an Update comes.
+// Workflow code accepts the Update and sends append 2 to the same Stream in that completion.
+// Append 1 must still reach the Store first.
+#[tokio::test]
+async fn an_accepted_update_keeps_a_waiting_append_first() {
+    let store = store(&["s"]).await;
+    let mut t = history(Duration::from_secs(60));
+    t.add_workflow_task_completed();
+    let completed = t.current_event_id();
+    add_origin_marker(&mut t, completed);
+    t.add_workflow_task_scheduled_and_started();
+    let mut task = task_of(&t);
+    task.add_update_request("u", t.current_event_id() - 1);
+    let mut opts = StartOpts::new(&store);
+    opts.responses = vec![ResponseType::Raw(task)];
+    let run = start(t, opts);
+    let mut results = 0;
+    let workflow = |activation: &WorkflowActivation| {
+        let mut commands = vec![];
+        for job in &activation.jobs {
+            match &job.variant {
+                Some(Job::InitializeWorkflow(_)) => commands.push(append(1, "s")),
+                Some(Job::DoUpdate(_)) => {
+                    let accepted = update_response::Response::Accepted(());
+                    commands.push(update_response(activation, accepted));
+                    commands.push(append(2, "s"));
+                }
+                Some(Job::ResolveStreamAppend(_)) => {
+                    results += 1;
+                    if results == 2 {
+                        let completed = update_response::Response::Completed(Payload::default());
+                        let completed = UpdateResponse {
+                            protocol_instance_id: "u".to_string(),
+                            response: Some(completed),
+                        };
+                        commands.push(completed.into());
+                        commands.push(complete());
+                    }
+                }
+                _ => {}
+            }
+        }
+        commands
+    };
+    run.drive(workflow).await;
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    let bodies: Vec<Vec<u8>> = (store.records("s").into_iter())
+        .map(|record| record.body.unwrap().data)
+        .collect();
+    assert_eq!(bodies, [[1], [2]]);
+}
+
 /// Returns the jobs of `activation`.
 fn variants(activation: &WorkflowActivation) -> Vec<Job> {
     (activation.jobs.iter())
