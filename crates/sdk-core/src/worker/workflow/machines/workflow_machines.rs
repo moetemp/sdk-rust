@@ -267,10 +267,6 @@ pub(super) enum MachineResponse {
     #[display("UpdateWFTime({_0:?})")]
     UpdateWFTime(Option<SystemTime>),
 
-    /// A Stream marker machine issued its command. Each append with a result in the marker now
-    /// waits for the marker event.
-    #[display("StreamMarkerIssued")]
-    StreamMarkerIssued(PeekedMarker),
     /// A Stream marker machine matched its marker event in History, which completes each append
     /// with a result in the marker.
     #[display("StreamMarkerRecorded")]
@@ -1611,9 +1607,6 @@ impl WorkflowMachines {
                     if let Some(t) = t {
                         self.set_current_time(t);
                     }
-                }
-                MachineResponse::StreamMarkerIssued(data) => {
-                    self.streams.command_record_marker(&data)?
                 }
                 MachineResponse::StreamMarkerRecorded(data) => {
                     self.streams.marker_recorded(&data)?

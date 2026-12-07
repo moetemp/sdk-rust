@@ -21,9 +21,8 @@
 //! command is the only one that its machine could own. But one marker holds the results of several
 //! appends, and a marker with no result holds none. So no append machine can own the marker
 //! command, and this machine owns it instead. It checks that History has the marker that it sends,
-//! and passes the command, and later the marker event, to each append that the marker holds. The
-//! state of each append stays in its `StreamAppendMachine`, which the run's `WorkflowStreamState`
-//! owns.
+//! and passes the marker event to each append that the marker holds. The state of each append
+//! stays in its `StreamAppendMachine`, which the run's `WorkflowStreamState` owns.
 //!
 //! A Local Activity needs no second machine, because each one has a marker of its own. With a
 //! marker for each append, a burst of results would add one History event per append, and a
@@ -52,7 +51,7 @@ fsm! {
     error WFMachinesError;
     shared_state PeekedMarker;
 
-    Created --(CommandRecordMarker, shared on_command_record_marker) --> CommandIssued;
+    Created --(CommandRecordMarker) --> CommandIssued;
     CommandIssued --(MarkerRecorded(PeekedMarker), shared on_marker_recorded)
       --> MarkerCommandRecorded;
 }
@@ -76,9 +75,6 @@ pub(super) fn stream_marker(data: PeekedMarker) -> Result<NewMachineWithCommand,
 
 #[derive(Debug, derive_more::Display)]
 pub(super) enum StreamMarkerCommand {
-    /// Give the marker command to the appends that the marker holds.
-    #[display("Issued")]
-    Issued(PeekedMarker),
     /// History has the marker, so its appends are done.
     #[display("Recorded")]
     Recorded(PeekedMarker),
@@ -93,12 +89,9 @@ pub(super) struct CommandIssued;
 #[derive(Debug, Default, Clone, derive_more::Display)]
 pub(super) struct MarkerCommandRecorded;
 
-impl Created {
-    fn on_command_record_marker(
-        self,
-        data: &mut PeekedMarker,
-    ) -> StreamMarkerMachineTransition<CommandIssued> {
-        TransitionResult::ok([StreamMarkerCommand::Issued(data.clone())], CommandIssued)
+impl From<Created> for CommandIssued {
+    fn from(_: Created) -> Self {
+        Self
     }
 }
 
@@ -128,10 +121,8 @@ impl WFMachinesAdapter for StreamMarkerMachine {
         my_command: Self::Command,
         _event_info: Option<EventInfo>,
     ) -> Result<Vec<MachineResponse>, Self::Error> {
-        Ok(vec![match my_command {
-            StreamMarkerCommand::Issued(data) => MachineResponse::StreamMarkerIssued(data),
-            StreamMarkerCommand::Recorded(data) => MachineResponse::StreamMarkerRecorded(data),
-        }])
+        let StreamMarkerCommand::Recorded(data) = my_command;
+        Ok(vec![MachineResponse::StreamMarkerRecorded(data)])
     }
 }
 

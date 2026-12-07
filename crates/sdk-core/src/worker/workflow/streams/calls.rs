@@ -380,26 +380,6 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// Gives the marker command to the machine of each append in `data`.
-    pub(crate) fn command_record_marker(
-        &mut self,
-        data: &PeekedMarker,
-    ) -> Result<(), WFMachinesError> {
-        let PeekedMarker::Append(data) = data;
-        for entry in &data.appends {
-            self.appends
-                .get_mut(&entry.seq)
-                .ok_or_else(|| {
-                    WFMachinesError::Nondeterminism(format!(
-                        "A Stream marker has no append {}",
-                        entry.seq
-                    ))
-                })?
-                .command_record_marker()?;
-        }
-        Ok(())
-    }
-
     /// Makes each append live whose result isn't in History, once the replay is over. An append
     /// that started in an earlier Workflow Task keeps that task as its origin.
     pub(crate) fn start_unrecorded_operations(&mut self) -> Result<(), WFMachinesError> {

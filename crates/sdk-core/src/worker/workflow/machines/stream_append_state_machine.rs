@@ -31,8 +31,8 @@
 //!
 //! One marker holds all the append results of one activation, so an append can't own its marker
 //! as a Local Activity does. Appends send no command to the server. A `StreamMarkerMachine` owns
-//! the marker command instead. It passes the command, and later the marker event, to each append
-//! that has a result in the marker. Its module docs say why it's a separate machine.
+//! the marker command instead. It passes the marker event to each append that has a result in the
+//! marker. Its module docs say why it's a separate machine.
 //!
 //! `WorkflowStreamState` decides when an append starts, because the appends to one Stream run one
 //! at a time, in command order. A machine keeps the state of one append and builds its Store
@@ -96,8 +96,7 @@ fsm! {
     Queued --(QueueHead(WorkflowProducer), shared start) --> Writing;
     Writing --(StoreResult(StoreAnswer), shared resolve) --> StoreResultReady;
     StoreResultReady --(Deliver(u64), deliver) --> ResultNotified;
-    ResultNotified --(CommandRecordMarker) --> WaitingMarkerEvent;
-    WaitingMarkerEvent --(MarkerRecorded) --> MarkerRecorded;
+    ResultNotified --(MarkerRecorded) --> MarkerRecorded;
 
     // Replay path. History has the result, so no Store call runs.
     WaitingResolveFromMarkerLookAhead --(HandleKnownResult(StreamAppendResult), on_known_result)
@@ -188,13 +187,10 @@ pub(crate) struct StoreResultReady(StreamAppendResult);
 #[derive(Clone)]
 pub(crate) struct RecordedResult(StreamAppendResult);
 
-/// Workflow code has the live result, and the marker of that activation has it too.
+/// Workflow code has the live result, and the marker of that activation has it too. The machine
+/// waits for the event of that marker.
 #[derive(Default, Clone)]
 pub(crate) struct ResultNotified;
-
-/// The completion of the Workflow Task has the marker command, and the machine waits for its event.
-#[derive(Default, Clone)]
-pub(crate) struct WaitingMarkerEvent;
 
 /// Workflow code has the recorded result, and the replay hasn't reached the marker event yet.
 #[derive(Default, Clone)]
@@ -204,14 +200,8 @@ pub(crate) struct ResolvedFromMarkerLookAheadWaitingMarkerEvent;
 #[derive(Default, Clone)]
 pub(crate) struct MarkerRecorded;
 
-impl From<ResultNotified> for WaitingMarkerEvent {
+impl From<ResultNotified> for MarkerRecorded {
     fn from(_: ResultNotified) -> Self {
-        Self
-    }
-}
-
-impl From<WaitingMarkerEvent> for MarkerRecorded {
-    fn from(_: WaitingMarkerEvent) -> Self {
         Self
     }
 }
@@ -504,22 +494,9 @@ impl StreamAppendMachine {
         matches!(
             self.state(),
             StreamAppendMachineState::ResultNotified(_)
-                | StreamAppendMachineState::WaitingMarkerEvent(_)
                 | StreamAppendMachineState::ResolvedFromMarkerLookAheadWaitingMarkerEvent(_)
                 | StreamAppendMachineState::MarkerRecorded(_)
         )
-    }
-
-    /// Takes the marker command that has the live result of the append.
-    pub(crate) fn command_record_marker(&mut self) -> Result<(), WFMachinesError> {
-        self.on_event_mut(StreamAppendMachineEvents::CommandRecordMarker)
-            .map(|_| ())
-            .map_err(|_| {
-                WFMachinesError::Nondeterminism(format!(
-                    "Stream append {} did not issue a marker result",
-                    self.shared_state.seq
-                ))
-            })
     }
 
     /// Takes the marker event that has the result of the append. Fails if the append isn't waiting
