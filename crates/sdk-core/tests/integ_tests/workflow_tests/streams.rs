@@ -27,7 +27,7 @@ use temporalio_common::protos::{
     },
 };
 use temporalio_sdk_core::{
-    StreamRuntimes, prost_dur,
+    StreamRuntimes, StreamSettings, prost_dur,
     test_help::stream_store::{MemoryStore, Op, Request as StoreRequest},
 };
 use temporalio_streams::{
@@ -58,7 +58,7 @@ async fn store() -> (Arc<MemoryStore>, StreamRuntimes) {
     };
     store.create_stream(create, "s".to_string()).await.unwrap();
     let runtime = Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()));
-    let runtimes = StreamRuntimes::new([(STORE.to_string(), runtime)]);
+    let runtimes = StreamRuntimes::new([(STORE.to_string(), runtime)]).unwrap();
     (store, runtimes)
 }
 
@@ -80,11 +80,14 @@ fn count_of(history: &History, event_type: EventType) -> usize {
 // failed attempt.
 #[tokio::test]
 async fn workflow_task_producers_survive_eviction_and_replace_only_failed_attempts() {
-    let (store, mut runtimes) = store().await;
+    let (store, runtimes) = store().await;
     // The long retry wait keeps append 2 with no answer until the test evicts the run.
-    runtimes
-        .settings
-        .set_retry_intervals(Duration::from_secs(30), Duration::from_secs(30));
+    let settings = StreamSettings {
+        retry_initial_interval: Duration::from_secs(30),
+        retry_max_interval: Duration::from_secs(30),
+        ..Default::default()
+    };
+    let runtimes = runtimes.with_settings(settings).unwrap();
     let mut starter = CoreWfStarter::new("workflow_task_producers");
     starter.workflow_options.task_timeout = Some(Duration::from_secs(30));
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());

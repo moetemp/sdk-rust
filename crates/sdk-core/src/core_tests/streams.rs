@@ -107,16 +107,7 @@ async fn store(ids: &[&str]) -> Arc<MemoryStore> {
 
 fn runtimes(store: &Arc<MemoryStore>) -> StreamRuntimes {
     let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
-    StreamRuntimes::new([(STORE.to_string(), Arc::new(runtime))])
-}
-
-/// Returns a runtime on a new Store for each name of `stores`. Each name gets its own runtime, so
-/// the config passes the check that refuses one runtime under two names.
-fn runtimes_of(stores: &[&str]) -> StreamRuntimes {
-    StreamRuntimes::new(stores.iter().map(|name| {
-        let runtime = StreamRuntime::new(Arc::new(MemoryStore::default()), StoreLimits::default());
-        (name.to_string(), Arc::new(runtime))
-    }))
+    StreamRuntimes::new([(STORE.to_string(), Arc::new(runtime))]).unwrap()
 }
 
 /// Prints the seed of a generated test if the test panics while this lives. A panic on a thread of
@@ -681,111 +672,6 @@ async fn an_append_writes_as_its_workflow_task_and_replays_from_its_marker() {
     assert_eq!(store.requests().len(), writes);
 }
 
-fn start_worker(config: WorkerConfig, replay: bool) -> Result<(), String> {
-    let started = if replay {
-        let histories = stream::empty::<HistoryForReplay>();
-        init_replay_worker(ReplayWorkerInput::new(config, histories)).map(drop)
-    } else {
-        let client = Arc::new(mock_worker_client());
-        Worker::new(config, None, client, None, None, None).map(drop)
-    };
-    started.map_err(|error| error.to_string())
-}
-
-// The settings are public fields, so a test can change them after the builder checked them. Each
-// kind of Worker checks them again when it starts, so no call runs with a value out of bounds.
-#[rstest::rstest]
-#[case::worker(false)]
-#[case::replay_worker(true)]
-#[tokio::test]
-async fn stream_settings_out_of_bounds_fail_the_start_of_a_worker(#[case] replay: bool) {
-    let mut config = test_worker_cfg().build().unwrap();
-    config.stream_runtimes.settings.try_deadline = Duration::ZERO;
-    assert_eq!(
-        start_worker(config, replay),
-        Err("The Stream setting `try_deadline` must be more than 0".to_string())
-    );
-}
-
-#[rstest::rstest]
-#[case::worker(false)]
-#[case::replay_worker(true)]
-#[tokio::test]
-async fn a_store_name_over_4096_bytes_fails_the_start_of_a_worker(#[case] replay: bool) {
-    let with_store = |name: &str| {
-        let mut config = test_worker_cfg().build().unwrap();
-        config.stream_runtimes = runtimes_of(&[STORE, name]);
-        config
-    };
-    assert_eq!(start_worker(with_store(&"x".repeat(4096)), replay), Ok(()));
-    assert_eq!(
-        start_worker(with_store(&"x".repeat(4097)), replay),
-        Err("The Store name of a Stream runtime has 4097 bytes, more than 4096".to_string())
-    );
-}
-
-#[test]
-fn a_store_name_over_4096_bytes_fails_the_build_of_a_worker_config() {
-    let build = |name: &str| {
-        let config = test_worker_cfg().stream_runtimes(runtimes_of(&[name]));
-        config.build().map(drop)
-    };
-    assert_eq!(build(&"x".repeat(4096)), Ok(()));
-    assert_eq!(
-        build(&"x".repeat(4097)),
-        Err("The Store name of a Stream runtime has 4097 bytes, more than 4096".to_string())
-    );
-}
-
-/// Returns three runtimes, under `mem`, `other` and the empty name. If `shared`, the empty name
-/// gets the runtime of `mem`, which the check must refuse.
-fn runtimes_with_a_default(shared: bool) -> StreamRuntimes {
-    let runtime = || {
-        let store = Arc::new(MemoryStore::default());
-        Arc::new(StreamRuntime::new(store, StoreLimits::default()))
-    };
-    let mem = runtime();
-    let default = if shared { mem.clone() } else { runtime() };
-    StreamRuntimes::new([
-        (STORE.to_string(), mem),
-        ("other".to_string(), runtime()),
-        (String::new(), default),
-    ])
-}
-
-const ONE_RUNTIME_UNDER_TWO_NAMES: &str = "The Stream runtime for Store `mem` is also registered \
-                                           under the empty name. Register each runtime under one \
-                                           name.";
-
-// `stream_runtimes` is a public field, so a caller can replace it after the builder checked it.
-// Each kind of Worker checks it again when it starts.
-#[rstest::rstest]
-#[case::worker(false)]
-#[case::replay_worker(true)]
-#[tokio::test]
-async fn one_runtime_under_two_names_fails_the_start_of_a_worker(#[case] replay: bool) {
-    let with_runtimes = |shared: bool| {
-        let mut config = test_worker_cfg().build().unwrap();
-        config.stream_runtimes = runtimes_with_a_default(shared);
-        config
-    };
-    assert_eq!(start_worker(with_runtimes(false), replay), Ok(()));
-    assert_eq!(
-        start_worker(with_runtimes(true), replay),
-        Err(ONE_RUNTIME_UNDER_TWO_NAMES.to_string())
-    );
-}
-
-#[test]
-fn one_runtime_under_two_names_fails_the_build_of_a_worker_config() {
-    let build = |shared: bool| {
-        let config = test_worker_cfg().stream_runtimes(runtimes_with_a_default(shared));
-        config.build().map(drop)
-    };
-    assert_eq!(build(false), Ok(()));
-    assert_eq!(build(true), Err(ONE_RUNTIME_UNDER_TWO_NAMES.to_string()));
-}
-
 /// The state of a call when Workflow code sends its last command.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum AtTheEnd {
@@ -1042,15 +928,20 @@ fn written(store: &MemoryStore, call: &EndingCall) -> bool {
 
 /// An append that waits at a hold of the Store must not count as a try with no answer.
 fn long_try_deadline(wc: &mut WorkerConfig) {
-    wc.stream_runtimes.settings.try_deadline = Duration::from_secs(600);
+    let settings = StreamSettings {
+        try_deadline: Duration::from_secs(600),
+        ..Default::default()
+    };
+    wc.stream_runtimes = (wc.stream_runtimes.clone().with_settings(settings)).unwrap();
 }
 
 fn fast_tries(wc: &mut WorkerConfig) {
-    wc.stream_runtimes.settings = StreamSettings {
+    let settings = StreamSettings {
         retry_initial_interval: Duration::from_millis(10),
         retry_max_interval: Duration::from_millis(20),
         try_deadline: Duration::from_millis(50),
     };
+    wc.stream_runtimes = (wc.stream_runtimes.clone().with_settings(settings)).unwrap();
 }
 
 #[derive(Clone, Copy, Debug)]

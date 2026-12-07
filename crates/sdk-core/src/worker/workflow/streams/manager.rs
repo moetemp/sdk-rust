@@ -200,7 +200,7 @@ impl StreamManager {
         let stream_id = request.r#ref.as_ref().map_or("", |stream| &stream.id);
         let runtime = (self.runtimes.get(&store).cloned())
             .expect("The run starts no call on a Store with no runtime");
-        let settings = self.runtimes.settings;
+        let settings = self.runtimes.settings();
         let note = Note {
             tasks: self.tasks.clone(),
             run_id: run_id.to_string(),
@@ -423,7 +423,7 @@ mod tests {
         };
         store.create_stream(create, "c".to_string()).await.unwrap();
         let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
-        let runtimes = StreamRuntimes::new([("mem".to_string(), Arc::new(runtime))]);
+        let runtimes = StreamRuntimes::new([("mem".to_string(), Arc::new(runtime))]).unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
         let sink = move |run_id, resolution| tx.send((run_id, resolution)).unwrap();
         let manager = StreamManager::new(runtimes, Handle::current(), sink);
