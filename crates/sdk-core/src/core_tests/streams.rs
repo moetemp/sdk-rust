@@ -705,7 +705,7 @@ async fn an_append_writes_as_its_workflow_task_and_replays_from_its_marker() {
 // A History can end in a Workflow Task that never completes. The machines treat that task as a
 // live one, and a replay Worker must still make no Store call for an append of that task. The
 // eviction at the end of the replay can stop a live call before it reaches the Store, so the test
-// also checks the completions: a live append keeps the task open, and the completion that ends it
+// also checks the completions. A live append keeps the task open, and the completion that ends it
 // has a Stream marker.
 #[tokio::test]
 async fn a_replay_worker_makes_no_store_call_in_a_task_that_never_completed() {
@@ -809,7 +809,7 @@ async fn an_append_that_is_not_valid_fails_its_task(
 }
 
 // A Worker can serve several Stores, and each one can have a Stream with the same id. An append
-// that names a Store writes to that Store only.
+// with a Store name writes to that Store only.
 #[tokio::test]
 async fn a_named_append_writes_to_its_own_store() {
     let (named, other) = (store(&["s"]).await, store(&["s"]).await);
@@ -1176,8 +1176,9 @@ enum Outage {
     FailsWithNoLocalActivityManager,
 }
 
-// Completing the Workflow Task at its heartbeat would force a new task, which only adds events to
-// History while the Store is down. So the run fails the task, and the server retries it later.
+// A Store outage that lasts until the heartbeat of the Workflow Task fails the task, and the
+// server retries it later. The task doesn't complete, because that would only add events to
+// History while the Store is down.
 #[rstest::rstest]
 #[case(Outage::Fails)]
 #[case(Outage::Panics)]
@@ -1333,6 +1334,57 @@ async fn a_heartbeat_completion_while_appends_run_replays_as_the_first_run() {
     assert_eq!(run.replay(workflow).await, live);
 }
 
+// Workflow Tasks 2 and 3 each deliver a Signal, send no command, and complete at their heartbeat
+// while the appends of task 1 still run. Each completion needs a Stream marker, also with no
+// result and no origin. A replay with chunking on joins a completion that has no event to the
+// next task, when the completion before it has none either. It would then give the first result
+// of task 4 in the activation of the second Signal.
+#[tokio::test]
+async fn heartbeat_completions_with_no_command_keep_the_next_task_apart_on_replay() {
+    let store = store(&["a", "b"]).await;
+    store.hold_stream("a");
+    store.hold_stream("b");
+    let mut opts = StartOpts::new(&store);
+    opts.configure = long_try_deadline;
+    let held = store.clone();
+    // The server has a Signal for task 2 and for task 3. The Store answers append 1 once the
+    // heartbeat completed task 3, and append 2 once Workflow code has the result of append 1.
+    opts.served = Some(Box::new(move |number, t| {
+        match number {
+            1 | 2 => t.add_we_signaled("go", vec![]),
+            3 => held.release_stream("a"),
+            _ => {}
+        }
+        Some(next_task(t))
+    }));
+    let run = start(history(Duration::from_secs(1)), opts);
+    let workflow = |activation: &WorkflowActivation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![append(1, "a"), append(2, "b")],
+        _ if resolves_append(activation, 2) => vec![complete()],
+        _ if resolves_append(activation, 1) => {
+            store.release_stream("b");
+            vec![]
+        }
+        _ => vec![],
+    };
+    let live = with_events(&run.drive(workflow).await);
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    let expected = [
+        ["InitializeWorkflow"],
+        ["SignalWorkflow"],
+        ["SignalWorkflow"],
+        ["append 1"],
+        ["append 2"],
+    ];
+    assert_eq!(live, expected);
+    let sent = run.sent();
+    assert!(markers(&sent[0])[0].pending_origin.is_some());
+    for heartbeat in &sent[1..3] {
+        assert_eq!(markers(heartbeat), [StreamAppendMarkerData::default()]);
+    }
+    assert_eq!(with_events(&run.replay(workflow).await), live);
+}
+
 // An evicted run completes the Workflow Task that its append keeps open, so the task doesn't time
 // out on the server.
 #[tokio::test]
@@ -1422,8 +1474,8 @@ async fn the_retry_of_a_failed_task_writes_above_the_failed_attempt() {
         .map(|record| writer(record.producer))
         .collect();
     assert_eq!(writers, [(id.clone(), 3, 1), (id, 6, 2)]);
-    // Each request id belongs to one attempt, so the Store can't take the append of the retry for a
-    // resend of the failed attempt's append.
+    // Each request id has the key of one attempt, so the Store can't take the append of the retry
+    // for a resend of the failed attempt's append.
     let mut attempts = HashMap::new();
     for Request::Append(append, request_id) in store.requests() {
         let (_, task, attempt) = writer(append.producer);
@@ -1520,7 +1572,7 @@ async fn a_new_worker_resends_an_append_with_no_result_as_its_first_request(
 // Workflow Tasks 1 and 2 each complete while an append that started in it still runs, so each
 // marker records the task of its own append. A new Worker replays both markers, and sends each
 // append again as the Producer attempt and with the request id of the task that started it. The
-// marker of task 2 must not move append 1 to task 2.
+// marker of task 2 must not change the origin of append 1 to task 2.
 #[tokio::test]
 async fn a_new_worker_resends_each_append_as_the_task_that_started_it() {
     let store = store(&["a", "b"]).await;
@@ -1701,8 +1753,8 @@ async fn a_cached_run_that_meets_another_workers_task_replays_from_history(
     assert_eq!(store.records("s"), []);
 }
 
-// A task that follows the run's own completion holds no marker from anyone else, so the cached run
-// goes on without a replay.
+// A task that comes right after the run's own completion has no marker from another attempt or
+// Worker, so the cached run goes on without a replay.
 #[tokio::test]
 async fn a_task_that_comes_while_core_reports_a_completion_keeps_the_run() {
     let store = store(&["s"]).await;
@@ -1895,8 +1947,8 @@ async fn results_interleave_in_the_order_that_they_arrive(#[case] chunking: bool
         task_token: token.clone(),
         result: Some(ActivityExecutionResult::ok(vec![1].into())),
     };
-    // The results arrive in the order that the Store and the Local Activities send them: append 3,
-    // Local Activity 2, append 2, Local Activity 1.
+    // The Store and the Local Activities send their results in this order. Append 3, Local
+    // Activity 2, append 2, Local Activity 1.
     store.release_stream("c");
     store
         .wait_until(|store| !store.records("c").is_empty())
@@ -2058,8 +2110,8 @@ async fn a_cancelled_local_activity_result_keeps_its_position(#[case] cancelled:
     assert_eq!(with_events(&run.replay(workflow).await), live);
 }
 
-/// The kind of a call of a first run that [`replay_calls`] replays. In one activation, the first
-/// run delivers the results of Local Activities before those of appends.
+/// The kind of a call of a first run that [`replay_calls`] replays. In one activation of the
+/// History that the test builds, the Local Activity results come before the append results.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
     Append,
@@ -2374,7 +2426,7 @@ fn script(rng: &mut StdRng) -> Vec<Vec<Command>> {
             }
             if step == steps {
                 // A Local Activity that starts with the last command can resolve before the
-                // completion goes out. Its marker then follows the last command, and a replay
+                // completion goes out. Its marker then comes after the last command, and a replay
                 // Worker never evicts the run. A cancel with the last command would give an
                 // activation after it.
                 commands.retain(|command| {
