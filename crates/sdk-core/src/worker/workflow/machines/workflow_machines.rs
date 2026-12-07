@@ -509,19 +509,6 @@ impl WorkflowMachines {
         !self.replaying && !self.update_only_task && !self.worker_config.replay_only
     }
 
-    fn end_stream_calls_of_task(&mut self) -> Result<()> {
-        let Some(data) = self.streams.take_completion_marker() else {
-            return Ok(());
-        };
-        let marker = self.add_new_command_machine(stream_marker(data)?, Default::default());
-        let responses = self
-            .machine_mut(marker.machine)
-            .handle_command(marker.command.command_type())?;
-        self.process_machine_responses(marker.machine, responses)?;
-        self.commands.push_back(marker);
-        Ok(())
-    }
-
     /// Returns start info for the workflow if it has started
     pub(crate) fn get_started_info(&self) -> Option<&WorkflowStartedInfo> {
         self.drive_me.get_started_info()
@@ -628,8 +615,8 @@ impl WorkflowMachines {
 
     /// Moves the Stream results that are due into the job queue of the next activation, each at
     /// its position among the Stream results and Local Activity resolutions. Also queues the
-    /// marker command that records the live ones. Fails if the marker is over its size limit.
-    fn queue_stream_results(&mut self) -> Result<()> {
+    /// marker command that records the live ones.
+    fn queue_stream_results(&mut self) {
         for StreamJob { sub_index, job } in self.streams.take_jobs(self.result_activation()) {
             self.drive_me
                 .send_job(OutgoingJob::at(Some(sub_index), job));
@@ -638,24 +625,22 @@ impl WorkflowMachines {
         // activation, so that a replay finds the results before those commands.
         if let Some(data) = self.streams.take_marker().map(PeekedMarker::Append) {
             self.add_cmd_to_wf_task(
-                stream_marker(data)?,
+                stream_marker(data),
                 Default::default(),
                 CommandIdKind::CoreInternal,
             );
         }
-        Ok(())
     }
 
     /// Returns the next activation that needs to be performed by the lang sdk. Things like unblock
-    /// timer, etc. It drains the outgoing queue of activation jobs. The only machines it advances
-    /// are those of the Stream results that are due: it first moves them into the queue, with the
-    /// marker command that records them, because [`Self::activation_needed`] counts them before
-    /// they're there. Fails if that marker is over its size limit.
+    /// timer, etc. It drains the outgoing queue of activation jobs. The only state machines it
+    /// advances are the appends whose results are due. Their results enter the queue here, because
+    /// the marker of a result records the index of the activation that delivers it.
     ///
     /// The job list may be empty, in which case it is expected the caller handles what to do in a
     /// "no work" situation. Possibly, it may know about some work the machines don't, like queries.
-    pub(crate) fn get_wf_activation(&mut self) -> Result<WorkflowActivation> {
-        self.queue_stream_results()?;
+    pub(crate) fn get_wf_activation(&mut self) -> WorkflowActivation {
+        self.queue_stream_results();
         let jobs = if self.activation_needed() {
             self.drive_me.drain_jobs()
         } else {
@@ -692,7 +677,7 @@ impl WorkflowMachines {
             self.current_wft_deployment_info = self.worker_config.computed_deployment_version();
             self.current_wft_deployment_info.clone()
         };
-        Ok(WorkflowActivation {
+        WorkflowActivation {
             timestamp: self.current_wf_time.map(Into::into),
             is_replaying,
             run_id: self.run_id.clone(),
@@ -710,7 +695,7 @@ impl WorkflowMachines {
                 .to_owned(),
             suggest_continue_as_new_reasons: self.suggest_continue_as_new_reasons.clone(),
             target_worker_deployment_version_changed: self.target_worker_deployment_version_changed,
-        })
+        }
     }
 
     fn result_activation(&self) -> u64 {
@@ -2138,10 +2123,14 @@ impl MachinesWFTResponseContent<'_> {
     /// activation, also when the Workflow Task stays open, so it can't add this marker. It already
     /// ran for this completion, so the command goes straight to the command queue.
     pub(crate) fn end_stream_calls_of_task(&mut self) {
-        // The marker records no result, so it's small and gives the command to no append.
-        self.me
-            .end_stream_calls_of_task()
-            .expect("A Stream marker with no result takes its command");
+        let Some(data) = self.me.streams.take_completion_marker() else {
+            return;
+        };
+        let marker = (self.me).add_new_command_machine(stream_marker(data), Default::default());
+        (self.me.machine_mut(marker.machine))
+            .handle_command(marker.command.command_type())
+            .expect("A new Stream marker machine takes its command");
+        self.me.commands.push_back(marker);
     }
 }
 

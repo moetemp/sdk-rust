@@ -26,10 +26,6 @@ use temporalio_streams::proto::StreamErrorReason;
 /// later activation, and the limit keeps that sum from overflowing.
 const MAX_ACTIVATION: u64 = u32::MAX as u64;
 
-/// Maximum size of one marker's data, half the server's limit for an event. A marker holds every
-/// result of its activation, so many results with long Store messages can exceed it.
-const MAX_MARKER_DATA_BYTES: usize = 1024 * 1024;
-
 /// Key of the marker detail that holds the data. It can't change, because History keeps markers
 /// from earlier releases.
 const MARKER_DATA_KEY: &str = "data";
@@ -66,23 +62,9 @@ fn json(value: &impl Serialize) -> Payload {
     (value.as_json_payload()).expect("The data of a Stream marker has a JSON form")
 }
 
-/// Returns the marker command details that record `data`. Data over [`MAX_MARKER_DATA_BYTES`] fails
-/// the Workflow Task, because the server would reject the event.
-pub(crate) fn marker_details(
-    data: &impl Serialize,
-) -> Result<HashMap<String, Payloads>, WFMachinesError> {
-    let payload = json(data);
-    let size = payload.data.len();
-    if size > MAX_MARKER_DATA_BYTES {
-        return Err(WFMachinesError::Stream(format!(
-            "StreamMarkerTooLarge: The data of a Stream marker has {size} bytes, more than \
-             {MAX_MARKER_DATA_BYTES}"
-        )));
-    }
-    Ok(HashMap::from([(
-        MARKER_DATA_KEY.to_string(),
-        payload.into(),
-    )]))
+/// Returns the marker command details that record `data`.
+pub(crate) fn marker_details(data: &impl Serialize) -> HashMap<String, Payloads> {
+    HashMap::from([(MARKER_DATA_KEY.to_string(), json(data).into())])
 }
 
 pub(crate) fn is_stream_marker(event: &HistoryEvent) -> bool {
@@ -191,7 +173,7 @@ mod tests {
     use prost_types::Timestamp;
     use serde_json::{Value, json};
     use temporalio_common::protos::coresdk::external_data::{
-        StreamAppendOffsets, StreamAppendOrigin, StreamFailure,
+        StreamAppendOffsets, StreamAppendOrigin,
     };
     use temporalio_streams::{AppendError, AppendReason};
 
@@ -243,7 +225,7 @@ mod tests {
             appends: vec![first, entry(4, "audit", failed)],
         };
 
-        let details = marker_details(&marker).unwrap();
+        let details = marker_details(&marker);
         let keys: Vec<&str> = details.keys().map(String::as_str).collect();
         assert_eq!(keys, ["data"]);
         let encoding = |name: &str| HashMap::from([("encoding".to_string(), name.into())]);
@@ -267,36 +249,6 @@ mod tests {
         assert_eq!(
             peeked_marker(&event(details)),
             Some(Ok(PeekedMarker::Append(marker)))
-        );
-    }
-
-    // The server rejects an event over 2 MB, so Core limits marker data to 1 MiB.
-    #[test]
-    fn a_marker_with_more_than_1_mib_of_data_fails_its_task() {
-        let marker = |message: usize| StreamAppendMarkerData {
-            pending_origin: None,
-            appends: vec![StreamAppendResult {
-                seq: 1,
-                stream_id: "s".to_string(),
-                store: "redis".to_string(),
-                activation_index: 0,
-                activation_sub_index: 0,
-                result: Some(stream_append_result::Result::Failure(StreamFailure {
-                    reason: "STREAM_ERROR_REASON_INVALID_ARGUMENT".to_string(),
-                    message: "x".repeat(message),
-                })),
-            }],
-        };
-        let rest = json(&marker(0)).data.len();
-        let full = marker(1024 * 1024 - rest);
-        assert_eq!(json(&full).data.len(), 1024 * 1024);
-        assert!(marker_details(&full).is_ok());
-        let over = marker(1024 * 1024 - rest + 1);
-        let error = "StreamMarkerTooLarge: The data of a Stream marker has 1048577 bytes, more \
-                     than 1048576";
-        assert_eq!(
-            marker_details(&over),
-            Err(WFMachinesError::Stream(error.to_string()))
         );
     }
 
@@ -350,7 +302,7 @@ mod tests {
                 )),
             }],
         };
-        let details = marker_details(&append).unwrap();
+        let details = marker_details(&append);
         let data = serde_json::to_value(&append).unwrap();
         assert_eq!(
             peeked_marker(&event(details)),

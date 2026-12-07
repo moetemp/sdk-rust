@@ -371,7 +371,7 @@ fn answer(activation: &WorkflowActivation) -> Option<Command> {
 fn add_stream_marker(t: &mut TestHistoryBuilder, completed: i64, data: &StreamAppendMarkerData) {
     t.add(MarkerRecordedEventAttributes {
         marker_name: STREAM_APPEND_MARKER_NAME.to_string(),
-        details: marker_details(data).unwrap(),
+        details: marker_details(data),
         workflow_task_completed_event_id: completed,
         ..Default::default()
     });

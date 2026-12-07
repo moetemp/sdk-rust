@@ -41,7 +41,7 @@ use tokio::{runtime::Handle, task::AbortHandle};
 
 /// Maximum length in bytes of a failure message, as Workflow code receives it and a marker records
 /// it.
-/// A Store can return error text of any size, and the marker must stay under its size limit.
+/// A Store can return error text of any size, and History keeps the message in the marker.
 const MAX_FAILURE_MESSAGE_BYTES: usize = 4096;
 
 /// Maximum jitter of a retry wait, as a fraction of the wait. Client call retries use the same

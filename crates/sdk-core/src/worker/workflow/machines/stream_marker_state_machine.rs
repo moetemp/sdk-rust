@@ -56,21 +56,20 @@ fsm! {
       --> MarkerCommandRecorded;
 }
 
-/// Returns the machine and the command of a marker that records `data`. Fails if the data is over
-/// the size limit of a marker.
-pub(super) fn stream_marker(data: PeekedMarker) -> Result<NewMachineWithCommand, WFMachinesError> {
+/// Returns the machine and the command of a marker that records `data`.
+pub(super) fn stream_marker(data: PeekedMarker) -> NewMachineWithCommand {
     let (name, details) = match &data {
-        PeekedMarker::Append(append) => (STREAM_APPEND_MARKER_NAME, marker_details(append)?),
+        PeekedMarker::Append(append) => (STREAM_APPEND_MARKER_NAME, marker_details(append)),
     };
     let attrs = RecordMarkerCommandAttributes {
         marker_name: name.to_owned(),
         details,
         ..Default::default()
     };
-    Ok(NewMachineWithCommand {
+    NewMachineWithCommand {
         command: attrs.into(),
         machine: StreamMarkerMachine::from_parts(Created.into(), data).into(),
-    })
+    }
 }
 
 #[derive(Debug, derive_more::Display)]
@@ -177,13 +176,11 @@ mod tests {
                 ..Default::default()
             }),
         };
-        let mut machine = stream_marker(PeekedMarker::Append(marker(1)))
-            .unwrap()
-            .machine;
+        let mut machine = stream_marker(PeekedMarker::Append(marker(1))).machine;
         machine.handle_command(CommandType::RecordMarker).unwrap();
         let attrs = MarkerRecordedEventAttributes {
             marker_name: STREAM_APPEND_MARKER_NAME.to_string(),
-            details: marker_details(&marker(2)).unwrap(),
+            details: marker_details(&marker(2)),
             ..Default::default()
         };
         let event = HistEventData {
