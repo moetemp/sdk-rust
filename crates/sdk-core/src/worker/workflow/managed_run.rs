@@ -1056,18 +1056,14 @@ impl ManagedRun {
             && update.get_events().iter().any(is_stream_marker)
     }
 
-    fn stop_streams(&mut self) {
-        self.wfm.machines.streams.stop();
-        self.stream_manager.cancel();
-    }
-
     /// Stops the run's Stream calls and evicts it. The replacement run processes `work` and replays
     /// what the other attempt or Worker records.
     pub(super) fn evict_for_stale_stream_work(&mut self, work: PermittedWFT) -> RunUpdateAct {
         // A broken run doesn't give lang a query, and a run with a legacy query must still answer
         // it before it's evicted.
         if !self.pending_work_is_legacy_query() {
-            self.stop_streams();
+            self.wfm.machines.streams.stop();
+            self.stream_manager.cancel();
             // The run is broken. If it went on, the machines would fail its Workflow Task at the
             // recorded Stream results.
             self.am_broken = true;
