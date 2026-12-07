@@ -60,7 +60,7 @@ impl ActivationOrder {
         // Empty and query-only activations leave no History event for replay to count. Any other
         // activation takes every queued result.
         if !all_query {
-            self.index += 1;
+            self.index = self.index.saturating_add(1);
             self.local_result = None;
         }
     }

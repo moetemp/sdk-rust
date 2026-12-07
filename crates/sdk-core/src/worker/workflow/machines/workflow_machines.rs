@@ -793,6 +793,9 @@ impl WorkflowMachines {
             });
             if accepts_update {
                 self.update_only_task = false;
+                // The appends that waited for the Update enter their queues before the appends of
+                // this completion, so a later append to the same Stream can't reach the Store
+                // first.
                 if self.can_execute_local_work() {
                     self.streams.start_unrecorded_operations()?;
                 }

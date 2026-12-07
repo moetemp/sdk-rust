@@ -1813,7 +1813,6 @@ impl From<OutgoingJob> for WorkflowActivationJob {
 
 /// Errors thrown inside of workflow machines
 #[derive(thiserror::Error, Debug)]
-#[cfg_attr(test, derive(PartialEq))]
 pub(crate) enum WFMachinesError {
     #[error("[TMPRL1100] Nondeterminism error: {0}")]
     Nondeterminism(String),

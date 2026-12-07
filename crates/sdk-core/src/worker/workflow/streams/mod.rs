@@ -151,8 +151,9 @@ impl StreamRuntimes {
             )));
         };
         if !runtimes.contains_key(store) {
+            // A command can have a Store name of any length, so the message has only its start.
             return Err(WFMachinesError::Stream(format!(
-                "This Worker has no Stream runtime for the Store `{store}`"
+                "This Worker has no Stream runtime for the Store `{store:.256}`"
             )));
         }
         Ok(store.clone())
@@ -370,17 +371,17 @@ mod tests {
                 id: "s".to_string(),
                 store: store.to_string(),
             };
-            runtimes.store_of(&stream)
+            runtimes
+                .store_of(&stream)
+                .map_err(|error| error.to_string())
         };
         let no_default = |count: usize| {
-            Err(WFMachinesError::Stream(format!(
+            Err(format!(
                 "A Stream call with no Store name needs a Stream runtime under the empty name or \
                  exactly one Stream runtime, and this Worker has {count}"
-            )))
+            ))
         };
-        let missing = Err(WFMachinesError::Stream(
-            "This Worker has no Stream runtime for the Store `mem`".to_string(),
-        ));
+        let missing = Err("This Worker has no Stream runtime for the Store `mem`".to_string());
         let cases = [
             (&[][..], "", no_default(0)),
             (&["mem", "other"][..], "", no_default(2)),

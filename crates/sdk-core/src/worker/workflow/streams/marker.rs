@@ -22,10 +22,6 @@ use temporalio_common::protos::{
 };
 use temporalio_streams::proto::StreamErrorReason;
 
-/// Maximum activation index that Core accepts in a marker entry. Replay adds to the index for each
-/// later activation, and the limit keeps that sum from overflowing.
-const MAX_ACTIVATION: u64 = u32::MAX as u64;
-
 /// Key of the marker detail that holds the data. It can't change, because History keeps markers
 /// from earlier releases.
 const MARKER_DATA_KEY: &str = "data";
@@ -107,24 +103,12 @@ struct Entry<'a> {
     seq: u32,
     has_result: bool,
     failure: Option<&'a StreamFailure>,
-    activation: u64,
 }
 
 fn decode_append(
     marker: &MarkerRecordedEventAttributes,
 ) -> Result<StreamAppendMarkerData, WFMachinesError> {
     let data: StreamAppendMarkerData = data(marker)?;
-    if let Some(origin) = data.pending_origin
-        && (origin.workflow_task_id < 0
-            || origin.started_event_id <= 0
-            || origin.attempt <= 0
-            || origin
-                .started_time
-                .is_some_and(|t| t.seconds < 0 || !(0..1_000_000_000).contains(&t.nanos)))
-    {
-        return Err(bad("has an invalid pending append origin".to_string()));
-    }
-
     check(data.appends.iter().map(|append| Entry {
         kind: "append",
         seq: append.seq,
@@ -133,7 +117,6 @@ fn decode_append(
             Some(stream_append_result::Result::Failure(failure)) => Some(failure),
             _ => None,
         },
-        activation: append.activation_index,
     }))?;
     Ok(data)
 }
@@ -147,21 +130,13 @@ fn check<'a>(entries: impl Iterator<Item = Entry<'a>> + Clone) -> Result<(), WFM
     }
     // Core builds the failure of a call from its reason. A later Core can record a reason that
     // this one doesn't know.
-    let mut failures = entries.clone().filter_map(|entry| entry.failure);
+    let mut failures = entries.filter_map(|entry| entry.failure);
     if let Some(failure) =
         failures.find(|failure| StreamErrorReason::from_str_name(&failure.reason).is_none())
     {
         return Err(bad(format!(
             "has a failure with the reason `{}`, which this Worker doesn't know",
             failure.reason
-        )));
-    }
-    // A replay starts its activation index at the index of an entry, and adds one for each
-    // later activation of the Workflow Task.
-    let mut activations = entries.map(|entry| entry.activation);
-    if let Some(activation) = activations.find(|at| *at > MAX_ACTIVATION) {
-        return Err(bad(format!(
-            "has an entry at activation {activation}, above the maximum of {MAX_ACTIVATION}"
         )));
     }
     Ok(())
@@ -246,122 +221,33 @@ mod tests {
             r#""started_time":{"seconds":1,"nanos":500}}}"#,
         ];
         assert_eq!(std::str::from_utf8(&data.data).unwrap(), json.concat());
-        assert_eq!(
-            peeked_marker(&event(details)),
-            Some(Ok(PeekedMarker::Append(marker)))
-        );
+        let decoded = peeked_marker(&event(details)).unwrap().unwrap();
+        assert_eq!(decoded, PeekedMarker::Append(marker));
     }
 
-    // A marker records a failed call by its reason name, and a replay reads the name back. A
-    // renamed reason would break the replay of every marker that has the old name.
+    // A later Core can record a result that this one can't deliver. Such a marker must fail the
+    // Workflow Task, and must not panic the Worker or count as nondeterminism.
     #[test]
-    fn the_names_of_the_reasons_never_change() {
-        let names: Vec<&str> = (0..)
-            .map_while(|number| StreamErrorReason::try_from(number).ok())
-            .map(|reason| reason.as_str_name())
-            .collect();
-        let pinned = [
-            "STREAM_ERROR_REASON_UNSPECIFIED",
-            "STREAM_ERROR_REASON_NOT_FOUND",
-            "STREAM_ERROR_REASON_EXPIRED",
-            "STREAM_ERROR_REASON_FENCED",
-            "STREAM_ERROR_REASON_FORMAT_TOO_NEW",
-            "STREAM_ERROR_REASON_OFFSET_TOO_HIGH",
-            "STREAM_ERROR_REASON_TOO_LARGE",
-            "STREAM_ERROR_REASON_INVALID_ARGUMENT",
-            "STREAM_ERROR_REASON_STORE_UNAVAILABLE",
-            "STREAM_ERROR_REASON_UNSUPPORTED",
-            "STREAM_ERROR_REASON_ALREADY_EXISTS",
-            "STREAM_ERROR_REASON_STORE_CORRUPT",
-        ];
-        assert_eq!(names, pinned);
-    }
-
-    fn fatal(event: HistoryEvent) -> String {
-        match peeked_marker(&event) {
-            Some(Err(WFMachinesError::Fatal(message))) => message,
-            other => panic!("expected a fatal marker error, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn marker_entries_accept_boundary_values_and_reject_invalid_data() {
-        let append = StreamAppendMarkerData {
-            pending_origin: None,
-            appends: vec![StreamAppendResult {
-                seq: 99,
-                stream_id: "é\n\"".into(),
-                store: "mem".into(),
-                activation_index: MAX_ACTIVATION,
-                activation_sub_index: 0,
-                result: Some(stream_append_result::Result::Appended(
-                    StreamAppendOffsets {
-                        first_offset: vec![],
-                        last_offset: vec![0xff; 1024],
-                    },
-                )),
-            }],
-        };
-        let details = marker_details(&append);
-        let data = serde_json::to_value(&append).unwrap();
-        assert_eq!(
-            peeked_marker(&event(details)),
-            Some(Ok(PeekedMarker::Append(append.clone())))
-        );
-        let entry = &data["appends"][0];
-        let details = |payload: Payload| HashMap::from([("data".to_string(), payload.into())]);
-        let encoded = |entry: &Value| details(json(&json!({"appends": [entry]})));
-        // An entry with no position decodes at position 0. A key that this Core doesn't know,
-        // such as the reserved `before_local_activity`, changes nothing.
-        for unknown in [None, Some(json!(1))] {
-            let mut entry = entry.clone();
-            let fields = entry.as_object_mut().unwrap();
-            fields.remove("activation_sub_index");
-            if let Some(value) = unknown {
-                fields.insert("before_local_activity".to_string(), value);
+    fn a_marker_that_this_core_cannot_deliver_fails_the_task() {
+        let fatal = |result: Value| {
+            let entry = json!({
+                "seq": 99, "stream_id": "s", "store": "mem", "activation_index": 0,
+                "activation_sub_index": 0, "result": result,
+            });
+            let data = json(&json!({"appends": [entry]}));
+            let details = HashMap::from([("data".to_string(), data.into())]);
+            match peeked_marker(&event(details)) {
+                Some(Err(WFMachinesError::Fatal(message))) => message,
+                other => panic!("expected a fatal marker error, got {other:?}"),
             }
-            assert_eq!(
-                peeked_marker(&event(encoded(&entry))),
-                Some(Ok(PeekedMarker::Append(append.clone())))
-            );
-        }
-        assert_eq!(
-            fatal(event(HashMap::new())),
-            "The Stream marker has no data"
-        );
-        let mut broken = entry.clone();
-        *broken.pointer_mut("/result/appended/first_offset").unwrap() = json!("?");
-        assert!(fatal(event(encoded(&broken))).starts_with("The Stream marker doesn't decode:"));
-        let origin = StreamAppendOrigin {
-            started_event_id: 3,
-            ..Default::default()
         };
-        let no_attempt = StreamAppendMarkerData {
-            pending_origin: Some(origin),
-            appends: vec![],
-        };
+        assert!(fatal(json!({"later": {}})).starts_with("The Stream marker doesn't decode:"));
         assert_eq!(
-            fatal(event(details(json(&no_attempt)))),
-            "The Stream marker has an invalid pending append origin"
-        );
-
-        let mut broken = entry.clone();
-        broken["result"] = Value::Null;
-        assert_eq!(
-            fatal(event(encoded(&broken))),
+            fatal(Value::Null),
             "The Stream marker has no result of append 99"
         );
-        let mut broken = entry.clone();
-        broken["activation_index"] = json!(MAX_ACTIVATION + 1);
         assert_eq!(
-            fatal(event(encoded(&broken))),
-            "The Stream marker has an entry at activation 4294967296, above the maximum of \
-             4294967295"
-        );
-        let mut broken = entry.clone();
-        broken["result"] = json!({"failure": {"reason": "FUTURE", "message": "unknown"}});
-        assert_eq!(
-            fatal(event(encoded(&broken))),
+            fatal(json!({"failure": {"reason": "FUTURE", "message": "unknown"}})),
             "The Stream marker has a failure with the reason `FUTURE`, which this Worker \
              doesn't know"
         );

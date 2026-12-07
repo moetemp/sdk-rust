@@ -97,12 +97,10 @@ message StreamAppendResult {
     StreamAppendOffsets appended = 5;
     StreamFailure failure = 6;
   }
-  reserved 7;
-  reserved "before_local_activity";
   // The position of this result among the Stream results and Local Activity resolutions of its
   // activation, counted from 0. Workflow code must receive the result at this position, live and
   // on replay, so code that races a Stream result and a Local Activity sees a consistent order.
-  uint32 activation_sub_index = 8;
+  uint32 activation_sub_index = 7;
 }
 
 // The offsets of the first and the last Record that an append writes.

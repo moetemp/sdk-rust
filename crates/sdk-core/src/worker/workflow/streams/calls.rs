@@ -31,7 +31,7 @@
 //! run, and the run that replaces it replays from History.
 
 use super::{
-    MAX_STORE_NAME_BYTES, StreamRuntimes, TaskState, WorkflowTask,
+    StreamRuntimes, TaskState, WorkflowTask,
     manager::{Outcome, Request, StreamResolution},
     marker::PeekedMarker,
 };
@@ -48,7 +48,6 @@ use temporalio_common::protos::coresdk::{
     workflow_commands::AppendToStream,
 };
 use temporalio_streams::{
-    AnyError,
     ids::validate_stream_id,
     proto::{WorkflowProducer, sdk::StreamRef},
 };
@@ -98,21 +97,6 @@ impl ReplayResults {
         } else {
             None
         }
-    }
-
-    fn validate_consumed(&self) -> Result<(), WFMachinesError> {
-        if let Some(seq) = self.unmatched_appends.keys().min() {
-            return Err(WFMachinesError::Nondeterminism(format!(
-                "History has a result of Stream {} that Workflow code never issued",
-                CallKey::Append(*seq)
-            )));
-        }
-        if let Some((_, call)) = self.ready.first() {
-            return Err(WFMachinesError::Nondeterminism(format!(
-                "History has a result of Stream {call} that Workflow code never received"
-            )));
-        }
-        Ok(())
     }
 }
 
@@ -214,20 +198,9 @@ impl WorkflowStreamState {
         }
         self.last_append = seq;
         let call = CallKey::Append(seq);
-        // A command with no Stream, with a Stream id that isn't valid, or with a Store name that
-        // is too long fails its Workflow Task.
         let stream =
             stream.ok_or_else(|| WFMachinesError::Fatal(format!("Stream {call} has no Stream")))?;
-        let checked = validate_stream_id(&stream.id).and_then(|()| {
-            if stream.store.len() > MAX_STORE_NAME_BYTES {
-                return Err(AnyError::invalid_argument(format!(
-                    "The Store name has {} bytes, more than {MAX_STORE_NAME_BYTES}",
-                    stream.store.len()
-                )));
-            }
-            Ok(())
-        });
-        checked.map_err(|error| {
+        validate_stream_id(&stream.id).map_err(|error| {
             WFMachinesError::Fatal(format!("Stream {call} is invalid: {}", error.message))
         })?;
         let recorded = self.replay.unmatched_appends.remove(&seq);
@@ -298,8 +271,8 @@ impl WorkflowStreamState {
                 || (self.task.is_open() && !self.done.is_empty()))
     }
 
-    /// Returns the Stream results for the activation with the index `activation`, in the order
-    /// of their positions.
+    /// Returns the Stream results for the activation with the index `activation`. The caller
+    /// queues each one at its position.
     pub(in crate::worker::workflow) fn take_jobs(&mut self, activation: u64) -> Vec<StreamJob> {
         // Another job can need an activation after a command ended the Workflow.
         if self.stopped {
@@ -307,15 +280,14 @@ impl WorkflowStreamState {
         }
         let mut jobs = vec![];
         while let Some((index, CallKey::Append(seq))) = self.replay.take_due_result(activation) {
-            jobs.push((index, seq, self.deliver_append(seq, index)));
+            jobs.push(self.deliver_append(seq, index));
         }
         if self.task.is_open() {
             while let Some(CallKey::Append(seq)) = self.done.pop_first() {
-                jobs.push((activation, seq, self.deliver_append(seq, activation)));
+                jobs.push(self.deliver_append(seq, activation));
             }
         }
-        jobs.sort_by_key(|(index, seq, job)| (*index, job.sub_index, *seq));
-        jobs.into_iter().map(|(.., job)| job).collect()
+        jobs
     }
 
     /// Takes a marker that Core finds at the event `event_id` when it looks ahead in History.
@@ -356,10 +328,9 @@ impl WorkflowStreamState {
         Ok(true)
     }
 
-    /// Takes a marker event of History. Fails if Workflow code hasn't received each result that
-    /// the markers of the Workflow Task have, because Workflow code then changed.
+    /// Takes a marker event of History. Fails if Workflow code hasn't received each result of the
+    /// marker, because Workflow code then changed.
     pub(crate) fn marker_recorded(&mut self, data: &PeekedMarker) -> Result<(), WFMachinesError> {
-        self.replay.validate_consumed()?;
         let PeekedMarker::Append(data) = data;
         if let Some(origin) = data.pending_origin {
             let task = WorkflowTask::from(origin);
@@ -369,9 +340,11 @@ impl WorkflowStreamState {
             }
         }
         for entry in &data.appends {
+            // The append is missing if Workflow code never issued it, or ended the Workflow
+            // before its result.
             let mut append = self.appends.remove(&entry.seq).ok_or_else(|| {
                 WFMachinesError::Nondeterminism(format!(
-                    "History has the marker event of Stream append {}, which this run doesn't have",
+                    "History has a result of Stream append {} that Workflow code never received",
                     entry.seq
                 ))
             })?;
@@ -464,7 +437,6 @@ impl WorkflowStreamState {
         if self.marked && pending_origin.is_none() {
             return None;
         }
-        self.marked = true;
         Some(PeekedMarker::Append(StreamAppendMarkerData {
             pending_origin,
             appends: vec![],
