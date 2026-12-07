@@ -426,7 +426,7 @@ message RequestCancelNexusOperation {
     uint32 seq = 1;
 }
 
-// Appends Records to a Stream. Core runs the append like a Local Activity: it calls the Store
+// Appends Records to a Stream. Core runs the append like a Local Activity. It calls the Store
 // while the Workflow Task is open, gives the result in a `ResolveStreamAppend` job, and records
 // the result in a `core_stream_append` marker, so a replay never writes the Records again.
 //
@@ -447,12 +447,12 @@ message RequestCancelNexusOperation {
 //   each append whose result isn't in History. An append that started in the failed attempt
 //   writes as the retry's later attempt. A Record from the failed attempt stays in the Stream,
 //   and its Producer attempt tells a reader which attempt it's from. An append that runs past the
-//   end of an earlier task, and that `pending_origin` records, writes as the attempt that
-//   `pending_origin` names, with the same request id.
+//   end of an earlier task, and that `pending_origin` records, writes as the attempt in
+//   `pending_origin`, with the same request id.
 // * Failures: An append that the Store refuses resolves with a failure. These fail the Workflow
 //   Task:
-//   - a `seq` or `stream` that isn't valid;
-//   - a Worker with no runtime for the Store;
+//   - a `seq` or `stream` that isn't valid
+//   - a Worker with no runtime for the Store
 //   - a Store that is still unavailable at the heartbeat of the Workflow Task. Completing the task
 //     then would force a new task, which only adds events to History while the Store stays down.
 //     So Core fails the task, and the server retries it.

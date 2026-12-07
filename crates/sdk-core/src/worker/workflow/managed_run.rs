@@ -234,6 +234,8 @@ impl ManagedRun {
         }
 
         self.paginator = Some(pwft.paginator);
+        // A legacy query is no Workflow Task, so the run starts no Stream call for it and
+        // delivers no result of a live call.
         if !was_legacy_query {
             let task = TaskState::Open((&wft_info).into());
             self.wfm.machines.streams.set_task(task);
@@ -844,9 +846,8 @@ impl ManagedRun {
             if self.wfm.machines.outstanding_local_work() == 0 {
                 Ok(None)
             } else {
-                // Completing the task at its heartbeat would force a new task, which only adds
-                // events to History while a call waits out a Store outage. So fail the task, and
-                // let the server retry it.
+                // A call still waits out a Store outage at the heartbeat, so the task fails. The
+                // docs of `streams::manager` say why it doesn't complete.
                 if heartbeat_timeout_pending && let Some(outage) = self.stream_manager.outage() {
                     return Err(WFMachinesError::Stream(outage));
                 }
@@ -1025,14 +1026,15 @@ impl ManagedRun {
     /// Returns true if another attempt or Worker completed a Workflow Task in place of the run,
     /// and the events that `work` holds have a Stream marker. A cached run can't take the results
     /// of such a marker, so the run must replay from History. The docs of `streams::calls` say
-    /// why. If the check misses a marker, the machines fail the task at the recorded result, and
-    /// the run replays then.
+    /// why. The check saves a failed Workflow Task. Without it, the machines fail the task at
+    /// the recorded result, and the run replays then.
     pub(super) fn stream_work_is_stale_for(&self, work: &PreparedWFT) -> bool {
         let machines = &self.wfm.machines;
         let update = &work.update;
-        // The run holds a task that it hasn't completed. The server gives out a task only after
-        // the one before it is over, so the task of `work` replaces the held one. A run with a
-        // legacy query answers it first, and the server refuses its stale completion later.
+        // The run holds a task that it hasn't reported. The server gives out a task only after
+        // the one before it is over, so the task of `work` replaces the held one. A run that
+        // reported its task holds it until the answer comes, so that case is left out. A legacy
+        // query is no Workflow Task, on either side.
         let replaces_held_task = self.wft.is_some()
             && !self.wfm.awaiting_next_wft
             && !self.pending_work_is_legacy_query()
@@ -1066,8 +1068,8 @@ impl ManagedRun {
         // it before it's evicted.
         if !self.pending_work_is_legacy_query() {
             self.stop_streams();
-            // The run is broken: if it went on without the recorded Stream results, it would end
-            // in a false nondeterminism error.
+            // The run is broken. If it went on, the machines would fail its Workflow Task at the
+            // recorded Stream results.
             self.am_broken = true;
         }
         self.task_buffer.buffer(work);

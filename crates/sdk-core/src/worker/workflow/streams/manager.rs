@@ -48,7 +48,6 @@ const MAX_FAILURE_MESSAGE_BYTES: usize = 4096;
 /// value.
 const RETRY_RANDOMIZATION: f64 = 0.2;
 
-/// A request to start or stop a call of a run.
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)] // Most requests start a call
 pub(crate) enum Request {
@@ -82,7 +81,6 @@ pub(crate) enum Op {
     Append(AppendRecordsRequest, String),
 }
 
-/// The result of a call, for the run that started it.
 #[derive(Debug)]
 pub(crate) struct StreamResolution {
     pub(crate) call_id: u64,

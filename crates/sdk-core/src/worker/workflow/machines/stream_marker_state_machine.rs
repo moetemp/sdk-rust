@@ -3,16 +3,13 @@
 //! Core records one `core_stream_append` marker for each activation with append results. The
 //! marker holds all of them, each with the index of its activation. For example, if Workflow code
 //! receives the results of appends 1 and 2 in one activation and of append 3 in the next, the
-//! completion has two markers: one for 1 and 2, and one for 3. A replay then delivers 1 and 2
+//! completion has two markers, one for 1 and 2, and one for 3. A replay then delivers 1 and 2
 //! together and 3 after them, as the first run does. A burst of results adds one event to History,
 //! not one per append.
 //!
 //! Core also records a marker with no result when a Workflow Task completes while an append is
-//! still waiting for its result, unless the task already has a Stream marker and no append that
-//! started in it is still waiting. The marker records the task as the origin of the appends that
-//! started in it, so another Worker sends them again as the same requests. Like any Stream marker,
-//! it also makes a replay of the task deliver each result in its recorded activation. See
-//! `StreamAppendMachine`.
+//! still waiting for its result. `WorkflowStreamState::take_completion_marker` says when a
+//! completion needs one, and why.
 //!
 //! # Why a second machine
 //!
@@ -24,9 +21,7 @@
 //! and passes the marker event to each append that the marker holds. The state of each append
 //! stays in its `StreamAppendMachine`, which the run's `WorkflowStreamState` owns.
 //!
-//! A Local Activity needs no second machine, because each one has a marker of its own. With a
-//! marker for each append, a burst of results would add one History event per append, and a
-//! marker with no result would still belong to no append.
+//! A Local Activity needs no second machine, because each one has a marker of its own.
 //!
 //! A replay sends no marker command, so it creates no marker machine. Lookahead finds the marker
 //! and gives its results to the appends, and Core matches the marker event by its event id. So a

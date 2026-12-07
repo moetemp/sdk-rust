@@ -7,8 +7,8 @@
 //!
 //! # Order
 //!
-//! The appends to one Stream go to the Store one at a time, in command order. Each Stream, named by
-//! its Store and its id, has a queue, and only the first append of a queue runs. The appends to
+//! The appends to one Stream go to the Store one at a time, in command order. Each Stream has a
+//! queue, keyed by its Store and its id, and only the first append of a queue runs. The appends to
 //! different Streams run side by side.
 //!
 //! # Activation index
@@ -27,8 +27,9 @@
 //!
 //! A cached run can't take a result that another attempt or Worker records. Its live appends wait
 //! for the answers of their own Store calls, and only a replaying append takes a result from
-//! History. So when a new Workflow Task brings a marker that this run didn't write, Core evicts the
-//! run, and the run that replaces it replays from History.
+//! History. So when another attempt or Worker completes a Workflow Task of the run, and the next
+//! task that the run gets has a Stream marker, Core evicts the run. The run that replaces it
+//! replays from History.
 
 use super::{
     StreamRuntimes, TaskState, WorkflowTask,
@@ -52,7 +53,6 @@ use temporalio_streams::{
     proto::{WorkflowProducer, sdk::StreamRef},
 };
 
-/// The kind and seq of a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum CallKey {
     Append(u32),
@@ -424,11 +424,14 @@ impl WorkflowStreamState {
     }
 
     /// Returns the marker with no result that a completion of the Workflow Task needs while a
-    /// live append is unfinished. The marker records the task as the origin of the appends that
-    /// started in it, so that another Worker can send them again as the same requests. Like any
-    /// Stream marker, it also makes a replay of the task deliver each result in its recorded
-    /// activation. Returns `None` if the task already has a Stream marker and no append that
-    /// started in it is still waiting for its result.
+    /// live append is unfinished, in two cases.
+    ///
+    /// An append started in this task. The marker then records the task as the origin of that
+    /// append, so that another Worker can send it again as the same request.
+    ///
+    /// The task has no Stream marker yet. The marker then gives the completion an event. A replay
+    /// with chunking on can join a completion that has no event to the next Workflow Task, and
+    /// would then deliver a result of that task one activation early.
     pub(crate) fn take_completion_marker(&mut self) -> Option<PeekedMarker> {
         if self.done.is_empty() && self.outstanding() == 0 {
             return None;

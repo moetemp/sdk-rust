@@ -455,8 +455,7 @@ impl WorkflowMachines {
 
     /// Returns the position of a live result that arrives now, among the Stream results and Local
     /// Activity resolutions of the next activation. Core orders them as it receives them, so the
-    /// position is the number of results that already wait for that activation. Both kinds take
-    /// their position from here, so they number one shared sequence.
+    /// position is the number of results of both kinds that already wait for that activation.
     fn next_result_position(&self) -> u32 {
         let queued = (self.drive_me.peek_pending_jobs().iter())
             .filter(|job| job.is_local_result())
@@ -473,11 +472,10 @@ impl WorkflowMachines {
         }
     }
 
-    /// Returns a Local Activity resolution from History, ready to queue. Its recorded position
-    /// counts the Stream results of its activation, so it matters only in a Workflow Task with a
-    /// Stream marker. In any other task, a replay can give the results of several activations
-    /// together, and their positions would clash, so Core queues them in the order of their
-    /// markers.
+    /// Returns a Local Activity resolution from History, with its recorded position only in a
+    /// Workflow Task that has a Stream marker. In any other task, a replay can give the results
+    /// of several activations together, and their positions would clash. So Core queues those
+    /// in the order of their markers.
     fn replayed_resolution(&self, mut dat: ResolveDat) -> ResolveDat {
         if !self.activation_order.has_stream_marker() {
             dat.activation_sub_index = None;
@@ -622,7 +620,8 @@ impl WorkflowMachines {
                 .send_job(OutgoingJob::at(Some(sub_index), job));
         }
         // The Stream marker command goes before the commands that Workflow code issues in this
-        // activation, so that a replay finds the results before those commands.
+        // activation, as a Local Activity marker does. A command that ends the Workflow must be
+        // the last one.
         if let Some(data) = self.streams.take_marker().map(PeekedMarker::Append) {
             self.add_cmd_to_wf_task(
                 stream_marker(data),

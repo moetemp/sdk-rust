@@ -14,18 +14,16 @@
 //! id, so all the attempts are one Producer. The attempt (its started event id, number and start
 //! time) tells them apart, and later attempts sort after earlier ones.
 //!
-//! A Store may fence: once a later attempt of a Producer writes to a Stream, it answers FENCED to
-//! the earlier attempts. So a Worker that loses its task to a retry can't write after the retry
-//! does.
+//! A Store may fence. Once a later attempt of a Producer writes to a Stream, such a Store answers
+//! FENCED to the earlier attempts. So a Worker that loses its task to a retry can't write after
+//! the retry does.
 //!
 //! # Request id
 //!
-//! Each append sends a request id: the run id, the attempt key of its Producer, and its `seq`, as
-//! in `run-1/<attempt key>/3`. When the Store is down or gives no answer, Core sends the request
-//! again. The first try can write even when its answer is lost, so the resend has the same
-//! request id. A Store keeps the last few batches of each Producer on each Stream, and
-//! answers a resend of one of them with the first offsets instead of writing the Records twice. A
-//! resend of an older batch can write again.
+//! Each append sends a request id. It has the run id, the attempt key of its Producer, and its
+//! `seq`, as in `run-1/<attempt key>/3`. Each try sends the same id, so the Store can answer a
+//! resend with the first offsets instead of writing the Records twice. The docs of the
+//! `AppendToStream` command say when Core sends an append again.
 //!
 //! # Markers
 //!
@@ -43,8 +41,8 @@
 //! In History, the markers of a Workflow Task come after its completed event, but Workflow code
 //! received their results during the task. So before the first activation of a task, the replay
 //! looks ahead at the task's events and gives each marker result to its append. The result then
-//! waits for the activation that the marker names. If Workflow code hasn't issued the command yet,
-//! the result waits for the command.
+//! waits for the activation that the marker records. If Workflow code hasn't issued the command
+//! yet, the result waits for the command.
 //!
 //! # An append that runs past the end of its Workflow Task
 //!

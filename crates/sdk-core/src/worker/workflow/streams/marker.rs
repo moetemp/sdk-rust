@@ -58,7 +58,6 @@ fn json(value: &impl Serialize) -> Payload {
     (value.as_json_payload()).expect("The data of a Stream marker has a JSON form")
 }
 
-/// Returns the marker command details that record `data`.
 pub(crate) fn marker_details(data: &impl Serialize) -> HashMap<String, Payloads> {
     HashMap::from([(MARKER_DATA_KEY.to_string(), json(data).into())])
 }

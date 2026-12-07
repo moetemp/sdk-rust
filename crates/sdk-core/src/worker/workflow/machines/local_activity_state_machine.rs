@@ -120,8 +120,8 @@ pub(super) struct ResolveDat {
     pub(super) activation_sub_index: Option<u32>,
 }
 
-/// Where a live resolution goes: the index of its activation, and its position among the Stream
-/// results and Local Activity resolutions of that activation.
+/// The index of the activation of a live resolution, and its position among the Stream results
+/// and Local Activity resolutions of that activation.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ResultSlot {
     pub(super) activation_index: u64,

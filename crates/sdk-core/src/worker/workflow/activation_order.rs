@@ -4,10 +4,13 @@
 //! Core counts the activations of each Workflow Task from 0. Only an activation that leaves a trace
 //! in History counts, so empty and query-only ones don't. When an activation delivers a Local
 //! Activity result or a Stream result, the marker of that result records the index. A replay
-//! holds each result until the activation with that index. When nothing else needs an activation,
-//! Core moves the index up to the next held result in a Workflow Task that has a Stream marker, or
-//! when chunking is off, so Workflow code receives the same results together as in the first run.
-//! In any other task, it releases every held Local Activity result into the current activation.
+//! holds each result until the activation with that index.
+//!
+//! When no job needs an activation, a replay looks at the results that it still holds. If the
+//! Workflow Task has a Stream marker or the History has chunking off, the replay raises the index
+//! to that of the next held result. It sends no empty activation, and Workflow code receives the
+//! same results together as in the first run. In any other task, the replay gives every held
+//! Local Activity result in the current activation.
 //!
 //! Inside one activation, Stream results and Local Activity results share one slot of the job
 //! order, and Workflow code that races two of them can branch on which one comes first. So their
@@ -65,7 +68,7 @@ impl ActivationOrder {
         }
     }
 
-    /// Moves the index up to the first activation that has a recorded result. Core then sends no
+    /// Raises the index to the first activation that has a recorded result. Core then sends no
     /// empty activation before that one.
     pub(super) fn advance_to_next_result(&mut self, local: Option<u64>, stream: Option<u64>) {
         if let Some(next) = local.into_iter().chain(stream).min() {
@@ -83,7 +86,7 @@ impl ActivationOrder {
         if !self.has_stream_marker {
             return self.index;
         }
-        // One chunk of History can move the index past several recorded activations. Only the
+        // One chunk of History can raise the index past several recorded activations. Only the
         // results of the earliest one go into this activation.
         [next_local_marker, ready_stream, self.local_result]
             .into_iter()
