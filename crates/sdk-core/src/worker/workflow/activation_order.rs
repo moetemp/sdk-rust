@@ -11,11 +11,14 @@
 //!
 //! Inside one activation, Stream results and Local Activity results share one slot of the job
 //! order, and Workflow code that races two of them can branch on which one comes first. So their
-//! order is the order in which Core received them, and the marker entry of each Stream result
-//! records its position in the slot as `activation_sub_index`. A replay queues the Local Activity
-//! results in the order of their markers, and puts each Stream result back at its position. For
-//! example, if Core receives Local Activity 1, then append 1, then Local Activity 2, Workflow code
-//! receives them in that order, and the marker entry of append 1 records position 1.
+//! order is the order in which Core received them, and the marker of each result records its
+//! position in the slot as `activation_sub_index`. A replay puts each result back at its
+//! position. For example, if Core receives Local Activity 1, then append 1, then Local Activity
+//! 2, Workflow code receives them in that order, and their markers record positions 0, 1 and 2.
+//!
+//! In a Workflow Task with no Stream marker, a replay can give the results of several
+//! activations together, so it ignores the positions and queues the Local Activity results in the
+//! order of their markers. A marker from older Core has no position either.
 
 /// Counts the activations of the current Workflow Task. See the module docs.
 #[derive(Default)]
@@ -43,6 +46,10 @@ impl ActivationOrder {
     /// Returns true if a replay must give the results of the task in their recorded activations.
     pub(super) fn preserves_groups(&self, chunking_disabled: bool) -> bool {
         chunking_disabled || self.has_stream_marker
+    }
+
+    pub(super) fn has_stream_marker(&self) -> bool {
+        self.has_stream_marker
     }
 
     pub(super) fn current_index(&self) -> u64 {

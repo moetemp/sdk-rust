@@ -6,9 +6,12 @@ use super::{
     cancel_workflow_state_machine::cancel_workflow,
     complete_workflow_state_machine::complete_workflow,
     continue_as_new_workflow_state_machine::continue_as_new,
-    fail_workflow_state_machine::fail_workflow, local_activity_state_machine::new_local_activity,
-    patch_state_machine::has_change, signal_external_state_machine::new_external_signal,
-    timer_state_machine::new_timer, upsert_search_attributes_state_machine::upsert_search_attrs,
+    fail_workflow_state_machine::fail_workflow,
+    local_activity_state_machine::{ResolveDat, ResultSlot, new_local_activity},
+    patch_state_machine::has_change,
+    signal_external_state_machine::new_external_signal,
+    timer_state_machine::new_timer,
+    upsert_search_attributes_state_machine::upsert_search_attrs,
     workflow_machines::local_acts::LocalActivityData,
     workflow_task_state_machine::WorkflowTaskMachine,
 };
@@ -423,7 +426,7 @@ impl WorkflowMachines {
             }) => {
                 let act_id = CommandID::LocalActivity(seq);
                 let mk = self.get_machine_key(act_id)?;
-                let activation_index = self.activation_order.current_index();
+                let slot = self.next_result_slot();
                 let mach = self.machine_mut(mk);
                 if let Machines::LocalActivityMachine(ref mut lam) = *mach {
                     let resps = lam.try_resolve(
@@ -432,7 +435,7 @@ impl WorkflowMachines {
                         attempt,
                         backoff,
                         original_schedule_time,
-                        activation_index,
+                        slot,
                     )?;
                     if resps.is_empty() {
                         result_important = false;
@@ -447,13 +450,42 @@ impl WorkflowMachines {
                 self.local_activity_data.done_executing(seq);
             }
             LocalResolution::Stream(resolution) => {
-                let queued = (self.drive_me.peek_pending_jobs().iter())
-                    .filter(|job| job.is_local_result())
-                    .count();
-                result_important = self.streams.resolve(resolution, queued);
+                let sub_index = self.next_result_position();
+                result_important = self.streams.resolve(resolution, sub_index);
             }
         }
         Ok(result_important)
+    }
+
+    /// Returns the position of a live result that arrives now, among the Stream results and Local
+    /// Activity resolutions of the next activation. Core orders them as it receives them, so the
+    /// position is the number of results that already wait for that activation. Both kinds take
+    /// their position from here, so they number one shared sequence.
+    fn next_result_position(&self) -> u32 {
+        let queued = (self.drive_me.peek_pending_jobs().iter())
+            .filter(|job| job.is_local_result())
+            .count();
+        u32::try_from(queued + self.streams.waiting_results()).unwrap_or(u32::MAX)
+    }
+
+    /// Returns where a live Local Activity resolution that Core queues now goes.
+    fn next_result_slot(&self) -> ResultSlot {
+        ResultSlot {
+            activation_index: self.activation_order.current_index(),
+            sub_index: self.next_result_position(),
+        }
+    }
+
+    /// Returns a Local Activity resolution from History, ready to queue. Its recorded position
+    /// counts the Stream results of its activation, so it matters only in a Workflow Task with a
+    /// Stream marker. In any other task, a replay can give the results of several activations
+    /// together, and their positions would clash, so Core queues them in the order of their
+    /// markers.
+    fn replayed_resolution(&self, mut dat: ResolveDat) -> ResolveDat {
+        if !self.activation_order.has_stream_marker() {
+            dat.activation_sub_index = None;
+        }
+        dat
     }
 
     /// Drain all queued local activities that need executing or cancellation
@@ -604,7 +636,7 @@ impl WorkflowMachines {
     pub(crate) fn queue_stream_results(&mut self) -> Result<()> {
         for StreamJob { sub_index, job } in self.streams.take_jobs(self.result_activation()) {
             self.drive_me
-                .insert_local_result(sub_index as usize, job.into());
+                .send_job(OutgoingJob::at(Some(sub_index), job));
         }
         // The Stream marker command goes before the commands that Workflow code issues in this
         // activation, so that a replay finds the results before those commands.
@@ -1529,6 +1561,7 @@ impl WorkflowMachines {
                     // activations during replay that didn't happen during execution, just like
                     // we sometimes pre-resolve activities when first requested.
                     if let Some(preres) = self.local_activity_data.take_preresolution(seq) {
+                        let preres = self.replayed_resolution(preres);
                         if let Machines::LocalActivityMachine(lam) = self.machine_mut(smk) {
                             let more_responses = lam.try_resolve_with_dat(preres)?;
                             self.process_machine_responses(smk, more_responses)?;
@@ -1543,7 +1576,7 @@ impl WorkflowMachines {
                         self.local_activity_data.remove_from_queue(seq)
                     {
                         // We removed it. Notify the machine that the activity cancelled.
-                        let activation_index = self.activation_order.current_index();
+                        let slot = self.next_result_slot();
                         if let Machines::LocalActivityMachine(lam) = self.machine_mut(smk) {
                             let more_responses = lam.try_resolve(
                                 LocalActivityExecutionResult::empty_cancel(),
@@ -1551,7 +1584,7 @@ impl WorkflowMachines {
                                 removed_act.attempt,
                                 None,
                                 removed_act.original_schedule_time,
-                                activation_index,
+                                slot,
                             )?;
                             self.process_machine_responses(smk, more_responses)?;
                         } else {
@@ -1697,13 +1730,13 @@ impl WorkflowMachines {
                     );
                 }
                 WFCommandVariant::RequestCancelLocalActivity(attrs) => {
-                    let activation_index = self.activation_order.current_index();
+                    let slot = self.next_result_slot();
                     cancel_machine!(
                         self,
                         CommandID::LocalActivity(attrs.seq),
                         LocalActivityMachine,
                         cancel,
-                        activation_index
+                        slot
                     );
                 }
                 WFCommandVariant::CompleteWorkflow(attrs) => {
@@ -2048,6 +2081,7 @@ impl WorkflowMachines {
                 .local_activity_data
                 .take_preresolution(seq)
                 .expect("The next local resolution is still queued");
+            let dat = self.replayed_resolution(dat);
             self.activation_order
                 .queue_local_result(dat.activation_index);
             if let Machines::LocalActivityMachine(lam) = self.machine_mut(mk) {

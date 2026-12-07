@@ -2680,7 +2680,9 @@ mod tests {
                                     &mut marker.details.get_mut("data").unwrap().payloads[0].data;
                                 let mut json: serde_json::Value =
                                     serde_json::from_slice(data).unwrap();
-                                json.as_object_mut().unwrap().remove("activation_index");
+                                let fields = json.as_object_mut().unwrap();
+                                fields.remove("activation_index");
+                                fields.remove("activation_sub_index");
                                 *data = serde_json::to_vec(&json).unwrap();
                             }
                             history.add(MarkerRecordedEventAttributes {

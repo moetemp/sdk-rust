@@ -28,11 +28,12 @@ use std::{
 };
 use temporalio_common::{
     protos::{
-        constants::STREAM_APPEND_MARKER_NAME,
+        constants::{LOCAL_ACTIVITY_MARKER_NAME, STREAM_APPEND_MARKER_NAME},
         coresdk::{
             ActivityTaskCompletion, FromJsonPayloadExt,
             activity_result::ActivityExecutionResult,
             activity_task::activity_task,
+            common::extract_local_activity_marker_data,
             external_data::{
                 StreamAppendMarkerData, StreamAppendOffsets, StreamAppendOrigin,
                 StreamAppendResult, stream_append_result,
@@ -608,6 +609,22 @@ fn positions(completion: &WorkflowTaskCompletion) -> Vec<Vec<(u32, u32)>> {
             .collect()
     };
     markers(completion).iter().map(positions).collect()
+}
+
+/// Returns the seq of each Local Activity marker of `completion`, in order, with the position of
+/// its result.
+fn local_positions(completion: &WorkflowTaskCompletion) -> Vec<(u32, Option<u32>)> {
+    (completion.commands.iter())
+        .filter_map(|command| match command.attributes.as_ref() {
+            Some(Attributes::RecordMarkerCommandAttributes(marker))
+                if marker.marker_name == LOCAL_ACTIVITY_MARKER_NAME =>
+            {
+                let data = extract_local_activity_marker_data(&marker.details).unwrap();
+                Some((data.seq, data.activation_sub_index))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 fn command_types(completion: &WorkflowTaskCompletion) -> Vec<CommandType> {
@@ -1741,11 +1758,12 @@ async fn a_stream_result_that_arrives_first_goes_first(#[case] chunking: bool) {
     assert_eq!(live, expected);
     assert_eq!(entries(&run.sent()[0]), [[(1, 1)], [(2, 2)]]);
     assert_eq!(positions(&run.sent()[0]), [[(1, 0)], [(2, 0)]]);
+    assert_eq!(local_positions(&run.sent()[0]), [(1, Some(1))]);
     assert_eq!(with_events(&run.replay(workflow).await), live);
 }
 
-// The reverse order: the Local Activity result arrives first, so it goes first, and the marker
-// records position 1 for the append result.
+// The reverse order: the Local Activity result arrives first, so it goes first. The markers record
+// position 0 for it and position 1 for the append result.
 #[rstest::rstest]
 #[case::with_chunking(true)]
 #[case::with_no_chunking(false)]
@@ -1791,11 +1809,12 @@ async fn a_local_activity_result_that_arrives_first_goes_first(#[case] chunking:
     assert_eq!(live, expected);
     assert_eq!(entries(&run.sent()[0]), [[(1, 1)], [(2, 2)]]);
     assert_eq!(positions(&run.sent()[0]), [[(1, 0)], [(2, 1)]]);
+    assert_eq!(local_positions(&run.sent()[0]), [(1, Some(0))]);
     assert_eq!(with_events(&run.replay(workflow).await), live);
 }
 
-// Results of both kinds interleave in the order that they arrive, and the marker records the
-// position of each append result.
+// Results of both kinds interleave in the order that they arrive, and the markers record the
+// position of each result. A replay puts each result back at its recorded position.
 #[rstest::rstest]
 #[case::with_chunking(true)]
 #[case::with_no_chunking(false)]
@@ -1876,6 +1895,11 @@ async fn results_interleave_in_the_order_that_they_arrive(#[case] chunking: bool
         positions(&run.sent()[0]),
         [vec![(1, 0)], vec![(2, 2), (3, 0)]]
     );
+    // Local Activity markers come in the order that their results arrived.
+    assert_eq!(
+        local_positions(&run.sent()[0]),
+        [(2, Some(1)), (1, Some(3))]
+    );
     assert_eq!(with_events(&run.replay(workflow).await), live);
 }
 
@@ -1939,7 +1963,8 @@ async fn replay_calls(
     t.add_workflow_task_completed();
     let completed = t.current_event_id();
     // History has the activations of the first run in order. In each activation the Local Activity
-    // markers come before the Stream marker, as Core writes them.
+    // markers come before the Stream marker, as Core writes them, and each marker records the
+    // position of its result.
     for seqs in first_run(calls) {
         let mut appends = vec![];
         for (position, seq) in (0..).zip(seqs) {
@@ -1950,6 +1975,7 @@ async fn replay_calls(
                     t.add_local_activity_marker(seq, &seq.to_string(), result, None, |marker| {
                         marker.activity_type = "la".to_string();
                         marker.activation_index = Some(activation_index);
+                        marker.activation_sub_index = Some(position);
                     });
                 }
                 Kind::Append => {

@@ -241,15 +241,10 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// Takes the result of a Store call, and starts the next append to the same Stream. Core
-    /// orders the results of an activation as it receives them, so the position of this one is the
-    /// number of results that already wait, `queued_local_results` in the job queue and the rest
-    /// here. Returns false for a result that no append waits for.
-    pub(crate) fn resolve(
-        &mut self,
-        resolution: StreamResolution,
-        queued_local_results: usize,
-    ) -> bool {
+    /// Takes the result of a Store call, at the position `sub_index` among the results of its
+    /// activation, and starts the next append to the same Stream. Returns false for a result that
+    /// no append waits for.
+    pub(crate) fn resolve(&mut self, resolution: StreamResolution, sub_index: u32) -> bool {
         let StreamResolution {
             call_id,
             seq,
@@ -258,7 +253,6 @@ impl WorkflowStreamState {
         let Some(append) = self.appends.get_mut(&seq) else {
             return false;
         };
-        let sub_index = u32::try_from(queued_local_results + self.done.len()).unwrap_or(u32::MAX);
         if !append.resolve(call_id, result, sub_index) {
             return false;
         }
@@ -273,6 +267,11 @@ impl WorkflowStreamState {
         }
         self.start_head(&queue);
         true
+    }
+
+    /// Returns the number of live results that wait for the next activation.
+    pub(in crate::worker::workflow) fn waiting_results(&self) -> usize {
+        self.done.len()
     }
 
     /// Returns true if the activation with the index `activation` has a Stream result to deliver.

@@ -46,21 +46,17 @@ impl DrivenWorkflow {
         self.started_attrs.as_ref()
     }
 
-    /// Enqueue a new job to be sent to the driven workflow
+    /// Enqueue a new job to be sent to the driven workflow. A job with a position goes before the
+    /// first queued job with a higher one, so the Local Activity resolutions and Stream results of
+    /// an activation keep their recorded order, whatever order Core queues them in. Jobs of other
+    /// kinds have no position, because Core sorts them apart from these when it ships the
+    /// activation.
     pub(super) fn send_job(&mut self, job: OutgoingJob) {
-        self.outgoing_wf_activation_jobs.push(job);
-    }
-
-    /// Queues a Stream result at `position` among the queued Stream results and Local Activity
-    /// resolutions, or after them if there are fewer. Jobs of other kinds don't count, because
-    /// Core sorts them apart from these when it ships the activation.
-    pub(super) fn insert_local_result(&mut self, position: usize, job: OutgoingJob) {
         let jobs = &mut self.outgoing_wf_activation_jobs;
-        let at = (jobs.iter().enumerate())
-            .filter(|(_, job)| job.is_local_result())
-            .nth(position)
-            .map_or(jobs.len(), |(at, _)| at);
-        jobs.insert(at, job);
+        let at = job.position.and_then(|position| {
+            (jobs.iter()).position(|queued| queued.position.is_some_and(|queued| queued > position))
+        });
+        jobs.insert(at.unwrap_or(jobs.len()), job);
     }
 
     /// Observe pending jobs
@@ -95,5 +91,70 @@ impl DrivenWorkflow {
                 .map(|(a, b)| (a.clone(), b.clone())),
         );
         retme
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use temporalio_common::protos::coresdk::workflow_activation::{
+        ResolveActivity, ResolveStreamAppend, SignalWorkflow, workflow_activation_job::Variant,
+    };
+
+    fn local(seq: u32) -> ResolveActivity {
+        ResolveActivity {
+            seq,
+            is_local: true,
+            ..Default::default()
+        }
+    }
+
+    fn append(seq: u32) -> ResolveStreamAppend {
+        ResolveStreamAppend {
+            seq,
+            ..Default::default()
+        }
+    }
+
+    fn names(workflow: &DrivenWorkflow) -> Vec<String> {
+        (workflow.peek_pending_jobs().iter())
+            .map(|job| match &job.variant {
+                Variant::ResolveActivity(result) => format!("local {}", result.seq),
+                Variant::ResolveStreamAppend(result) => format!("append {}", result.seq),
+                Variant::SignalWorkflow(signal) => signal.signal_name.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    // A replay can queue a result after one with a higher position. Each result still goes at
+    // its own position.
+    #[test]
+    fn results_keep_their_positions_whatever_order_they_come_in() {
+        let mut workflow = DrivenWorkflow::default();
+        let signal = SignalWorkflow {
+            signal_name: "signal".to_string(),
+            ..Default::default()
+        };
+        workflow.send_job(signal.into());
+        workflow.send_job(OutgoingJob::at(Some(3), local(4)));
+        workflow.send_job(OutgoingJob::at(Some(1), append(2)));
+        workflow.send_job(OutgoingJob::at(Some(2), local(3)));
+        workflow.send_job(OutgoingJob::at(Some(0), append(1)));
+        assert_eq!(
+            names(&workflow),
+            ["signal", "append 1", "append 2", "local 3", "local 4"]
+        );
+    }
+
+    // A resolution from a marker with no position goes last, as in a History from older Core. A
+    // result with a position then can't go before it, because it has no position to compare.
+    #[test]
+    fn a_result_with_no_position_keeps_its_place() {
+        let mut workflow = DrivenWorkflow::default();
+        workflow.send_job(local(2).into());
+        workflow.send_job(OutgoingJob::at(Some(0), append(1)));
+        workflow.send_job(local(1).into());
+        assert_eq!(names(&workflow), ["local 2", "append 1", "local 1"]);
     }
 }

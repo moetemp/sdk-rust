@@ -1771,13 +1771,28 @@ struct WorkflowStartedInfo {
 #[display("{variant}")]
 struct OutgoingJob {
     variant: workflow_activation_job::Variant,
+    /// The position of a Local Activity resolution or a Stream result among those of its
+    /// activation. `None` for any other job, and for a resolution whose marker has no position.
+    position: Option<u32>,
 }
 impl<WA: Into<workflow_activation_job::Variant>> From<WA> for OutgoingJob {
     fn from(wa: WA) -> Self {
-        Self { variant: wa.into() }
+        Self {
+            variant: wa.into(),
+            position: None,
+        }
     }
 }
 impl OutgoingJob {
+    /// Returns a Local Activity resolution or a Stream result that goes at `position` in its
+    /// activation. See [`DrivenWorkflow::send_job`].
+    fn at(position: Option<u32>, variant: impl Into<workflow_activation_job::Variant>) -> Self {
+        Self {
+            variant: variant.into(),
+            position,
+        }
+    }
+
     /// Returns true for a Local Activity resolution or a Stream result. The two kinds share one
     /// slot of the job order, so Core keeps the order in which it received them.
     fn is_local_result(&self) -> bool {
