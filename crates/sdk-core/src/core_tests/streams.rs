@@ -48,8 +48,8 @@ use temporalio_common::{
             },
             workflow_commands::{
                 ActivityCancellationType, AppendToStream, CompleteWorkflowExecution, QueryResult,
-                QuerySuccess, RequestCancelActivity, ScheduleActivity, ScheduleLocalActivity,
-                StartTimer, UpdateResponse, query_result, update_response,
+                QuerySuccess, RequestCancelActivity, RequestCancelLocalActivity, ScheduleActivity,
+                ScheduleLocalActivity, StartTimer, UpdateResponse, query_result, update_response,
                 workflow_command::Variant as Command,
             },
             workflow_completion::WorkflowActivationCompletion,
@@ -2085,6 +2085,116 @@ async fn results_interleave_in_the_order_that_they_arrive(#[case] chunking: bool
         local_positions(&run.sent()[0]),
         [(2, Some(1)), (1, Some(3))]
     );
+    assert_eq!(with_events(&run.replay(workflow).await), live);
+}
+
+/// The state of the Local Activity that Workflow code cancels in
+/// [`a_cancelled_local_activity_result_keeps_its_position`].
+#[derive(Clone, Copy, Debug)]
+enum Cancelled {
+    /// A TryCancel Local Activity that runs. Core resolves it as soon as Workflow code cancels it.
+    Running,
+    /// A Local Activity that waits for its cancel to complete. Workflow code cancels it in the
+    /// activation that schedules it, so Core still has it queued and resolves it immediately.
+    Queued,
+}
+
+// Workflow code cancels a Local Activity while the Store's answer to an append waits for the next
+// activation. Core applies the commands of an activation before the results that arrive while it's
+// outstanding, so the cancelled result goes first. Each marker records the position of its
+// result, and a replay gives the same activations.
+#[rstest::rstest]
+#[case::running(Cancelled::Running)]
+#[case::queued(Cancelled::Queued)]
+#[tokio::test]
+async fn a_cancelled_local_activity_result_keeps_its_position(#[case] cancelled: Cancelled) {
+    let store = store(&["a", "b"]).await;
+    store.hold_stream("a");
+    let run = start(history(Duration::from_secs(60)), StartOpts::new(&store));
+    let worker = &run.worker;
+    let schedule = move || -> Command {
+        let cancellation_type = match cancelled {
+            Cancelled::Running => ActivityCancellationType::TryCancel,
+            Cancelled::Queued => ActivityCancellationType::WaitCancellationCompleted,
+        };
+        ScheduleLocalActivity {
+            seq: 1,
+            activity_id: "1".to_string(),
+            activity_type: "la".to_string(),
+            start_to_close_timeout: Some(Duration::from_secs(60).try_into().unwrap()),
+            cancellation_type: cancellation_type as i32,
+            ..Default::default()
+        }
+        .into()
+    };
+    let workflow = move |activation: &WorkflowActivation| -> Vec<Command> {
+        let cancel = RequestCancelLocalActivity { seq: 1 }.into();
+        match (&activation.jobs[0].variant, cancelled) {
+            (Some(Job::InitializeWorkflow(_)), Cancelled::Running) => {
+                vec![schedule(), append(1, "a"), append(2, "b")]
+            }
+            (Some(Job::InitializeWorkflow(_)), Cancelled::Queued) => {
+                vec![append(1, "a"), append(2, "b")]
+            }
+            (Some(Job::ResolveStreamAppend(append)), Cancelled::Running) if append.seq == 2 => {
+                vec![cancel]
+            }
+            (Some(Job::ResolveStreamAppend(append)), Cancelled::Queued) if append.seq == 2 => {
+                vec![schedule(), cancel]
+            }
+            _ => vec![complete()],
+        }
+    };
+    let complete_with = async |activation: &WorkflowActivation| {
+        let commands = workflow(activation);
+        let completion =
+            WorkflowActivationCompletion::from_cmds(activation.run_id.clone(), commands);
+        worker
+            .complete_workflow_activation(completion)
+            .await
+            .unwrap();
+    };
+    let mut live = vec![];
+    let init = worker.poll_workflow_activation().await.unwrap();
+    live.push(variants(&init));
+    complete_with(&init).await;
+    let local = match cancelled {
+        Cancelled::Running => Some(worker.poll_activity_task().await.unwrap()),
+        Cancelled::Queued => None,
+    };
+    // The Store answers append 2 immediately, and append 1 while that activation is outstanding.
+    let first = worker.poll_workflow_activation().await.unwrap();
+    live.push(variants(&first));
+    store.release_stream("a");
+    wait_until(|| !store.records("a").is_empty()).await;
+    complete_with(&first).await;
+    if let Some(local) = local {
+        // Core sends the cancel of the running Local Activity to its Worker.
+        let task = worker.poll_activity_task().await.unwrap();
+        assert_eq!(task.task_token, local.task_token);
+        assert!(matches!(
+            task.variant,
+            Some(activity_task::Variant::Cancel(_))
+        ));
+        let result = ActivityTaskCompletion {
+            task_token: task.task_token,
+            result: Some(ActivityExecutionResult::cancel_from_details(None)),
+        };
+        worker.complete_activity_task(result).await.unwrap();
+    }
+    live.extend(run.drive(workflow).await);
+    run.worker.drain_pollers_and_shutdown_ref().await;
+
+    let live = with_events(&live);
+    let expected = [
+        vec!["InitializeWorkflow".to_string()],
+        vec!["append 2".to_string()],
+        vec!["local 1".to_string(), "append 1".to_string()],
+    ];
+    assert_eq!(live, expected, "{cancelled:?}");
+    assert_eq!(entries(&run.sent()[0]), [[(2, 1)], [(1, 2)]]);
+    assert_eq!(positions(&run.sent()[0]), [[(2, 0)], [(1, 1)]]);
+    assert_eq!(local_positions(&run.sent()[0]), [(1, Some(0))]);
     assert_eq!(with_events(&run.replay(workflow).await), live);
 }
 
