@@ -292,9 +292,7 @@ pub struct WorkerConfig {
     /// name must name the Store in History, or the replay fails as nondeterministic.
     ///
     /// Register each Store under one name. Core keeps the appends to a Stream in order per Store
-    /// name, so a Store under two names could get two appends to one Stream out of order. The
-    /// Worker doesn't start if one runtime has two names, but it can't tell when two runtimes share
-    /// a Store. It also doesn't start if a Store name is longer than 4096 bytes.
+    /// name, so a Store under two names could get two appends to one Stream out of order.
     ///
     /// Experimental.
     #[builder(default)]
@@ -409,7 +407,6 @@ impl<S: worker_config_builder::IsComplete> WorkerConfigBuilder<S> {
         {
             return Err("max_outstanding_* fields are mutually exclusive with `tuner`".to_string());
         }
-        config.stream_runtimes.check()?;
 
         match &config.versioning_strategy {
             WorkerVersioningStrategy::None { .. } => {}
@@ -755,9 +752,6 @@ impl Worker {
         worker_heartbeat_options: Option<WorkerHeartbeatOptions>,
         shared_namespace_worker: bool,
     ) -> Result<Worker, anyhow::Error> {
-        // `stream_runtimes` and its settings are public fields, so a caller can change them after
-        // the builder checked them.
-        (config.stream_runtimes.check()).map_err(anyhow::Error::msg)?;
         let (metrics, meter) = if let Some(wt) = worker_telemetry.as_ref() {
             (
                 MetricsContext::top_level_with_meter(
