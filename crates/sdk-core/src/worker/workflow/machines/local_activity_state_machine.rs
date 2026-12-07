@@ -8,7 +8,7 @@ use crate::{
     worker::{
         LocalActivityExecutionResult,
         workflow::{
-            InternalFlagsRef, fatal,
+            InternalFlagsRef, OutgoingJob, fatal,
             machines::{HistEventData, activity_state_machine::activity_fail_info},
             nondeterminism,
         },
@@ -120,8 +120,8 @@ pub(super) struct ResolveDat {
     pub(super) activation_sub_index: Option<u32>,
 }
 
-/// The index of the activation of a live resolution, and its position among the Local Activity
-/// resolutions of that activation.
+/// The index of the activation of a live resolution, and its position among the Stream results
+/// and Local Activity resolutions of that activation.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ResultSlot {
     pub(super) activation_index: u64,
@@ -729,13 +729,13 @@ impl WFMachinesAdapter for LocalActivityMachine {
                     }
                 };
 
+                let resolve = ResolveActivity {
+                    seq: self.shared_state.attrs.seq,
+                    result: Some(resolution),
+                    is_local: true,
+                };
                 let mut responses = vec![
-                    ResolveActivity {
-                        seq: self.shared_state.attrs.seq,
-                        result: Some(resolution),
-                        is_local: true,
-                    }
-                    .into(),
+                    MachineResponse::PushWFJob(OutgoingJob::at(activation_sub_index, resolve)),
                     MachineResponse::UpdateWFTime(complete_time),
                 ];
 
