@@ -97,7 +97,6 @@ impl LocalActivityData {
         Some(item.into())
     }
 
-    /// Returns the marker of the next peeked resolution.
     pub(super) fn next_resolution(&self) -> Option<&LocalActivityMarkerData> {
         self.preresolutions.front().map(|item| &item.marker_dat)
     }

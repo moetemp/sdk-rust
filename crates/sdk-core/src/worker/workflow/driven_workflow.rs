@@ -51,6 +51,18 @@ impl DrivenWorkflow {
         self.outgoing_wf_activation_jobs.push(job);
     }
 
+    /// Queues a Stream result at `position` among the queued Stream results and Local Activity
+    /// resolutions, or after them if there are fewer. Jobs of other kinds don't count, because
+    /// Core sorts them apart from these when it ships the activation.
+    pub(super) fn insert_local_result(&mut self, position: usize, job: OutgoingJob) {
+        let jobs = &mut self.outgoing_wf_activation_jobs;
+        let at = (jobs.iter().enumerate())
+            .filter(|(_, job)| job.is_local_result())
+            .nth(position)
+            .map_or(jobs.len(), |(at, _)| at);
+        jobs.insert(at, job);
+    }
+
     /// Observe pending jobs
     pub(super) fn peek_pending_jobs(&self) -> &[OutgoingJob] {
         self.outgoing_wf_activation_jobs.as_slice()

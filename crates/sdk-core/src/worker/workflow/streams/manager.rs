@@ -11,10 +11,10 @@
 //! the task, and its new attempt sends the append again. A call whose task ended with no answer,
 //! as after a panic, counts as an outage at the heartbeat too.
 //!
-//! Any other answer is final. Workflow code gets it as the result, and a marker records it.
+//! Any other answer is final. Workflow code receives it as the result, and a marker records it.
 
 use super::{StreamRuntimes, StreamSettings};
-use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
+use backon::{BackoffBuilder, ExponentialBuilder};
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,
@@ -24,7 +24,6 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
 };
 use temporalio_client::jittered;
 use temporalio_common::protos::{
@@ -40,7 +39,8 @@ use temporalio_streams::{
 };
 use tokio::{runtime::Handle, task::AbortHandle};
 
-/// Maximum length in bytes of a failure message, as Workflow code gets it and a marker records it.
+/// Maximum length in bytes of a failure message, as Workflow code receives it and a marker records
+/// it.
 /// A Store can return error text of any size, and the marker must stay under its size limit.
 const MAX_FAILURE_MESSAGE_BYTES: usize = 4096;
 
@@ -178,7 +178,7 @@ impl StreamManager {
     pub(crate) fn outage(&self, run_id: &str) -> Option<String> {
         let tasks = self.tasks.lock();
         let run = tasks.get(run_id)?;
-        // A finished task that is still in the map gave no result, for example after a panic.
+        // A finished task that is still in the map produced no result, for example after a panic.
         run.iter()
             .filter(|(_, task)| task.outage.is_some() || task.abort.is_finished())
             .min_by_key(|(call_id, _)| *call_id)
@@ -263,7 +263,13 @@ where
     R: Copy + From<AnyReason> + Into<StreamErrorReason>,
     F: Future<Output = Result<T, StreamError<R>>>,
 {
-    let mut waits = retry_waits(&settings);
+    // The waits double from `retry_initial_interval` up to `retry_max_interval`.
+    let mut waits = ExponentialBuilder::new()
+        .with_min_delay(settings.retry_initial_interval)
+        .with_factor(2.0)
+        .with_max_delay(settings.retry_max_interval)
+        .without_max_times()
+        .build();
     loop {
         let error = match tokio::time::timeout(settings.try_deadline, send()).await {
             Ok(Err(error)) if is_outage(&error) => error,
@@ -274,25 +280,10 @@ where
             )),
         };
         note.set(&error);
-        tokio::time::sleep(next_wait(&mut waits)).await;
+        // The random part keeps many runs from retrying at the same moment.
+        let wait = jittered(waits.next().unwrap_or_default(), RETRY_RANDOMIZATION);
+        tokio::time::sleep(wait).await;
     }
-}
-
-/// Returns the waits between tries, which double from `retry_initial_interval` up to
-/// `retry_max_interval`.
-fn retry_waits(settings: &StreamSettings) -> ExponentialBackoff {
-    ExponentialBuilder::new()
-        .with_min_delay(settings.retry_initial_interval)
-        .with_factor(2.0)
-        .with_max_delay(settings.retry_max_interval)
-        .without_max_times()
-        .build()
-}
-
-/// Returns the next wait, with random jitter of up to [`RETRY_RANDOMIZATION`], so that many runs
-/// don't retry at the same moment.
-fn next_wait(waits: &mut ExponentialBackoff) -> Duration {
-    jittered(waits.next().unwrap_or_default(), RETRY_RANDOMIZATION)
 }
 
 /// A call's handle to its own entry in the manager.
@@ -346,7 +337,7 @@ pub(super) fn recorded<R: Copy + Into<StreamErrorReason>>(error: &StreamError<R>
     }
 }
 
-/// Returns the failure that Workflow code gets for a recorded one. Its type is the reason's
+/// Returns the failure that Workflow code receives for a recorded one. Its type is the reason's
 /// token, and its details hold the encoded `StreamErrorDetails`. Core builds it only from what the
 /// marker holds, so a replay gives the same failure as the first run.
 pub(super) fn failure_of(recorded: &StreamFailure) -> Failure {
@@ -402,6 +393,7 @@ mod tests {
     use prost::Message;
     use prost_types::Timestamp;
     use rand::{RngExt, SeedableRng, rngs::StdRng};
+    use std::time::Duration;
     use temporalio_streams::{
         AnyError, StreamStore,
         proto::{

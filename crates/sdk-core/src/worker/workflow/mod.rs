@@ -1777,6 +1777,17 @@ impl<WA: Into<workflow_activation_job::Variant>> From<WA> for OutgoingJob {
         Self { variant: wa.into() }
     }
 }
+impl OutgoingJob {
+    /// Returns true for a Local Activity resolution or a Stream result. The two kinds share one
+    /// slot of the job order, so Core keeps the order in which it received them.
+    fn is_local_result(&self) -> bool {
+        match &self.variant {
+            workflow_activation_job::Variant::ResolveActivity(result) => result.is_local,
+            workflow_activation_job::Variant::ResolveStreamAppend(_) => true,
+            _ => false,
+        }
+    }
+}
 impl From<OutgoingJob> for WorkflowActivationJob {
     fn from(og: OutgoingJob) -> Self {
         Self {

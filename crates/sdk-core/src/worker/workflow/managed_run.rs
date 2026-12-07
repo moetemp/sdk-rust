@@ -73,7 +73,7 @@ pub(super) struct ManagedRun {
     ///
     /// This field is `None` when `WorkerTaskTypes.enable_local_activities` is false.
     local_activity_request_sink: Option<Rc<dyn LocalActivityRequestSink>>,
-    streams: RunStreams,
+    stream_manager: RunStreams,
     /// Set if the run is currently waiting on the execution of some local activities.
     waiting_on_la: Option<WaitingOnLAs>,
     /// Is set to true if the machines encounter an error and the only subsequent thing we should
@@ -117,12 +117,12 @@ impl ManagedRun {
     ) -> (Self, RunUpdateAct) {
         let metrics = basics.metrics.clone();
         let config = basics.worker_config.clone();
-        let streams = RunStreams::new(streams, &basics);
+        let stream_manager = RunStreams::new(streams, &basics);
         let wfm = WorkflowManager::new(basics);
         let mut me = Self {
             wfm,
             local_activity_request_sink,
-            streams,
+            stream_manager,
             waiting_on_la: None,
             am_broken: false,
             wft: None,
@@ -236,7 +236,7 @@ impl ManagedRun {
         self.paginator = Some(pwft.paginator);
         if !was_legacy_query {
             let task = TaskState::Open((&wft_info).into());
-            self.wfm.machines.set_stream_task(task);
+            self.wfm.machines.streams.set_task(task);
         }
         self.wft = Some(OutstandingTask {
             info: wft_info,
@@ -279,8 +279,8 @@ impl ManagedRun {
             }
             r
         };
-        self.streams
-            .dispatch(self.wfm.machines.drain_stream_requests());
+        self.stream_manager
+            .dispatch(self.wfm.machines.streams.take_requests());
 
         if activation.jobs.is_empty() {
             if self.wfm.machines.outstanding_local_work() > 0 {
@@ -291,7 +291,7 @@ impl ManagedRun {
                     lawait.hb_timeout_handle = sink_heartbeat_timeout_start(
                         self.wfm.machines.run_id.clone(),
                         self.local_activity_request_sink.as_deref(),
-                        &self.streams,
+                        &self.stream_manager,
                         start_time,
                         lawait.wft_timeout,
                     );
@@ -396,7 +396,7 @@ impl ManagedRun {
                     .unwrap_or_default();
                 if has_pending_queries {
                     return Ok(Some(ActivationOrAuto::ReadyForQueries(
-                        self.wfm.machines.get_wf_activation()?,
+                        self.wfm.machines.get_wf_activation(),
                     )));
                 }
             }
@@ -838,8 +838,8 @@ impl ManagedRun {
             let mut new_local_acts = self.wfm.drain_queued_local_activities();
             self.stamp_dispatching_task(&mut new_local_acts);
             self.sink_la_requests(new_local_acts)?;
-            self.streams
-                .dispatch(self.wfm.machines.drain_stream_requests());
+            self.stream_manager
+                .dispatch(self.wfm.machines.streams.take_requests());
 
             if self.wfm.machines.outstanding_local_work() == 0 {
                 Ok(None)
@@ -847,7 +847,7 @@ impl ManagedRun {
                 // Completing the task at its heartbeat would force a new task, which only adds
                 // events to History while a call waits out a Store outage. So fail the task, and
                 // let the server retry it.
-                if heartbeat_timeout_pending && let Some(outage) = self.streams.outage() {
+                if heartbeat_timeout_pending && let Some(outage) = self.stream_manager.outage() {
                     return Err(WFMachinesError::Stream(outage));
                 }
                 let wft_timeout: Duration = self
@@ -886,7 +886,7 @@ impl ManagedRun {
                     let hb_timeout_handle = sink_heartbeat_timeout_start(
                         self.run_id().to_string(),
                         self.local_activity_request_sink.as_deref(),
-                        &self.streams,
+                        &self.stream_manager,
                         start_t,
                         wft_timeout,
                     );
@@ -910,7 +910,7 @@ impl ManagedRun {
                         hb_timeout_handle: sink_heartbeat_timeout_start(
                             self.run_id().to_string(),
                             self.local_activity_request_sink.as_deref(),
-                            &self.streams,
+                            &self.stream_manager,
                             start_t,
                             wft_timeout,
                         ),
@@ -952,8 +952,8 @@ impl ManagedRun {
             return self._check_more_activations();
         }
         self.wfm.notify_of_local_result(res)?;
-        self.streams
-            .dispatch(self.wfm.machines.drain_stream_requests());
+        self.stream_manager
+            .dispatch(self.wfm.machines.streams.take_requests());
         if self.activation.is_none() {
             self._check_more_activations()
         } else {
@@ -1050,8 +1050,8 @@ impl ManagedRun {
     }
 
     fn stop_streams(&mut self) {
-        self.wfm.machines.stop_streams();
-        self.streams.cancel();
+        self.wfm.machines.streams.stop();
+        self.stream_manager.cancel();
     }
 
     /// Stops the run's Stream calls and evicts it. The replacement run processes `work` and replays
@@ -1105,7 +1105,7 @@ impl ManagedRun {
                     "Eviction requested while local activities are still in flight; local activities when using max_cached_workflows=0 are cancelled and will be re-executed on replay"
                 );
             }
-            let outstanding_stream_calls = self.wfm.machines.outstanding_stream_operations();
+            let outstanding_stream_calls = self.wfm.machines.streams.outstanding();
             if outstanding_stream_calls > 0 && self.config.max_cached_workflows == 0 {
                 warn!(
                     run_id=%info.run_id,
@@ -1201,7 +1201,7 @@ impl ManagedRun {
                                 if let Some(waiting) = self.waiting_on_la.take() {
                                     waiting.hb_timeout_handle.abort();
                                 }
-                                self.streams.cancel();
+                                self.stream_manager.cancel();
                                 if let Err(e) =
                                     self.sink_la_requests(vec![LocalActRequest::CancelAllInRun(
                                         self.run_id().to_string(),
@@ -1335,7 +1335,7 @@ impl ManagedRun {
             data.activation_was_eviction && self.wft.is_some() && !self.am_broken;
         // An evicted run that waits for a Stream call completes its Workflow Task, so that the
         // task doesn't time out.
-        let stream_calls_open = self.wfm.machines.streams_need_next_task();
+        let stream_calls_open = self.wfm.machines.streams.needs_next_task();
         let mut machines_wft_response = self.wfm.prepare_for_wft_response();
         let eviction_has_output = can_report_eviction
             && (machines_wft_response.commands().peek().is_some()
@@ -1424,7 +1424,7 @@ impl ManagedRun {
         let replaying = machines_wft_response.replaying;
         if matches!(outcome, ActivationCompleteOutcome::ReportWFTSuccess(_)) {
             self.wfm.hold_local_resolutions_until_next_wft();
-            self.wfm.machines.set_stream_task(TaskState::NoTask);
+            self.wfm.machines.streams.set_task(TaskState::NoTask);
         }
         if evict_after_report {
             // The activation is still outstanding, so the eviction is only issued once the
@@ -1757,8 +1757,9 @@ impl WorkflowManager {
         if !self.machines.activation_needed() {
             self.machines.apply_next_wft_from_history()?;
         }
+        self.machines.queue_stream_results()?;
         self.awaiting_activation_completion = self.machines.activation_needed();
-        self.machines.get_wf_activation()
+        Ok(self.machines.get_wf_activation())
     }
 
     /// Returns true if machines are ready to apply the next WFT sequence, false if events will need
@@ -2234,6 +2235,7 @@ mod tests {
     mod local_activity_replay_tests {
         use super::super::WorkflowManager;
         use crate::{
+            WorkerConfig,
             internal_flags::CoreInternalFlags,
             replay::{DEFAULT_ACTIVITY_TYPE, DEFAULT_WORKFLOW_TYPE, TestHistoryBuilder},
             telemetry::metrics::MetricsContext,
@@ -2373,8 +2375,12 @@ mod tests {
         }
 
         fn manager(history: &TestHistoryBuilder) -> WorkflowManager {
+            manager_of(history, test_worker_cfg().build().unwrap())
+        }
+
+        fn manager_of(history: &TestHistoryBuilder, config: WorkerConfig) -> WorkflowManager {
             WorkflowManager::new(RunBasics {
-                worker_config: test_worker_cfg().build().unwrap().into(),
+                worker_config: config.into(),
                 workflow_id: "fanout".to_owned(),
                 workflow_type: DEFAULT_WORKFLOW_TYPE.to_owned(),
                 run_id: history.get_orig_run_id().to_owned(),
@@ -2386,13 +2392,17 @@ mod tests {
             })
         }
 
+        // A History can end in events that no Workflow Task completed, and the machines treat
+        // them as live. A replay Worker must still start no Local Activity and no Stream call.
         #[test]
-        fn a_trailing_signal_has_no_workflow_task_for_local_work() {
+        fn a_replay_worker_starts_no_local_work_for_the_events_after_the_last_completed_task() {
             let mut history = TestHistoryBuilder::default();
             history.add_by_type(EventType::WorkflowExecutionStarted);
             history.add_workflow_task_scheduled();
             history.add_we_signaled("go", vec![]);
-            let mut replay = manager(&history);
+            let mut config = test_worker_cfg().build().unwrap();
+            config.replay_only = true;
+            let mut replay = manager_of(&history, config);
             let activation = replay.get_next_activation().unwrap();
             assert!(
                 activation
@@ -2416,7 +2426,7 @@ mod tests {
                 ])
                 .unwrap();
             assert!(replay.drain_queued_local_activities().is_empty());
-            assert!(replay.machines.drain_stream_requests().is_empty());
+            assert!(replay.machines.streams.take_requests().is_empty());
         }
 
         #[test]

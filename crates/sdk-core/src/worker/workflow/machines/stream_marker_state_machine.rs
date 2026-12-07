@@ -1,17 +1,18 @@
 //! The state machine of one Stream marker command.
 //!
-//! Core records one `core_stream_append` marker for each activation that gives Workflow code
-//! append results. The marker holds all of them, each with the index of its activation. For
-//! example, if Workflow code gets the results of appends 1 and 2 in one activation and of append 3
-//! in the next, the completion has two markers: one for 1 and 2, and one for 3. A replay then gives
-//! 1 and 2 together and 3 after them, as the first run did. A burst of results adds one event to
-//! History, not one per append.
+//! Core records one `core_stream_append` marker for each activation with append results. The
+//! marker holds all of them, each with the index of its activation. For example, if Workflow code
+//! receives the results of appends 1 and 2 in one activation and of append 3 in the next, the
+//! completion has two markers: one for 1 and 2, and one for 3. A replay then delivers 1 and 2
+//! together and 3 after them, as the first run did. A burst of results adds one event to History,
+//! not one per append.
 //!
-//! Core also records a marker with no result when a Workflow Task completes while an append still
-//! waits for its result, unless the task already has a Stream marker and no append that started in
-//! it still waits. The marker records the task as the origin of the appends that started in it, so
-//! another Worker sends them again as the same requests. Like any Stream marker, it also makes a
-//! replay of the task give each result in its recorded activation. See `StreamAppendMachine`.
+//! Core also records a marker with no result when a Workflow Task completes while an append is
+//! still waiting for its result, unless the task already has a Stream marker and no append that
+//! started in it is still waiting. The marker records the task as the origin of the appends that
+//! started in it, so another Worker sends them again as the same requests. Like any Stream marker,
+//! it also makes a replay of the task deliver each result in its recorded activation. See
+//! `StreamAppendMachine`.
 //!
 //! # Why a second machine
 //!
@@ -189,7 +190,7 @@ mod tests {
                 stream_id: "s".to_string(),
                 store: "mem".to_string(),
                 activation_index: 0,
-                before_local_activity: None,
+                activation_sub_index: 0,
                 result: Some(stream_append_result::Result::Appended(
                     StreamAppendOffsets {
                         first_offset: vec![1],

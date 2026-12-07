@@ -80,6 +80,7 @@ where
         self.config.workflow_task_poller_behavior = Some(PollerBehavior::SimpleMaximum(1));
         self.config.task_types = WorkerTaskTypes::workflow_only();
         self.config.skip_client_worker_set_check = true;
+        self.config.replay_only = true;
         let historator = Historator::new(self.history_stream);
         let post_activate = historator.get_post_activate_hook();
         let shutdown_tok = historator.get_shutdown_setter();
@@ -176,23 +177,6 @@ mod tests {
             Some(Default::default())
         );
         assert!(closer.is_cancelled());
-    }
-
-    #[test]
-    fn an_unfinished_retry_keeps_the_replay_boundary_of_the_last_completed_task() {
-        let mut history = TestHistoryBuilder::default();
-        history.add(default_wes_attribs());
-        history.add_workflow_task_scheduled_and_started();
-        let completed_task = history.current_event_id();
-        history.add_workflow_task_completed();
-        history.add_workflow_task_scheduled_and_started();
-        history.add_workflow_task_failed_with_failure(Default::default(), Default::default());
-        history.add_workflow_task_scheduled_and_started();
-
-        let mut historator = Historator::new(stream::iter([HistoryForReplay::from(history)]));
-        let poll = historator.next_poll_response().now_or_never().unwrap();
-        assert_eq!(poll.previous_started_event_id, completed_task);
-        assert_eq!(poll.started_event_id, completed_task);
     }
 }
 
@@ -304,7 +288,7 @@ impl Historator {
                 workflow_id: history.workflow_id,
                 run_id: hist_info.orig_run_id().to_string(),
             };
-            let mut resp = hist_info.into_replay_poll_wft_response();
+            let mut resp = hist_info.into_poll_wft_response();
             resp.workflow_execution = Some(execution);
             self.last_delivered = Some(resp.task_token.clone().into());
             resp

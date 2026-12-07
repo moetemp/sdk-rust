@@ -1,14 +1,14 @@
 //! Runs the Stream calls of Workflow code against a Stream Store. A call runs while its Workflow
 //! Task is open, as a Local Activity does, and its result comes back to the run as a local input.
 //!
-//! `calls` decides what runs and which activation gets each result, `manager` makes the Store
+//! `calls` decides what runs and which activation delivers each result, `manager` makes the Store
 //! calls, and `marker` encodes the History marker that records the results.
 
 mod calls;
 pub(super) mod manager;
 pub(super) mod marker;
 
-pub(in crate::worker::workflow) use calls::{Place, StreamJob, WorkflowStreamState};
+pub(in crate::worker::workflow) use calls::{StreamJob, WorkflowStreamState};
 pub(in crate::worker::workflow) use manager::Request as StreamRequest;
 pub(crate) use manager::{StreamManager, StreamResolution};
 pub(crate) use marker::{PeekedMarker, is_stream_marker, marker_details, peeked_marker};
@@ -190,7 +190,7 @@ pub(crate) struct WorkflowTask {
 /// The state of the run's current Workflow Task, as its Stream calls see it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum TaskState {
-    /// The run has no task, so no call starts and Workflow code gets no result.
+    /// The run has no task, so no call starts and Workflow code receives no result.
     #[default]
     NoTask,
     /// Calls start, and each new call writes with this task's attempt.

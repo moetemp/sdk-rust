@@ -2,14 +2,14 @@
 //!
 //! An append writes Records to a Stream in a Store. It works like a Local Activity. The command
 //! has no event of its own in History. Core makes the Store call while the Workflow Task is open,
-//! gives Workflow code the result in an activation, and records the result in a
+//! delivers the result to Workflow code in an activation, and records the result in a
 //! `core_stream_append` marker. A replay takes the result from the marker and makes no Store call,
 //! so it never writes the Records a second time.
 //!
 //! # Producer and attempt
 //!
 //! The Store keeps the Producer of each Record, which says who wrote it. The Producer of an append
-//! is the run, plus the Workflow Task in which the append started. Core names that task by the
+//! is the run, plus the Workflow Task in which the append started. Core identifies that task by the
 //! started event id of the last task that completed before it. Every attempt of the task has that
 //! same id, so all the attempts are one Producer. The attempt (its started event id, number and
 //! start time) tells them apart, and later attempts sort after earlier ones.
@@ -22,57 +22,29 @@
 //!
 //! Each append sends a request id: the run id, the attempt key of its Producer, and its `seq`, as
 //! in `run-1/<attempt key>/3`. When the Store is down or gives no answer, Core sends the request
-//! again. The first try may have written even though its answer got lost, so the resend has the
+//! again. The first try may have written even though its answer was lost, so the resend has the
 //! same request id. A Store keeps the last few batches of each Producer on each Stream, and
 //! answers a resend of one of them with the first offsets instead of writing the Records twice. A
 //! resend of an older batch can write again.
 //!
 //! # Markers
 //!
-//! One marker holds all the append results of one activation, and an append sends no command to
-//! the server. So an append can't own its marker as a Local Activity does. A `StreamMarkerMachine`
-//! owns the marker command instead. It passes the command, and later the marker event, to each
-//! append that has a result in the marker. Its module docs say why it's a machine of its own.
+//! One marker holds all the append results of one activation, so an append can't own its marker
+//! as a Local Activity does. Appends send no command to the server. A `StreamMarkerMachine` owns
+//! the marker command instead. It passes the command, and later the marker event, to each append
+//! that has a result in the marker. Its module docs say why it's a separate machine.
 //!
-//! The run's `WorkflowStreamState` owns the machines and sends them their events. It decides when
-//! an append starts, because the appends to one Stream run one at a time, in command order. A
-//! machine keeps the state of one append and builds its Store request.
+//! `WorkflowStreamState` decides when an append starts, because the appends to one Stream run one
+//! at a time, in command order. A machine keeps the state of one append and builds its Store
+//! request.
 //!
 //! # Lookahead
 //!
-//! In History, the markers of a Workflow Task come after its completed event, but Workflow code got
-//! their results during the task. So before the first activation of a task, the replay looks ahead
-//! at the task's events and gives each marker result to its append. The result then waits for the
-//! activation that the marker names. If Workflow code hasn't issued the command yet, the result
-//! waits for the command.
-//!
-//! # States
-//!
-//! As for a Local Activity, a machine starts in `Executing` or `Replaying`, and `Schedule` moves
-//! it on immediately. `Executing` is for a run that can make Store calls now. `Replaying` is for a
-//! run that can't yet, because Core doesn't know if History has a result.
-//!
-//! An append with no result in History is live. It takes these steps:
-//!
-//! 1. `Queued`. It waits for the earlier appends to its Stream.
-//! 2. `Writing`. The Store call runs.
-//! 3. `StoreResultReady`. The Store answered, and the result waits for the next activation.
-//! 4. `ResultNotified`. An activation gave Workflow code the result, and the marker of that
-//!    activation holds it.
-//! 5. `WaitingMarkerEvent`. Core sent the marker command with the completion of the Workflow
-//!    Task.
-//! 6. `MarkerRecorded`. History has the marker event, and the machine is done.
-//!
-//! An append with its result in a marker of History takes these steps, with no Store call:
-//!
-//! 1. `WaitingResolveFromMarkerLookAhead`. The replay hasn't found the result yet.
-//! 2. `RecordedResult`. Lookahead found the result.
-//! 3. `ResolvedFromMarkerLookAheadWaitingMarkerEvent`. The activation that the marker names gave
-//!    Workflow code the result.
-//! 4. `MarkerRecorded`. The replay reached the marker event, and the machine is done.
-//!
-//! If the replay reaches a new Workflow Task and History has no result, the append moves from
-//! `WaitingResolveFromMarkerLookAhead` to `Queued`, as a Local Activity starts to run then.
+//! In History, the markers of a Workflow Task come after its completed event, but Workflow code
+//! received their results during the task. So before the first activation of a task, the replay
+//! looks ahead at the task's events and gives each marker result to its append. The result then
+//! waits for the activation that the marker names. If Workflow code hasn't issued the command yet,
+//! the result waits for the command.
 //!
 //! # An append that runs past the end of its Workflow Task
 //!
@@ -122,7 +94,7 @@ fsm! {
 
     // Execution path. The Store call runs, and a marker records its result.
     Queued --(QueueHead(WorkflowProducer), shared start) --> Writing;
-    Writing --(StoreResult(stream_append_result::Result), shared resolve) --> StoreResultReady;
+    Writing --(StoreResult(StoreAnswer), shared resolve) --> StoreResultReady;
     StoreResultReady --(Deliver(u64), deliver) --> ResultNotified;
     ResultNotified --(CommandRecordMarker) --> WaitingMarkerEvent;
     WaitingMarkerEvent --(MarkerRecorded) --> MarkerRecorded;
@@ -150,6 +122,13 @@ pub(crate) struct AppendData {
     origin: Option<WorkflowTask>,
 }
 
+/// The Store's answer to an append, with the position of the result among the Stream results and
+/// Local Activity resolutions of its activation.
+pub(crate) struct StoreAnswer {
+    result: stream_append_result::Result,
+    sub_index: u32,
+}
+
 /// What an append needs to go live.
 #[derive(Clone)]
 pub(crate) struct LiveTask {
@@ -163,8 +142,9 @@ pub(crate) struct LiveTask {
 pub(crate) enum AppendCommand {
     /// Start the Store call.
     Run(Call),
-    /// Give Workflow code the result.
-    Notify(ResolveStreamAppend),
+    /// Deliver the result to Workflow code, at this position among the Stream results and Local
+    /// Activity resolutions of the activation.
+    Notify(ResolveStreamAppend, u32),
     /// Add the live result to the marker of the activation.
     RecordResult(StreamAppendResult),
 }
@@ -316,15 +296,15 @@ impl Writing {
     fn resolve(
         self,
         data: &mut AppendData,
-        result: stream_append_result::Result,
+        answer: StoreAnswer,
     ) -> StreamAppendMachineTransition<StoreResultReady> {
         let entry = StreamAppendResult {
             seq: data.seq,
             stream_id: data.stream.id.clone(),
             store: data.stream.store.clone(),
             activation_index: 0,
-            result: Some(result),
-            before_local_activity: None,
+            result: Some(answer.result),
+            activation_sub_index: answer.sub_index,
         };
         TransitionResult::ok([], StoreResultReady(entry))
     }
@@ -334,7 +314,7 @@ impl StoreResultReady {
     fn deliver(mut self, index: u64) -> StreamAppendMachineTransition<ResultNotified> {
         self.0.activation_index = index;
         TransitionResult::commands([
-            AppendCommand::Notify(append_job(&self.0)),
+            AppendCommand::Notify(append_job(&self.0), self.0.activation_sub_index),
             AppendCommand::RecordResult(self.0),
         ])
     }
@@ -345,7 +325,10 @@ impl RecordedResult {
         self,
         _: u64,
     ) -> StreamAppendMachineTransition<ResolvedFromMarkerLookAheadWaitingMarkerEvent> {
-        TransitionResult::commands([AppendCommand::Notify(append_job(&self.0))])
+        TransitionResult::commands([AppendCommand::Notify(
+            append_job(&self.0),
+            self.0.activation_sub_index,
+        )])
     }
 }
 
@@ -425,8 +408,8 @@ impl StreamAppendMachine {
     }
 
     /// Takes the result that History has for the append, and returns the index of the activation
-    /// that gets it. Fails if the append has a result already, or if History has another Stream or
-    /// Store for it.
+    /// that delivers it. Fails if the append has a result already, or if History has another Stream
+    /// or Store for it.
     pub(crate) fn peek(&mut self, entry: StreamAppendResult) -> Result<u64, WFMachinesError> {
         let stream = self.stream();
         let seq = entry.seq;
@@ -467,7 +450,6 @@ impl StreamAppendMachine {
         Some(call)
     }
 
-    /// Returns the id of the Store call, while it runs.
     pub(crate) fn call_id(&self) -> Option<u64> {
         match self.state() {
             StreamAppendMachineState::Writing(writing) => Some(writing.call_id),
@@ -475,46 +457,54 @@ impl StreamAppendMachine {
         }
     }
 
-    /// Takes the Store's answer to the call `call_id`. Returns false if the append doesn't run
-    /// that call. That happens when the answer is for a run that Core evicted and replaced.
-    pub(crate) fn resolve(&mut self, call_id: u64, result: stream_append_result::Result) -> bool {
+    /// Takes the Store's answer to the call `call_id`, with the position `sub_index` of the
+    /// result in its activation. Returns false if the append doesn't run that call. That happens
+    /// when the answer is for a run that Core evicted and replaced.
+    pub(crate) fn resolve(
+        &mut self,
+        call_id: u64,
+        result: stream_append_result::Result,
+        sub_index: u32,
+    ) -> bool {
         if self.call_id() != Some(call_id) {
             return false;
         }
-        self.on_event_mut(StreamAppendMachineEvents::StoreResult(result))
+        let answer = StoreAnswer { result, sub_index };
+        self.on_event_mut(StreamAppendMachineEvents::StoreResult(answer))
             .expect("A running append takes its Store result");
         true
     }
 
-    /// Returns the `seq` of the Local Activity result that the recorded result goes right before,
-    /// if any.
-    pub(crate) fn recorded_before_local_activity(&self) -> Option<u32> {
-        match self.state() {
-            StreamAppendMachineState::RecordedResult(RecordedResult(entry)) => {
-                entry.before_local_activity
-            }
-            _ => None,
-        }
-    }
-
-    /// Returns the job that gives Workflow code the result, in the activation with the index
-    /// `index`. A live result also returns its entry for the marker of that activation.
+    /// Returns the job that delivers the result to Workflow code in the activation with the index
+    /// `index`, and the position of the result in that activation. A live result also returns its
+    /// entry for the marker of the activation.
     pub(crate) fn deliver(
         &mut self,
         index: u64,
-    ) -> (ResolveStreamAppend, Option<StreamAppendResult>) {
+    ) -> (ResolveStreamAppend, u32, Option<StreamAppendResult>) {
         let mut effects = self
             .on_event_mut(StreamAppendMachineEvents::Deliver(index))
             .expect("A ready append can deliver its result")
             .into_iter();
-        let Some(AppendCommand::Notify(job)) = effects.next() else {
+        let Some(AppendCommand::Notify(job, sub_index)) = effects.next() else {
             unreachable!("A delivered append produces one result");
         };
         let marker = effects.next().map(|effect| match effect {
             AppendCommand::RecordResult(entry) => entry,
             _ => unreachable!("Only the live result issues a marker entry"),
         });
-        (job, marker)
+        (job, sub_index, marker)
+    }
+
+    /// Returns true once an activation delivered the result to Workflow code.
+    pub(crate) fn is_delivered(&self) -> bool {
+        matches!(
+            self.state(),
+            StreamAppendMachineState::ResultNotified(_)
+                | StreamAppendMachineState::WaitingMarkerEvent(_)
+                | StreamAppendMachineState::ResolvedFromMarkerLookAheadWaitingMarkerEvent(_)
+                | StreamAppendMachineState::MarkerRecorded(_)
+        )
     }
 
     /// Takes the marker command that has the live result of the append.
@@ -529,10 +519,17 @@ impl StreamAppendMachine {
             })
     }
 
-    /// Takes the marker event that has the result of the append.
-    pub(crate) fn marker_recorded(&mut self) {
+    /// Takes the marker event that has the result of the append. Fails if the append isn't waiting
+    /// for that event, because Workflow code then changed.
+    pub(crate) fn marker_recorded(&mut self) -> Result<(), WFMachinesError> {
         self.on_event_mut(StreamAppendMachineEvents::MarkerRecorded)
-            .expect("Every append in the recorded marker was waiting for it");
+            .map(|_| ())
+            .map_err(|_| {
+                WFMachinesError::Nondeterminism(format!(
+                    "History has the marker event of Stream append {}, which isn't waiting for it",
+                    self.shared_state.seq
+                ))
+            })
     }
 
     /// Returns true while a live append has no result yet. Such an append keeps its Workflow Task

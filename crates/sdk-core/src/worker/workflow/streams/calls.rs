@@ -1,7 +1,7 @@
 //! The Stream calls of one run.
 //!
 //! [`WorkflowStreamState`] owns the state machine of each append. It decides which append to a
-//! Stream starts next, which activation gets each result, and what the marker of an activation
+//! Stream starts next, which activation delivers each result, and what the marker of an activation
 //! records. It does no I/O, so a test can drive it step by step. The Worker's
 //! [`StreamManager`](super::StreamManager) runs the Store calls that it asks for.
 //!
@@ -15,8 +15,8 @@
 //!
 //! A replay must give each result in the same activation as the first run, or a Workflow that
 //! races two appends could take another branch. So each marker entry records the index of its
-//! activation. The `activation_order` module says how Core counts the index and places each result
-//! among the Local Activity results.
+//! activation. The `activation_order` module says how Core counts the index, and how it orders the
+//! Stream results and Local Activity results of one activation.
 //!
 //! # Replay
 //!
@@ -53,7 +53,7 @@ use temporalio_streams::{
     proto::{WorkflowProducer, sdk::StreamRef},
 };
 
-/// The kind and seq of a call. Core gives the results of one activation in this order.
+/// The kind and seq of a call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum CallKey {
     Append(u32),
@@ -67,42 +67,26 @@ impl fmt::Display for CallKey {
     }
 }
 
-/// A Stream result for an activation, with what decides its place among the Local Activity
-/// results of that activation.
+/// A Stream result for an activation, with its position among the Stream results and Local
+/// Activity resolutions of that activation.
 pub(in crate::worker::workflow) struct StreamJob {
-    pub(in crate::worker::workflow) seq: u32,
-    pub(in crate::worker::workflow) place: Place,
+    pub(in crate::worker::workflow) sub_index: u32,
     pub(in crate::worker::workflow) job: workflow_activation_job::Variant,
 }
 
-/// What decides the place of a Stream result among the Local Activity results of its activation.
-pub(in crate::worker::workflow) enum Place {
-    /// A live result. The order in which Core got the results decides its place, and the marker
-    /// of the activation records it.
-    Live,
-    /// A result from History. It goes right before the result of this Local Activity, or after
-    /// the Local Activity results.
-    Recorded(Option<u32>),
-}
-
-/// The results that Core found in the markers of History, until an activation gives them.
+/// What Core found in the Stream markers of History, until the replay uses it.
 #[derive(Default)]
 struct ReplayResults {
     /// The results whose command Workflow code hasn't issued yet, by seq.
     unmatched_appends: HashMap<u32, StreamAppendResult>,
-    /// The results whose command came, by the index of the activation that gives them.
+    /// The results whose command came, by the index of the activation that delivers them.
     ready: BTreeSet<(u64, CallKey)>,
+    /// The markers by event id. When the replay reaches one of these events, the event goes to
+    /// its appends and takes no command from the queue, because a replay sends no marker command.
+    markers: HashMap<i64, PeekedMarker>,
 }
 
 impl ReplayResults {
-    fn insert_append(&mut self, entry: StreamAppendResult) -> Result<(), WFMachinesError> {
-        let seq = entry.seq;
-        if self.unmatched_appends.insert(seq, entry).is_some() {
-            return Err(second("result", CallKey::Append(seq)));
-        }
-        Ok(())
-    }
-
     fn has_due_result(&self, activation: u64) -> bool {
         (self.ready.first()).is_some_and(|(index, _)| *index <= activation)
     }
@@ -124,7 +108,7 @@ impl ReplayResults {
         }
         if let Some((_, call)) = self.ready.first() {
             return Err(WFMachinesError::Nondeterminism(format!(
-                "History has a result of Stream {call} that Workflow code never got"
+                "History has a result of Stream {call} that Workflow code never received"
             )));
         }
         Ok(())
@@ -137,17 +121,17 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     producer: WorkflowProducer,
     runtimes: StreamRuntimes,
     /// True once a command ended the Workflow or Core evicts the run. The run then starts no call
-    /// and gives no result.
+    /// and delivers no result.
     stopped: bool,
     task: TaskState,
-    /// The appends whose result Workflow code doesn't have yet, by seq.
+    /// The appends by seq, until History has the marker event of their result. An append whose
+    /// result was delivered stays when a command ends the Workflow, because the marker event can
+    /// still come.
     appends: BTreeMap<u32, StreamAppendMachine>,
-    /// The appends whose result Workflow code has, until History has their marker event. They
-    /// stay when a command ends the Workflow, because the marker event can still come.
-    notified_appends: BTreeMap<u32, StreamAppendMachine>,
-    /// The live appends to each Stream, in command order. Only the first one of a queue runs.
+    /// The live appends to each Stream, by Store name and Stream id, in command order. Only the
+    /// first one of a queue runs.
     queues: HashMap<(String, String), VecDeque<CallKey>>,
-    /// The seq of the last append command. `next_seq` refuses a seq that isn't above it.
+    /// The seq of the last append command. An append with a seq that isn't above it fails.
     last_append: u32,
     /// The live calls whose result waits for an activation.
     done: BTreeSet<CallKey>,
@@ -179,7 +163,6 @@ impl WorkflowStreamState {
             stopped: false,
             task: TaskState::NoTask,
             appends: BTreeMap::new(),
-            notified_appends: BTreeMap::new(),
             queues: HashMap::new(),
             last_append: 0,
             done: BTreeSet::new(),
@@ -215,7 +198,20 @@ impl WorkflowStreamState {
             stream,
             bodies,
         } = command;
-        next_seq("append", seq, &mut self.last_append)?;
+        // A repeated seq would give two appends one request id, and a Store would treat the
+        // second as a resend of the first.
+        if seq == 0 {
+            return Err(WFMachinesError::Fatal(
+                "Stream append has seq 0, and a seq starts at 1".to_string(),
+            ));
+        }
+        if seq <= self.last_append {
+            return Err(WFMachinesError::Fatal(format!(
+                "Stream append {seq} came after append {}",
+                self.last_append
+            )));
+        }
+        self.last_append = seq;
         let call = CallKey::Append(seq);
         let stream = valid_stream(call, stream)?;
         let recorded = self.replay.unmatched_appends.remove(&seq);
@@ -245,9 +241,15 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// Takes the result of a Store call, and starts the next append to the same Stream. Returns
-    /// false for a result that no append waits for.
-    pub(crate) fn resolve(&mut self, resolution: StreamResolution) -> bool {
+    /// Takes the result of a Store call, and starts the next append to the same Stream. Core
+    /// orders the results of an activation as it receives them, so the position of this one is the
+    /// number of results that already wait, `queued_local_results` in the job queue and the rest
+    /// here. Returns false for a result that no append waits for.
+    pub(crate) fn resolve(
+        &mut self,
+        resolution: StreamResolution,
+        queued_local_results: usize,
+    ) -> bool {
         let StreamResolution {
             call_id,
             seq,
@@ -256,7 +258,8 @@ impl WorkflowStreamState {
         let Some(append) = self.appends.get_mut(&seq) else {
             return false;
         };
-        if !append.resolve(call_id, result) {
+        let sub_index = u32::try_from(queued_local_results + self.done.len()).unwrap_or(u32::MAX);
+        if !append.resolve(call_id, result, sub_index) {
             return false;
         }
         let queue = key(append.stream());
@@ -272,16 +275,16 @@ impl WorkflowStreamState {
         true
     }
 
-    /// Returns true if the activation with the index `activation` has a Stream result to give.
+    /// Returns true if the activation with the index `activation` has a Stream result to deliver.
     pub(in crate::worker::workflow) fn has_jobs(&self, activation: u64) -> bool {
-        // A run that stopped its calls gives no result, even one that History has.
+        // A run that stopped its calls delivers no result, even one that History has.
         !self.stopped
             && (self.replay.has_due_result(activation)
                 || (self.task.is_open() && !self.done.is_empty()))
     }
 
-    /// Returns the Stream results for the activation with the index `activation`, each with what
-    /// decides its place among the Local Activity results of the activation.
+    /// Returns the Stream results for the activation with the index `activation`, in the order
+    /// of their positions.
     pub(in crate::worker::workflow) fn take_jobs(&mut self, activation: u64) -> Vec<StreamJob> {
         // Another job can need an activation after a command ended the Workflow.
         if self.stopped {
@@ -289,35 +292,57 @@ impl WorkflowStreamState {
         }
         let mut jobs = vec![];
         while let Some((index, CallKey::Append(seq))) = self.replay.take_due_result(activation) {
-            jobs.push(self.deliver_append(seq, index));
+            jobs.push((index, seq, self.deliver_append(seq, index)));
         }
         if self.task.is_open() {
             while let Some(CallKey::Append(seq)) = self.done.pop_first() {
-                jobs.push(self.deliver_append(seq, activation));
+                jobs.push((activation, seq, self.deliver_append(seq, activation)));
             }
         }
-        jobs
+        jobs.sort_by_key(|(index, seq, job)| (*index, job.sub_index, *seq));
+        jobs.into_iter().map(|(.., job)| job).collect()
     }
 
-    /// Takes the results of a marker that Core found when it looked ahead in History. Each result
-    /// goes to its append. If Workflow code hasn't issued the command yet, the result waits for
-    /// it.
-    pub(crate) fn peeked(&mut self, data: PeekedMarker) -> Result<(), WFMachinesError> {
-        let PeekedMarker::Append(data) = data;
-        for append in data.appends {
+    /// Takes a marker that Core found at the event `event_id` when it looked ahead in History.
+    /// Each result goes to its append. If Workflow code hasn't issued the command yet, the result
+    /// waits for it.
+    pub(crate) fn peeked(
+        &mut self,
+        event_id: i64,
+        marker: PeekedMarker,
+    ) -> Result<(), WFMachinesError> {
+        let PeekedMarker::Append(data) = &marker;
+        for append in &data.appends {
             let seq = append.seq;
             if let Some(machine) = self.appends.get_mut(&seq) {
-                let index = machine.peek(append)?;
+                let index = machine.peek(append.clone())?;
                 self.replay.ready.insert((index, CallKey::Append(seq)));
-            } else {
-                self.replay.insert_append(append)?;
+            } else if (self.replay.unmatched_appends)
+                .insert(seq, append.clone())
+                .is_some()
+            {
+                return Err(WFMachinesError::Nondeterminism(format!(
+                    "History has a second result of Stream append {seq}"
+                )));
             }
         }
+        self.replay.markers.insert(event_id, marker);
         Ok(())
     }
 
-    /// Takes a marker event of History. Fails if Workflow code doesn't have each result that the
-    /// markers of the Workflow Task have, because Workflow code then changed.
+    /// Takes the event `event_id` if lookahead found a Stream marker there, and returns true.
+    /// The run that replays sent no command for that marker, so the event must not go to the
+    /// command queue.
+    pub(crate) fn replayed_marker_event(&mut self, event_id: i64) -> Result<bool, WFMachinesError> {
+        let Some(marker) = self.replay.markers.remove(&event_id) else {
+            return Ok(false);
+        };
+        self.marker_recorded(&marker)?;
+        Ok(true)
+    }
+
+    /// Takes a marker event of History. Fails if Workflow code hasn't received each result that
+    /// the markers of the Workflow Task have, because Workflow code then changed.
     pub(crate) fn marker_recorded(&mut self, data: &PeekedMarker) -> Result<(), WFMachinesError> {
         self.replay.validate_consumed()?;
         let PeekedMarker::Append(data) = data;
@@ -329,10 +354,13 @@ impl WorkflowStreamState {
             }
         }
         for entry in &data.appends {
-            self.notified_appends
-                .remove(&entry.seq)
-                .expect("Workflow code got each result of the marker")
-                .marker_recorded();
+            let mut append = self.appends.remove(&entry.seq).ok_or_else(|| {
+                WFMachinesError::Nondeterminism(format!(
+                    "History has the marker event of Stream append {}, which this run doesn't have",
+                    entry.seq
+                ))
+            })?;
+            append.marker_recorded()?;
         }
         Ok(())
     }
@@ -344,7 +372,7 @@ impl WorkflowStreamState {
     ) -> Result<(), WFMachinesError> {
         let PeekedMarker::Append(data) = data;
         for entry in &data.appends {
-            self.notified_appends
+            self.appends
                 .get_mut(&entry.seq)
                 .ok_or_else(|| {
                     WFMachinesError::Nondeterminism(format!(
@@ -374,18 +402,19 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// Drops each call that has no result, because a command ended the Workflow or Core evicts the
-    /// run. Core drops a running Local Activity in the same way. After an eviction, the run that
-    /// replays sends those appends again. The results that Workflow code got before stay in their
+    /// Drops each unfinished call, because a command ended the Workflow or Core evicts the run.
+    /// Core drops a running Local Activity in the same way. After an eviction, the run that
+    /// replays sends those appends again. The results that were already delivered stay in their
     /// markers.
     pub(crate) fn stop(&mut self) {
         // A call that Core didn't send yet must not start.
         self.requests
             .retain(|request| matches!(request, Request::Stop(_)));
-        let running = std::mem::take(&mut self.appends)
-            .into_values()
-            .filter_map(|append| append.call_id());
-        self.requests.extend(running.map(Request::Stop));
+        let requests = &mut self.requests;
+        self.appends.retain(|_, append| {
+            requests.extend(append.call_id().map(Request::Stop));
+            append.is_delivered()
+        });
         self.stopped = true;
         self.queues.clear();
         self.done.clear();
@@ -394,7 +423,7 @@ impl WorkflowStreamState {
     /// Returns true while Workflow code waits for the result of an append. The run then needs
     /// another Workflow Task.
     pub(crate) fn needs_next_task(&self) -> bool {
-        !self.appends.is_empty()
+        self.appends.values().any(|append| !append.is_delivered())
     }
 
     /// Returns the number of live calls that keep the Workflow Task open, as a running Local
@@ -406,21 +435,13 @@ impl WorkflowStreamState {
             .count()
     }
 
-    /// Returns the index of the first activation that has a result from History to give.
+    /// Returns the index of the first activation that has a result from History to deliver.
     pub(crate) fn next_ready_activation(&self) -> Option<u64> {
         self.replay.ready.first().map(|(at, _)| *at)
     }
 
-    /// Records in the marker of the activation that the live result of append `seq` goes right
-    /// before the result of Local Activity `before`, if any.
-    pub(in crate::worker::workflow) fn place_live(&mut self, seq: u32, before: Option<u32>) {
-        if let Some(entry) = (self.marker.appends.iter_mut()).find(|entry| entry.seq == seq) {
-            entry.before_local_activity = before;
-        }
-    }
-
-    /// Returns the marker of the live results that the last [`Self::take_jobs`] gave, if it gave
-    /// any.
+    /// Returns the marker of the live results that the last [`Self::take_jobs`] delivered, if
+    /// there were any.
     pub(crate) fn take_marker(&mut self) -> Option<StreamAppendMarkerData> {
         (!self.marker.appends.is_empty()).then(|| std::mem::take(&mut self.marker))
     }
@@ -430,16 +451,16 @@ impl WorkflowStreamState {
     fn pending_origin(&self) -> Option<StreamAppendOrigin> {
         let task = self.task.task()?;
         (self.appends.values())
-            .any(|append| append.origin() == Some(task))
+            .any(|append| !append.is_delivered() && append.origin() == Some(task))
             .then(|| task.into())
     }
 
     /// Returns the marker with no result that a completion of the Workflow Task needs while a
-    /// live append has no result. The marker records the task as the origin of the appends that
+    /// live append is unfinished. The marker records the task as the origin of the appends that
     /// started in it, so that another Worker can send them again as the same requests. Like any
-    /// Stream marker, it also makes a replay of the task give each result in its recorded
+    /// Stream marker, it also makes a replay of the task deliver each result in its recorded
     /// activation. Returns `None` if the task already has a Stream marker and no append that
-    /// started in it still waits for its result.
+    /// started in it is still waiting for its result.
     pub(crate) fn take_completion_marker(&mut self) -> Option<PeekedMarker> {
         if self.done.is_empty() && self.outstanding() == 0 {
             return None;
@@ -460,24 +481,17 @@ impl WorkflowStreamState {
     }
 
     fn deliver_append(&mut self, seq: u32, index: u64) -> StreamJob {
-        let mut append = self
+        let append = self
             .appends
-            .remove(&seq)
+            .get_mut(&seq)
             .expect("A ready append has a machine");
-        let recorded = append.recorded_before_local_activity();
-        let (job, entry) = append.deliver(index);
-        self.notified_appends.insert(seq, append);
-        let place = match entry {
-            Some(entry) => {
-                self.marker.appends.push(entry);
-                self.marked = true;
-                Place::Live
-            }
-            None => Place::Recorded(recorded),
-        };
+        let (job, sub_index, entry) = append.deliver(index);
+        if let Some(entry) = entry {
+            self.marker.appends.push(entry);
+            self.marked = true;
+        }
         StreamJob {
-            seq,
-            place,
+            sub_index,
             job: job.into(),
         }
     }
@@ -517,48 +531,24 @@ impl WorkflowStreamState {
     }
 }
 
-/// Checks that `seq` is above the last one of its kind. A repeated seq would give two appends one
-/// request id, and a Store would treat the second as a resend of the first.
-fn next_seq(kind: &str, seq: u32, last: &mut u32) -> Result<(), WFMachinesError> {
-    if seq == 0 {
-        return Err(WFMachinesError::Fatal(format!(
-            "Stream {kind} has seq 0, and a seq starts at 1"
-        )));
-    }
-    if seq <= *last {
-        return Err(WFMachinesError::Fatal(format!(
-            "Stream {kind} {seq} came after {kind} {last}"
-        )));
-    }
-    *last = seq;
-    Ok(())
-}
-
-fn check_store_name(store: &str) -> Result<(), AnyError> {
-    if store.len() > MAX_STORE_NAME_BYTES {
-        return Err(AnyError::invalid_argument(format!(
-            "The Store name has {} bytes, more than {MAX_STORE_NAME_BYTES}",
-            store.len()
-        )));
-    }
-    Ok(())
-}
-
 /// Returns the Stream of a command. A command with no Stream, with a Stream id that isn't valid,
 /// or with a Store name that is too long fails its Workflow Task.
 fn valid_stream(call: CallKey, stream: Option<StreamRef>) -> Result<StreamRef, WFMachinesError> {
     let stream =
         stream.ok_or_else(|| WFMachinesError::Fatal(format!("Stream {call} has no Stream")))?;
-    validate_stream_id(&stream.id)
-        .and_then(|()| check_store_name(&stream.store))
-        .map_err(|error| {
-            WFMachinesError::Fatal(format!("Stream {call} is invalid: {}", error.message))
-        })?;
+    let checked = validate_stream_id(&stream.id).and_then(|()| {
+        if stream.store.len() > MAX_STORE_NAME_BYTES {
+            return Err(AnyError::invalid_argument(format!(
+                "The Store name has {} bytes, more than {MAX_STORE_NAME_BYTES}",
+                stream.store.len()
+            )));
+        }
+        Ok(())
+    });
+    checked.map_err(|error| {
+        WFMachinesError::Fatal(format!("Stream {call} is invalid: {}", error.message))
+    })?;
     Ok(stream)
-}
-
-fn second(what: &str, call: CallKey) -> WFMachinesError {
-    WFMachinesError::Nondeterminism(format!("History has a second {what} of Stream {call}"))
 }
 
 fn key(stream: &StreamRef) -> (String, String) {

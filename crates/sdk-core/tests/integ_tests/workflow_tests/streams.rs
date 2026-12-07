@@ -2,12 +2,15 @@
 //! gives out the Workflow Tasks, so these tests check the Producer and attempt rules against the
 //! attempts that a real server counts.
 
-use crate::common::CoreWfStarter;
+use crate::common::{CoreWfStarter, init_core_replay_preloaded};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use temporalio_client::{NamespacedClient, grpc::WorkflowService};
 use temporalio_common::protos::{
     coresdk::{
-        workflow_activation::{resolve_stream_append, workflow_activation_job::Variant as Job},
+        workflow_activation::{
+            ResolveStreamAppend, WorkflowActivation, remove_from_cache::EvictionReason,
+            resolve_stream_append, workflow_activation_job::Variant as Job,
+        },
         workflow_commands::{
             AppendToStream, CompleteWorkflowExecution, StartTimer,
             workflow_command::Variant as Command,
@@ -27,7 +30,8 @@ use temporalio_common::protos::{
     },
 };
 use temporalio_sdk_core::{
-    StreamRuntimes, StreamSettings, prost_dur,
+    StreamRuntimes, StreamSettings, Worker, prost_dur,
+    replay::HistoryForReplay,
     test_help::stream_store::{MemoryStore, Op, Request as StoreRequest},
 };
 use temporalio_streams::{
@@ -165,9 +169,7 @@ async fn workflow_task_producers_survive_eviction_and_replace_only_failed_attemp
             if lose_response {
                 // The eviction comes after the Store wrote append 2, and before Core has its
                 // answer.
-                while store.records("s").len() < 2 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
+                store.wait_for_records("s", 2).await;
                 core.request_workflow_eviction(&run_id);
             }
             if done {
@@ -328,4 +330,127 @@ async fn workflow_task_attempt_order_survives_a_transient_attempt_counter_reset(
     let after = order(normal);
     assert_eq!(before.0, after.0);
     assert!(before.1 < after.1);
+}
+
+/// The Workflow of [`appends_keep_their_order_and_replay_with_no_store`]. Its first activation
+/// sends five appends with no Store name, each to the Stream that `stream_of` returns for its seq.
+/// It completes once it has all five results, which `seen` counts.
+fn five_appends(
+    activation: &WorkflowActivation,
+    seen: &mut u32,
+    stream_of: fn(u32) -> &'static str,
+) -> Vec<Command> {
+    let mut commands = vec![];
+    for job in activation
+        .jobs
+        .iter()
+        .filter_map(|job| job.variant.as_ref())
+    {
+        match job {
+            Job::InitializeWorkflow(_) => commands.extend((1..=5).map(|seq| -> Command {
+                AppendToStream {
+                    seq,
+                    stream: Some(StreamRef {
+                        id: stream_of(seq).to_string(),
+                        store: String::new(),
+                    }),
+                    bodies: vec![Payload::from(seq.to_be_bytes().to_vec())],
+                }
+                .into()
+            })),
+            Job::ResolveStreamAppend(_) => *seen += 1,
+            other => panic!("unexpected job {other:?}"),
+        }
+    }
+    if *seen == 5 {
+        commands.push(complete());
+    }
+    commands
+}
+
+/// Returns the append results of `activation`, in the order of its jobs.
+fn append_results(activation: &WorkflowActivation) -> Vec<ResolveStreamAppend> {
+    let jobs = activation.jobs.iter().filter_map(|job| job.variant.clone());
+    jobs.filter_map(|job| match job {
+        Job::ResolveStreamAppend(result) => Some(result),
+        _ => None,
+    })
+    .collect()
+}
+
+/// Runs [`five_appends`] on `worker` until the run is evicted or the Worker shuts down. Returns
+/// the append results of each activation, and the reason of the eviction if there was one.
+async fn drive_five_appends(
+    worker: &Worker,
+    stream_of: fn(u32) -> &'static str,
+) -> (Vec<Vec<ResolveStreamAppend>>, Option<EvictionReason>) {
+    let (mut seen, mut results) = (0, vec![]);
+    while let Ok(activation) = worker.poll_workflow_activation().await {
+        let run_id = activation.run_id.clone();
+        if let [job] = &activation.jobs[..]
+            && let Some(Job::RemoveFromCache(eviction)) = &job.variant
+        {
+            let completion = WorkflowActivationCompletion::empty(run_id);
+            let _ = worker.complete_workflow_activation(completion).await;
+            return (results, Some(eviction.reason()));
+        }
+        results.push(append_results(&activation));
+        let commands = five_appends(&activation, &mut seen, stream_of);
+        let completion = WorkflowActivationCompletion::from_cmds(run_id, commands);
+        worker
+            .complete_workflow_activation(completion)
+            .await
+            .unwrap();
+    }
+    (results, None)
+}
+
+// Workflow code sends appends to two Streams in one activation, with no Store name. Each Stream
+// gets its Records in command order. A replay Worker with no Stream runtime then replays the
+// History that the server wrote. It delivers the same results in the same activations, so a
+// replay needs no Store, and it fails changed Workflow code as nondeterministic.
+#[tokio::test]
+async fn appends_keep_their_order_and_replay_with_no_store() {
+    let store = Arc::new(MemoryStore::default());
+    for id in ["s", "t"] {
+        let create = CreateStreamRequest {
+            stream_id: id.to_string(),
+            ..Default::default()
+        };
+        store.create_stream(create, id.to_string()).await.unwrap();
+    }
+    let runtime = Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()));
+    let runtimes = StreamRuntimes::new([(STORE.to_string(), runtime)]).unwrap();
+    let mut starter = CoreWfStarter::new("stream_append_order");
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    starter.start_wf().await;
+    let alternating = |seq: u32| if seq % 2 == 1 { "s" } else { "t" };
+    let drive = drive_five_appends(&core, alternating);
+    let (live, _) = (tokio::time::timeout(Duration::from_secs(60), drive).await).unwrap();
+    assert_eq!(live.iter().map(Vec::len).sum::<usize>(), 5, "{live:?}");
+
+    let seqs = |id: &str| -> Vec<Vec<u8>> {
+        let records = store.records(id).into_iter();
+        records.map(|record| record.body.unwrap().data).collect()
+    };
+    let body = |seq: u32| seq.to_be_bytes().to_vec();
+    assert_eq!(seqs("s"), [body(1), body(3), body(5)]);
+    assert_eq!(seqs("t"), [body(2), body(4)]);
+
+    let history = starter.get_history().await;
+    let replay = |stream_of| {
+        let history = HistoryForReplay::new(history.clone(), "fake".to_owned());
+        async move {
+            let worker = init_core_replay_preloaded("stream_append_order_replay", [history]);
+            let replay = drive_five_appends(&worker, stream_of);
+            (tokio::time::timeout(Duration::from_secs(60), replay).await).unwrap()
+        }
+    };
+    let (replayed, evicted) = replay(alternating).await;
+    assert_eq!(replayed, live);
+    assert_ne!(evicted, Some(EvictionReason::Nondeterminism));
+    // The changed Workflow sends append 3 to the other Stream.
+    let (_, evicted) = replay(|seq| if seq % 2 == 1 && seq != 3 { "s" } else { "t" }).await;
+    assert_eq!(evicted, Some(EvictionReason::Nondeterminism));
 }

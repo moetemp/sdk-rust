@@ -397,7 +397,7 @@ fn appended(seq: u32, id: &str, offset: Vec<u8>, activation: u64) -> StreamAppen
         stream_id: id.to_string(),
         store: STORE.to_string(),
         activation_index: activation,
-        before_local_activity: None,
+        activation_sub_index: 0,
         result: Some(stream_append_result::Result::Appended(offsets)),
     }
 }
@@ -599,15 +599,15 @@ fn entries(completion: &WorkflowTaskCompletion) -> Vec<Vec<(u32, u64)>> {
     markers(completion).iter().map(entries).collect()
 }
 
-/// Returns the seq of each result of each Stream marker of `completion`, with the Local Activity
-/// result that it goes right before.
-fn places(completion: &WorkflowTaskCompletion) -> Vec<Vec<(u32, Option<u32>)>> {
-    let places = |marker: &StreamAppendMarkerData| {
+/// Returns the seq of each result of each Stream marker of `completion`, with its position among
+/// the Stream results and Local Activity results of its activation.
+fn positions(completion: &WorkflowTaskCompletion) -> Vec<Vec<(u32, u32)>> {
+    let positions = |marker: &StreamAppendMarkerData| {
         (marker.appends.iter())
-            .map(|entry| (entry.seq, entry.before_local_activity))
+            .map(|entry| (entry.seq, entry.activation_sub_index))
             .collect()
     };
-    markers(completion).iter().map(places).collect()
+    markers(completion).iter().map(positions).collect()
 }
 
 fn command_types(completion: &WorkflowTaskCompletion) -> Vec<CommandType> {
@@ -672,12 +672,124 @@ async fn an_append_writes_as_its_workflow_task_and_replays_from_its_marker() {
     assert_eq!(store.requests().len(), writes);
 }
 
+// A History can end in a Workflow Task that never completed. The machines treat that task as a
+// live one, and a replay Worker must still make no Store call for an append of that task.
+#[tokio::test]
+async fn a_replay_worker_makes_no_store_call_in_a_task_that_never_completed() {
+    let store = store(&["a"]).await;
+    let mut t = history(Duration::from_secs(60));
+    t.add_workflow_task_completed();
+    t.add_we_signaled("go", vec![]);
+    t.add_workflow_task_scheduled_and_started();
+    let mut opts = StartOpts::new(&store);
+    opts.replay = true;
+    let replay = start(t, opts);
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::SignalWorkflow(_)) => vec![append(1, "a")],
+        _ => vec![],
+    };
+    let (jobs, _) = drive_until_evicted(&replay.worker, workflow).await;
+    replay.worker.drain_pollers_and_shutdown_ref().await;
+    assert!(
+        matches!(&jobs[..], [_, signal] if matches!(signal[..], [Job::SignalWorkflow(_)])),
+        "{jobs:?}"
+    );
+    assert!(store.requests().is_empty());
+}
+
+// History has the result of append 1, which the first run made and took. A replay of Workflow code
+// that doesn't take that result fails as nondeterministic, and makes no Store call. The changed
+// code either never makes the append, or ends the Workflow in the activation that makes it.
+#[rstest::rstest]
+#[case::never_makes_the_append(false)]
+#[case::ends_before_the_result(true)]
+#[tokio::test]
+async fn a_recorded_result_that_workflow_code_does_not_take_is_a_nondeterminism_error(
+    #[case] makes_the_append: bool,
+) {
+    let store = store(&["a"]).await;
+    let mut t = history(Duration::from_secs(60));
+    t.add_workflow_task_completed();
+    let completed = t.current_event_id();
+    let marker = StreamAppendMarkerData {
+        appends: vec![appended(1, "a", vec![1], 1)],
+        ..Default::default()
+    };
+    add_stream_marker(&mut t, completed, &marker);
+    t.add_workflow_execution_completed();
+    let mut opts = StartOpts::new(&store);
+    opts.replay = true;
+    let replay = start(t, opts);
+    let workflow = |_: &WorkflowActivation| {
+        if makes_the_append {
+            vec![append(1, "a"), complete()]
+        } else {
+            vec![]
+        }
+    };
+    let (_, evicted) = drive_until_evicted(&replay.worker, workflow).await;
+    replay.worker.drain_pollers_and_shutdown_ref().await;
+    assert_eq!(evicted, Some(EvictionReason::Nondeterminism));
+    assert!(store.requests().is_empty());
+}
+
+// A command with a Store name and one without can be for the same Stream. Both appends go live
+// when a replay is over, and they must still reach the Store one at a time, in command order.
+#[tokio::test]
+async fn a_named_and_a_nameless_append_to_one_stream_go_one_at_a_time() {
+    let store = store(&["s"]).await;
+    store.hold_stream("s");
+    // Workflow Task 1 completed while both appends ran, so they go live again in task 2.
+    let mut t = history(Duration::from_secs(60));
+    t.add_workflow_task_completed();
+    let completed = t.current_event_id();
+    add_origin_marker(&mut t, completed);
+    t.add_we_signaled("go", vec![]);
+    t.add_workflow_task_scheduled_and_started();
+    let mut opts = StartOpts::new(&store);
+    opts.configure = long_try_deadline;
+    let run = start(t, opts);
+    let worker = &run.worker;
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => {
+            let nameless = AppendToStream {
+                seq: 2,
+                stream: Some(StreamRef {
+                    id: "s".to_string(),
+                    store: String::new(),
+                }),
+                bodies: vec![Payload::from(vec![2])],
+            };
+            vec![append(1, "s"), nameless.into()]
+        }
+        Some(Job::ResolveStreamAppend(result)) if result.seq == 2 => vec![complete()],
+        _ => vec![],
+    };
+    let init = worker.poll_workflow_activation().await.unwrap();
+    respond(worker, &init, workflow).await;
+    let signal = worker.poll_workflow_activation().await.unwrap();
+    wait_until(|| store.requests().len() == 1).await;
+    // Give append 2 every chance to start. It must wait for the answer to append 1.
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(store.requests().len(), 1);
+    store.release_stream("s");
+    respond(worker, &signal, workflow).await;
+    run.drive(workflow).await;
+    worker.drain_pollers_and_shutdown_ref().await;
+    let bodies: Vec<Vec<u8>> = (store.records("s").into_iter())
+        .map(|record| record.body.unwrap().data)
+        .collect();
+    assert_eq!(bodies, [[1], [2]]);
+}
+
 /// The state of a call when Workflow code sends its last command.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum AtTheEnd {
     /// An activation took the result.
     Taken,
-    /// The Store answered while the last activation was outstanding, so no activation got the
+    /// The Store answered while the last activation was outstanding, so no activation received the
     /// result.
     Answered,
     /// The Store has the request, and hasn't answered.
@@ -808,15 +920,11 @@ async fn the_last_command_of_a_workflow_drops_each_call_with_no_result(#[case] d
     }
     let mut opts = StartOpts::new(&store);
     opts.served = None;
-    let task_timeout = Duration::from_secs(if down { 1 } else { 60 });
-    let run = start(ending.history(task_timeout), opts);
+    let run = start(ending.history(Duration::from_secs(60)), opts);
     let worker = &run.worker;
     let mut live = vec![];
     let last = 1 + ending.taken.len();
     let mut activation = worker.poll_workflow_activation().await.unwrap();
-    // Core got the Workflow Task before it gave this activation, so the heartbeat of the task
-    // comes before `heartbeat`.
-    let heartbeat = Instant::now() + task_timeout.mul_f32(0.9);
     for number in 0..=last {
         if number > 1 {
             // The Store answers one call, and Workflow code takes its result.
@@ -841,9 +949,6 @@ async fn the_last_command_of_a_workflow_drops_each_call_with_no_result(#[case] d
             for call in ending.with(Answered) {
                 store.release_stream(&call.stream);
                 wait_until(|| written(&store, call)).await;
-            }
-            if down {
-                tokio::time::sleep(heartbeat.saturating_duration_since(Instant::now())).await;
             }
         }
         worker
@@ -912,7 +1017,7 @@ async fn the_last_command_of_a_workflow_drops_each_call_with_no_result(#[case] d
     assert_eq!(store.requests().len(), requests, "{ending:?}");
 }
 
-/// Returns the Streams that the Store got a request for, in order, each one once.
+/// Returns the Streams that the Store received a request for, in order, each one once.
 fn calls_at(store: &MemoryStore) -> Vec<String> {
     let mut calls: Vec<String> = (store.requests().into_iter())
         .map(|Request::Append(append, _)| append.stream_id)
@@ -1282,7 +1387,7 @@ async fn a_new_worker_resends_an_append_with_no_result_as_its_first_request(
     // completion asks for a new task.
     let forced = (taken_over.sent().iter()).any(|sent| sent.force_create_new_workflow_task);
     assert_eq!(forced, matches!(at, TakenOverAt::ARejectedUpdate));
-    // The resend got the offsets of the first write.
+    // The resend received the offsets of the first write.
     let offset = store.records("s")[0].offset.clone();
     assert_eq!(second.last().unwrap(), &[resolved(1, offset)]);
     let requests = store.requests();
@@ -1352,8 +1457,8 @@ async fn a_cached_run_that_meets_another_workers_task_replays_from_history(
         other.add_workflow_task_scheduled_and_started();
     }
     other.add_workflow_task_completed();
-    // The other Worker gave the result in the first activation of Workflow Task 2, or in the one
-    // after the first activation of the retried task 1.
+    // The other Worker delivered the result in the first activation of Workflow Task 2, or in the
+    // one after the first activation of the retried task 1.
     let appends = vec![appended(1, "s", vec![7], u64::from(retried))];
     let completed = other.current_event_id();
     add_stream_marker(
@@ -1619,12 +1724,12 @@ async fn a_stream_result_that_arrives_first_goes_first(#[case] chunking: bool) {
     ];
     assert_eq!(live, expected);
     assert_eq!(entries(&run.sent()[0]), [[(1, 1)], [(2, 2)]]);
-    assert_eq!(places(&run.sent()[0]), [[(1, None)], [(2, Some(1))]]);
+    assert_eq!(positions(&run.sent()[0]), [[(1, 0)], [(2, 0)]]);
     assert_eq!(with_events(&run.replay(workflow).await), live);
 }
 
-// The reverse order: the Local Activity result arrives first, so it goes first. The append result
-// names no Local Activity result in its marker.
+// The reverse order: the Local Activity result arrives first, so it goes first, and the marker
+// records position 1 for the append result.
 #[rstest::rstest]
 #[case::with_chunking(true)]
 #[case::with_no_chunking(false)]
@@ -1669,12 +1774,12 @@ async fn a_local_activity_result_that_arrives_first_goes_first(#[case] chunking:
     ];
     assert_eq!(live, expected);
     assert_eq!(entries(&run.sent()[0]), [[(1, 1)], [(2, 2)]]);
-    assert_eq!(places(&run.sent()[0]), [[(1, None)], [(2, None)]]);
+    assert_eq!(positions(&run.sent()[0]), [[(1, 0)], [(2, 1)]]);
     assert_eq!(with_events(&run.replay(workflow).await), live);
 }
 
-// Results of both kinds interleave in the order that they arrive. Each append result names the
-// Local Activity result that arrived right after it.
+// Results of both kinds interleave in the order that they arrive, and the marker records the
+// position of each append result.
 #[rstest::rstest]
 #[case::with_chunking(true)]
 #[case::with_no_chunking(false)]
@@ -1750,29 +1855,28 @@ async fn results_interleave_in_the_order_that_they_arrive(#[case] chunking: bool
         entries(&run.sent()[0]),
         [vec![(1, 1)], vec![(2, 2), (3, 2)]]
     );
-    // A marker lists its results by seq, and each one names its place.
+    // A marker lists its results by seq, each with its position.
     assert_eq!(
-        places(&run.sent()[0]),
-        [vec![(1, None)], vec![(2, Some(1)), (3, Some(2))]]
+        positions(&run.sent()[0]),
+        [vec![(1, 0)], vec![(2, 2), (3, 0)]]
     );
     assert_eq!(with_events(&run.replay(workflow).await), live);
 }
 
-/// The kind of a call of a first run that [`replay_calls`] replays. Its markers record no place
-/// for an append result, so in one activation the first run gave the results of Local Activities
-/// before those of appends.
+/// The kind of a call of a first run that [`replay_calls`] replays. In one activation, the first
+/// run delivered the results of Local Activities before those of appends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
     Append,
     LocalActivity,
 }
 
-/// A call of a first run whose Workflow Task 2 gave its result. Its seq is its place in the list
-/// of calls.
+/// A call of a first run whose Workflow Task 2 delivered its result. Its seq is its place in the
+/// list of calls.
 #[derive(Clone, Copy, Debug)]
 struct Call {
     kind: Kind,
-    /// The activation of Workflow Task 2 that gave the result.
+    /// The activation of Workflow Task 2 that delivered the result.
     activation: u64,
     /// The seq of the call at whose result Workflow code made this one, or `None` for Workflow
     /// Task 1.
@@ -1780,8 +1884,7 @@ struct Call {
 }
 
 /// Returns the seqs of the results of each activation of the first run of `calls`, in the order
-/// of its jobs. The markers of the test record no place for a Stream result, so it comes after the
-/// Local Activity results of its activation.
+/// of its jobs. Each Stream result comes after the Local Activity results of its activation.
 fn first_run(calls: &[Call]) -> Vec<Vec<u32>> {
     let mut results: Vec<(u64, Kind, u32)> = (1..)
         .zip(calls)
@@ -1823,7 +1926,7 @@ async fn replay_calls(
     // markers come before the Stream marker, as Core writes them.
     for seqs in first_run(calls) {
         let mut appends = vec![];
-        for seq in seqs {
+        for (position, seq) in (0..).zip(seqs) {
             let activation_index = calls[seq as usize - 1].activation;
             match calls[seq as usize - 1].kind {
                 Kind::LocalActivity => {
@@ -1835,7 +1938,9 @@ async fn replay_calls(
                 }
                 Kind::Append => {
                     let id = format!("a{seq}");
-                    appends.push(appended(seq, &id, vec![1], activation_index));
+                    let mut entry = appended(seq, &id, vec![1], activation_index);
+                    entry.activation_sub_index = position;
+                    appends.push(entry);
                 }
             }
         }
@@ -1907,18 +2012,19 @@ async fn stream_markers_preserve_recorded_result_groups() {
         // rejected Update at the start of task 2 left no event, so the first result has the
         // index 1.
         let (timer_in_task_1, first, picked) = match seed {
-            // Workflow code makes call 3 at the result of call 1, and the first run got the
+            // Workflow code makes call 3 at the result of call 1, and the first run received the
             // result of call 3 before the one of call 2.
             0 => (
                 true,
                 1,
                 vec![(local, 0, None), (local, 2, None), (append, 1, Some(1))],
             ),
-            // The first run got the result of the append one activation before the other one.
+            // The first run received the result of the append one activation before the other one.
             1 => (false, 0, vec![(append, 0, None), (local, 1, None)]),
             2 => (true, 1, vec![(append, 0, None), (local, 1, None)]),
-            // Workflow code makes Local Activity 4 at the result of call 1, and the first run got
-            // its result before the one of append 2, in one activation after the one of append 3.
+            // Workflow code makes Local Activity 4 at the result of call 1, and the first run
+            // received its result before the one of append 2, in one activation after the one of
+            // append 3.
             3 => (
                 true,
                 1,
@@ -1929,7 +2035,7 @@ async fn stream_markers_preserve_recorded_result_groups() {
                     (local, 2, Some(1)),
                 ],
             ),
-            // Workflow code makes append 4 at the result of call 1, and the first run got its
+            // Workflow code makes append 4 at the result of call 1, and the first run received its
             // result after the one of Local Activity 2, in one activation after the one of
             // Local Activity 3.
             4 => (
@@ -2105,7 +2211,7 @@ struct Progress {
 struct Earlier {
     first: Vec<Vec<String>>,
     taken: Vec<Vec<usize>>,
-    /// The number of those activations that the new Worker gave again.
+    /// The number of those activations that the new Worker delivered again.
     at: usize,
 }
 
@@ -2248,8 +2354,9 @@ fn with_events(jobs: &[Vec<Job>]) -> Vec<Vec<String>> {
     kept.filter(|jobs| !jobs.is_empty()).collect()
 }
 
-/// Completes each Local Activity of `worker` after a random wait, and each cancel of one
-/// immediately.
+/// Completes each Local Activity of `worker` after a random number of turns of the other tasks,
+/// so its result and the Store's answers reach the run in a random order. Completes each cancel of
+/// one immediately.
 async fn complete_local_activities(worker: &Worker, rng: &mut StdRng) {
     while let Ok(task) = worker.poll_activity_task().await {
         let result = match task.variant {
@@ -2257,7 +2364,9 @@ async fn complete_local_activities(worker: &Worker, rng: &mut StdRng) {
                 ActivityExecutionResult::cancel_from_details(None)
             }
             _ => {
-                tokio::time::sleep(Duration::from_millis(rng.random_range(0..30))).await;
+                for _ in 0..rng.random_range(0..30) {
+                    tokio::task::yield_now().await;
+                }
                 ActivityExecutionResult::ok(vec![1].into())
             }
         };

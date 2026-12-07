@@ -1,5 +1,5 @@
-//! The `core_stream_append` marker, which records the append results that Workflow code got in one
-//! activation. History keeps a marker as long as it keeps the run, so a later Core must still
+//! The `core_stream_append` marker, which records the append results that one activation delivered
+//! to Workflow code. History keeps a marker as long as it keeps the run, so a later Core must still
 //! decode the JSON that this one writes.
 
 use super::manager::failure_of;
@@ -42,7 +42,7 @@ pub(crate) enum PeekedMarker {
 }
 
 /// Returns the job that gives Workflow code the result in `entry`. A live run and a replay both
-/// build the job from the marker entry, so Workflow code gets the same job in both.
+/// build the job from the marker entry, so Workflow code receives the same job in both.
 pub(crate) fn append_job(entry: &StreamAppendResult) -> ResolveStreamAppend {
     let status = entry.result.as_ref().map(|result| match result {
         stream_append_result::Result::Appended(offsets) => {
@@ -224,7 +224,7 @@ mod tests {
             stream_id: stream_id.to_string(),
             store: "redis".to_string(),
             activation_index: 1,
-            before_local_activity: None,
+            activation_sub_index: 0,
             result: Some(result),
         };
         let origin = StreamAppendOrigin {
@@ -237,7 +237,7 @@ mod tests {
             }),
         };
         let mut first = entry(3, "orders", appended);
-        first.before_local_activity = Some(2);
+        first.activation_sub_index = 2;
         let marker = StreamAppendMarkerData {
             pending_origin: Some(origin),
             appends: vec![first, entry(4, "audit", failed)],
@@ -253,10 +253,11 @@ mod tests {
         assert_eq!(data.metadata, encoding("json/plain"));
         let json = [
             r#"{"appends":[{"seq":3,"stream_id":"orders","store":"redis","activation_index":1,"#,
-            r#""before_local_activity":2,"#,
+            r#""activation_sub_index":2,"#,
             r#""result":{"appended":{"first_offset":"AAAAAAAAACo=","#,
             r#""last_offset":"AAAAAAAAACs="}}},"#,
             r#"{"seq":4,"stream_id":"audit","store":"redis","activation_index":1,"#,
+            r#""activation_sub_index":0,"#,
             r#""result":{"failure":{"reason":"STREAM_ERROR_REASON_FENCED","#,
             r#""message":"A later attempt wrote"}}}],"#,
             r#""pending_origin":{"workflow_task_id":3,"started_event_id":9,"attempt":2,"#,
@@ -279,7 +280,7 @@ mod tests {
                 stream_id: "s".to_string(),
                 store: "redis".to_string(),
                 activation_index: 0,
-                before_local_activity: None,
+                activation_sub_index: 0,
                 result: Some(stream_append_result::Result::Failure(StreamFailure {
                     reason: "STREAM_ERROR_REASON_INVALID_ARGUMENT".to_string(),
                     message: "x".repeat(message),
@@ -340,7 +341,7 @@ mod tests {
                 stream_id: "é\n\"".into(),
                 store: "mem".into(),
                 activation_index: MAX_ACTIVATION,
-                before_local_activity: None,
+                activation_sub_index: 0,
                 result: Some(stream_append_result::Result::Appended(
                     StreamAppendOffsets {
                         first_offset: vec![],

@@ -78,6 +78,8 @@ const WINDOW: usize = 4;
 pub struct MemoryStore {
     state: Mutex<State>,
     released: watch::Sender<u64>,
+    /// Counts the appends that the Store handled, so a test can wait for a write.
+    appended: watch::Sender<u64>,
 }
 
 impl MemoryStore {
@@ -132,6 +134,15 @@ impl MemoryStore {
     /// Returns each call that the Store got, oldest first.
     pub fn requests(&self) -> Vec<Request> {
         self.state.lock().requests.clone()
+    }
+
+    /// Waits until the Stream `id` has at least `count` Records.
+    pub async fn wait_for_records(&self, id: &str, count: usize) {
+        let mut appended = self.appended.subscribe();
+        while self.records(id).len() < count {
+            // The sender lives as long as the Store, so this can't fail.
+            let _ = appended.changed().await;
+        }
     }
 
     /// Returns the Records of the Stream `id`, in order.
@@ -277,6 +288,7 @@ impl StreamStore for MemoryStore {
             let arrived = Request::Append(request.clone(), request_id.clone());
             self.arrive(Op::Append, arrived).await?;
             let appended = self.state.lock().append(request, request_id);
+            self.appended.send_modify(|count| *count += 1);
             self.answer(Op::Append, appended)
         })
     }
