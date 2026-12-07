@@ -51,6 +51,18 @@ pub enum StreamRuntimesError {
         /// The length of the longest Store name.
         bytes: usize,
     },
+    /// One runtime is registered under two Store names. Core orders the appends to a Stream per
+    /// Store name, so two names for one runtime could put two appends to one Stream out of order.
+    #[error(
+        "The Stream runtime for Store `{name}` is also registered under {first}. Register each \
+         runtime under one name."
+    )]
+    RuntimeUnderTwoNames {
+        /// The later of the two names, in sorted order.
+        name: String,
+        /// The earlier name, quoted, or "the empty name".
+        first: String,
+    },
     /// The first retry wait is zero, which would retry in a tight loop, or above the maximum wait.
     #[error(
         "The Stream setting `retry_initial_interval` must be more than 0 and at most \
@@ -75,12 +87,13 @@ pub struct StreamRuntimes {
 }
 
 impl StreamRuntimes {
-    /// Creates the runtimes, keyed by Store name, with the default settings.
-    /// The names should be unique.
+    /// Creates the runtimes, keyed by Store name, with the default settings. If a name comes
+    /// twice, the later runtime replaces the earlier one.
     ///
     /// # Errors
     ///
-    /// Returns [`StreamRuntimesError::StoreNameTooLong`] for a Store name over 4096 bytes.
+    /// Returns [`StreamRuntimesError::StoreNameTooLong`] for a Store name over 4096 bytes, and
+    /// [`StreamRuntimesError::RuntimeUnderTwoNames`] for one runtime under two names.
     pub fn new(
         runtimes: impl IntoIterator<Item = (String, Arc<StreamRuntime>)>,
     ) -> Result<Self, StreamRuntimesError> {
@@ -88,6 +101,23 @@ impl StreamRuntimes {
         let longest = runtimes.keys().map(String::len).max().unwrap_or(0);
         if longest > MAX_STORE_NAME_BYTES {
             return Err(StreamRuntimesError::StoreNameTooLong { bytes: longest });
+        }
+        // Sort the names, so the error names the same pair for any order of the map.
+        let mut sorted: Vec<_> = runtimes.iter().collect();
+        sorted.sort_unstable_by_key(|(name, _)| *name);
+        let mut first_names = HashMap::with_capacity(sorted.len());
+        for (name, runtime) in sorted {
+            if let Some(first) = first_names.insert(Arc::as_ptr(runtime), name) {
+                let first = if first.is_empty() {
+                    "the empty name".to_string()
+                } else {
+                    format!("`{first}`")
+                };
+                return Err(StreamRuntimesError::RuntimeUnderTwoNames {
+                    name: name.clone(),
+                    first,
+                });
+            }
         }
         Ok(Self {
             runtimes: Arc::new(runtimes),
@@ -384,6 +414,39 @@ mod tests {
             too_long(4097).unwrap_err().to_string(),
             "The Store name of a Stream runtime has 4097 bytes, more than 4096"
         );
+    }
+
+    #[test]
+    fn one_runtime_under_two_names_is_refused() {
+        let runtime = || {
+            let store = Arc::new(MemoryStore::default());
+            Arc::new(StreamRuntime::new(store, StoreLimits::default()))
+        };
+        let shared = runtime();
+        let two_names = [(String::new(), shared.clone()), ("mem".to_string(), shared)];
+        let error = StreamRuntimes::new(two_names).unwrap_err();
+        assert_eq!(
+            error,
+            StreamRuntimesError::RuntimeUnderTwoNames {
+                name: "mem".to_string(),
+                first: "the empty name".to_string(),
+            }
+        );
+        assert_eq!(
+            error.to_string(),
+            "The Stream runtime for Store `mem` is also registered under the empty name. Register \
+             each runtime under one name."
+        );
+        let two_runtimes = [(String::new(), runtime()), ("mem".to_string(), runtime())];
+        assert!(StreamRuntimes::new(two_runtimes).is_ok());
+        // A name that comes twice keeps the later runtime.
+        let later = runtime();
+        let repeated = [
+            ("mem".to_string(), runtime()),
+            ("mem".to_string(), later.clone()),
+        ];
+        let runtimes = StreamRuntimes::new(repeated).unwrap();
+        assert!(Arc::ptr_eq(runtimes.get("mem").unwrap(), &later));
     }
 
     #[test]
