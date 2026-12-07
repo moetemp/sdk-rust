@@ -41,6 +41,7 @@ pub(crate) use activities::{
 
 #[allow(unreachable_pub)] // re-exported in test_help::integ_helpers
 pub use workflow::LEGACY_QUERY_ID;
+pub(crate) use workflow::streams::{self, StreamRuntimes};
 
 use crate::{
     ActivityHeartbeat,
@@ -281,6 +282,21 @@ pub struct WorkerConfig {
     /// List of storage drivers used by lang.
     #[builder(default)]
     pub storage_drivers: HashSet<StorageDriverInfo>,
+
+    /// The Stream runtimes of this Worker, by Store name, and the retry settings of its Stream
+    /// calls. A live call with no Store name uses the runtime under `""`, or the only runtime if
+    /// there's just one. If Core finds no runtime for a call, the Workflow Task fails.
+    ///
+    /// Core makes no Store call when it replays an append, because History holds the result. For a
+    /// ref with no Store name, the replay uses the Store that History recorded. A ref with a Store
+    /// name must name the Store in History, or the replay fails as nondeterministic.
+    ///
+    /// Register each Store under one name. Core keeps the appends to a Stream in order per Store
+    /// name, so a Store under two names could get two appends to one Stream out of order.
+    ///
+    /// Experimental.
+    #[builder(default)]
+    pub stream_runtimes: StreamRuntimes,
 
     /// True for a replay Worker, which starts no Local Activity. The History that it replays can
     /// end in a Workflow Task that never completes, and a replay must not run the local work of
