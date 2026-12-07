@@ -408,17 +408,20 @@ impl StreamAppendMachine {
     }
 
     /// Takes the result that History has for the append, and returns the index of the activation
-    /// that delivers it. Fails if the append has a result already, or if History has another Stream
-    /// or Store for it.
+    /// that delivers it. Fails as nondeterministic if History has another Stream or Store for the
+    /// append.
     pub(crate) fn peek(&mut self, entry: StreamAppendResult) -> Result<u64, WFMachinesError> {
         let stream = self.stream();
         let seq = entry.seq;
+        // Changed Workflow code can't cause this. A cached run that another attempt or Worker
+        // overtook has a live call for the append. So the error fails the Workflow Task, and the
+        // run replays.
         if !matches!(
             self.state(),
             StreamAppendMachineState::WaitingResolveFromMarkerLookAhead(_)
         ) {
-            return Err(WFMachinesError::Nondeterminism(format!(
-                "History has a second result of Stream append {seq}"
+            return Err(WFMachinesError::Fatal(format!(
+                "History has a result of Stream append {seq}, which isn't waiting for one"
             )));
         }
         if stream.id != entry.stream_id || (!stream.store.is_empty() && stream.store != entry.store)
@@ -587,11 +590,8 @@ mod tests {
     use temporalio_common::protos::coresdk::external_data::StreamAppendOffsets;
     use temporalio_streams::{StreamRuntime, proto::WorkflowTaskAttempt, record::StoreLimits};
 
-    // Core evicts a run while its Store call runs, and the run that replaces it starts a call of
-    // its own for the same append. The late answer to the first call has the old call id, so it
-    // must match no call of the new run.
-    #[test]
-    fn an_answer_to_another_call_resolves_nothing() {
+    /// Returns a live append 1 to the Stream `s` of the Store `mem`.
+    fn live_append() -> StreamAppendMachine {
         let runtime = StreamRuntime::new(Arc::new(MemoryStore::default()), StoreLimits::default());
         let runtimes = StreamRuntimes::new([("mem".to_string(), Arc::new(runtime))]).unwrap();
         let stream = StreamRef {
@@ -602,13 +602,37 @@ mod tests {
             workflow_task_id: 0,
             attempt: WorkflowTaskAttempt::default(),
         };
-        let mut append = StreamAppendMachine::executing(1, stream, vec![], Some(task), &runtimes)
-            .expect("The Worker has a runtime for the Store");
+        StreamAppendMachine::executing(1, stream, vec![], Some(task), &runtimes)
+            .expect("The Worker has a runtime for the Store")
+    }
+
+    // Core evicts a run while its Store call runs, and the run that replaces it starts a call of
+    // its own for the same append. The late answer to the first call has the old call id, so it
+    // must match no call of the new run.
+    #[test]
+    fn an_answer_to_another_call_resolves_nothing() {
+        let mut append = live_append();
         let call = append.start(&WorkflowProducer::default()).unwrap();
         let appended = || stream_append_result::Result::Appended(StreamAppendOffsets::default());
         assert!(!append.resolve(call.call_id + 1, appended(), 0));
         assert_eq!(append.call_id(), Some(call.call_id));
         assert!(append.resolve(call.call_id, appended(), 0));
         assert_eq!(append.call_id(), None);
+    }
+
+    // Another attempt or Worker records the result of an append, and a cached run meets that
+    // marker while its own call for the append is live. Workflow code is the same in both, so the
+    // error must fail the task and must not fail the Workflow as nondeterministic.
+    #[test]
+    fn a_recorded_result_for_a_live_append_fails_the_task() {
+        let mut append = live_append();
+        let entry = StreamAppendResult {
+            seq: 1,
+            stream_id: "s".to_string(),
+            store: "mem".to_string(),
+            ..Default::default()
+        };
+        let error = append.peek(entry).unwrap_err();
+        assert!(matches!(error, WFMachinesError::Fatal(_)), "{error:?}");
     }
 }

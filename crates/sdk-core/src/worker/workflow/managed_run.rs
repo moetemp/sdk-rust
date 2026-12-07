@@ -1022,19 +1022,23 @@ impl ManagedRun {
         self.task_buffer.has_tasks()
     }
 
-    /// Returns true if `work` doesn't continue the History that the run has, and has a Stream
-    /// marker. That marker comes from another attempt or Worker, and a cached run can't take its
-    /// results, so the run must replay from History. The docs of `streams::calls` say why.
+    /// Returns true if another attempt or Worker completed a Workflow Task in place of the run,
+    /// and the events that `work` holds have a Stream marker. A cached run can't take the results
+    /// of such a marker, so the run must replay from History. The docs of `streams::calls` say
+    /// why. If the check misses a marker, the machines fail the task at the recorded result, and
+    /// the run replays then.
     pub(super) fn stream_work_is_stale_for(&self, work: &PreparedWFT) -> bool {
         let machines = &self.wfm.machines;
         let update = &work.update;
-        // The server gives out a task only after the one before it is over, so this task replaces
-        // an unreported one. A run that answers attached queries waits, and gets `NotFound` later.
+        // The run holds a task that it hasn't completed. The server gives out a task only after
+        // the one before it is over, so the task of `work` replaces the held one. A run with a
+        // legacy query answers it first, and the server refuses its stale completion later.
         let replaces_held_task = self.wft.is_some()
             && !self.wfm.awaiting_next_wft
             && !self.pending_work_is_legacy_query()
             && work.legacy_query.is_none();
-        // A run that still replays has applied fewer events than its task has.
+        // The machines of a run that still replays haven't applied every event of the held task,
+        // so the ids of that task count too.
         let held = (self.wft.iter())
             .flat_map(|wft| {
                 [

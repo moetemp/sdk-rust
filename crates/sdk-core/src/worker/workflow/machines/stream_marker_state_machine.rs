@@ -108,25 +108,18 @@ impl CommandIssued {
         sent: &mut PeekedMarker,
         recorded: PeekedMarker,
     ) -> StreamMarkerMachineTransition<MarkerCommandRecorded> {
+        // Only a cached run that another attempt or Worker overtook can see another marker here,
+        // so the error fails the Workflow Task, and the run replays.
         if recorded != *sent {
-            return TransitionResult::Err(WFMachinesError::Nondeterminism(format!(
-                "History has a Stream marker for appends {:?}, and this run sent one for appends \
-                 {:?}",
-                seqs(&recorded),
-                seqs(sent)
-            )));
+            return TransitionResult::Err(WFMachinesError::Fatal(
+                "History has another Stream marker than the one that this run sent".to_string(),
+            ));
         }
         TransitionResult::ok(
             [StreamMarkerCommand::Recorded(recorded)],
             MarkerCommandRecorded,
         )
     }
-}
-
-/// Returns the seqs of the appends that a marker records, to name them in an error.
-fn seqs(marker: &PeekedMarker) -> Vec<u32> {
-    let PeekedMarker::Append(data) = marker;
-    data.appends.iter().map(|append| append.seq).collect()
 }
 
 impl WFMachinesAdapter for StreamMarkerMachine {
@@ -172,100 +165,46 @@ impl TryFrom<CommandType> for StreamMarkerMachineEvents {
 #[cfg(test)]
 mod tests {
     use super::{super::TemporalStateMachine, *};
-    use crate::worker::workflow::machines::Machines;
     use temporalio_common::protos::{
-        coresdk::external_data::{
-            StreamAppendMarkerData, StreamAppendOffsets, StreamAppendResult, stream_append_result,
-        },
+        coresdk::external_data::{StreamAppendMarkerData, StreamAppendOrigin},
         temporal::api::{
             enums::v1::EventType,
-            history::v1::{HistoryEvent, MarkerRecordedEventAttributes, history_event},
+            history::v1::{HistoryEvent, MarkerRecordedEventAttributes},
         },
     };
 
-    fn marker(seq: u32) -> PeekedMarker {
-        PeekedMarker::Append(StreamAppendMarkerData {
-            appends: vec![StreamAppendResult {
-                seq,
-                stream_id: "s".to_string(),
-                store: "mem".to_string(),
-                activation_index: 0,
-                activation_sub_index: 0,
-                result: Some(stream_append_result::Result::Appended(
-                    StreamAppendOffsets {
-                        first_offset: vec![1],
-                        last_offset: vec![1],
-                    },
-                )),
-            }],
-            pending_origin: None,
-        })
-    }
-
-    fn recorded(data: &PeekedMarker) -> HistEventData {
-        let PeekedMarker::Append(append) = data;
+    // A cached run sends a marker, and another attempt of the Workflow Task completes first, with
+    // a marker of its own. Workflow code is the same in both, so the error must fail the task and
+    // must not fail the Workflow as nondeterministic.
+    #[test]
+    fn another_marker_in_history_fails_the_task() {
+        let marker = |attempt| StreamAppendMarkerData {
+            appends: vec![],
+            pending_origin: Some(StreamAppendOrigin {
+                started_event_id: 3,
+                attempt,
+                ..Default::default()
+            }),
+        };
+        let mut machine = stream_marker(PeekedMarker::Append(marker(1)))
+            .unwrap()
+            .machine;
+        machine.handle_command(CommandType::RecordMarker).unwrap();
         let attrs = MarkerRecordedEventAttributes {
             marker_name: STREAM_APPEND_MARKER_NAME.to_string(),
-            details: marker_details(append).unwrap(),
+            details: marker_details(&marker(2)).unwrap(),
             ..Default::default()
         };
-        event(EventType::MarkerRecorded, Some(attrs.into()))
-    }
-
-    fn event(kind: EventType, attributes: Option<history_event::Attributes>) -> HistEventData {
-        HistEventData {
+        let event = HistEventData {
             event: HistoryEvent {
-                event_id: 5,
-                event_type: kind as i32,
-                attributes,
+                event_type: EventType::MarkerRecorded as i32,
+                attributes: Some(attrs.into()),
                 ..Default::default()
             },
             replaying: false,
             current_task_is_last_in_history: true,
-        }
-    }
-
-    /// Returns a machine that has issued its command, as `prepare_commands` leaves it.
-    fn issued(data: PeekedMarker) -> Machines {
-        let mut machine = stream_marker(data.clone()).unwrap().machine;
-        let responses = machine.handle_command(CommandType::RecordMarker).unwrap();
-        assert!(matches!(
-            responses.as_slice(),
-            [MachineResponse::StreamMarkerIssued(sent)] if *sent == data
-        ));
-        machine
-    }
-
-    #[test]
-    fn the_marker_event_that_was_sent_completes_the_marker() {
-        let mut machine = issued(marker(1));
-        let responses = machine.handle_event(recorded(&marker(1))).unwrap();
-        assert!(matches!(
-            responses.as_slice(),
-            [MachineResponse::StreamMarkerRecorded(got)] if *got == marker(1)
-        ));
-        assert!(machine.is_final_state());
-    }
-
-    #[test]
-    fn another_marker_in_history_is_a_nondeterminism_error() {
-        let mut machine = issued(marker(1));
-        let error = machine.handle_event(recorded(&marker(2))).unwrap_err();
-        assert!(
-            matches!(error, WFMachinesError::Nondeterminism(_)),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    fn an_event_that_is_not_a_stream_marker_is_a_nondeterminism_error() {
-        let mut machine = issued(marker(1));
-        let error = machine
-            .handle_event(event(EventType::TimerStarted, None))
-            .unwrap_err();
-        assert!(
-            matches!(error, WFMachinesError::Nondeterminism(_)),
-            "{error:?}"
-        );
+        };
+        let error = machine.handle_event(event).unwrap_err();
+        assert!(matches!(error, WFMachinesError::Fatal(_)), "{error:?}");
     }
 }

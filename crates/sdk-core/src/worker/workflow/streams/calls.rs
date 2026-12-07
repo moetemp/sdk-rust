@@ -336,8 +336,8 @@ impl WorkflowStreamState {
                 .insert(seq, append.clone())
                 .is_some()
             {
-                return Err(WFMachinesError::Nondeterminism(format!(
-                    "History has a second result of Stream append {seq}"
+                return Err(WFMachinesError::Fatal(format!(
+                    "History has two results of Stream append {seq}"
                 )));
             }
         }
