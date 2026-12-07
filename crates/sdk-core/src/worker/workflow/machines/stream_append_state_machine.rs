@@ -578,3 +578,37 @@ fn request_id(run_id: &str, producer: &Producer, seq: u32) -> String {
         .collect();
     format!("{run_id}/{key}/{seq}")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_help::stream_store::MemoryStore;
+    use std::sync::Arc;
+    use temporalio_common::protos::coresdk::external_data::StreamAppendOffsets;
+    use temporalio_streams::{StreamRuntime, proto::WorkflowTaskAttempt, record::StoreLimits};
+
+    // Core evicts a run while its Store call runs, and the run that replaces it starts a call of
+    // its own for the same append. The late answer to the first call has the old call id, so it
+    // must match no call of the new run.
+    #[test]
+    fn an_answer_to_another_call_resolves_nothing() {
+        let runtime = StreamRuntime::new(Arc::new(MemoryStore::default()), StoreLimits::default());
+        let runtimes = StreamRuntimes::new([("mem".to_string(), Arc::new(runtime))]).unwrap();
+        let stream = StreamRef {
+            id: "s".to_string(),
+            store: "mem".to_string(),
+        };
+        let task = WorkflowTask {
+            workflow_task_id: 0,
+            attempt: WorkflowTaskAttempt::default(),
+        };
+        let mut append = StreamAppendMachine::executing(1, stream, vec![], Some(task), &runtimes)
+            .expect("The Worker has a runtime for the Store");
+        let call = append.start(&WorkflowProducer::default()).unwrap();
+        let appended = || stream_append_result::Result::Appended(StreamAppendOffsets::default());
+        assert!(!append.resolve(call.call_id + 1, appended(), 0));
+        assert_eq!(append.call_id(), Some(call.call_id));
+        assert!(append.resolve(call.call_id, appended(), 0));
+        assert_eq!(append.call_id(), None);
+    }
+}
