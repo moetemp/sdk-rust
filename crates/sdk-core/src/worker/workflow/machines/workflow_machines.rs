@@ -468,7 +468,8 @@ impl WorkflowMachines {
         u32::try_from(queued + self.streams.waiting_results()).unwrap_or(u32::MAX)
     }
 
-    /// Returns where a live Local Activity resolution that Core queues now goes.
+    /// Returns the activation index and position of a Local Activity resolution that Core queues
+    /// now.
     fn next_result_slot(&self) -> ResultSlot {
         ResultSlot {
             activation_index: self.activation_order.current_index(),
