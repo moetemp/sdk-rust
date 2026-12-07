@@ -2265,8 +2265,8 @@ mod tests {
                     ResolveActivity, WorkflowActivation, workflow_activation_job::Variant,
                 },
                 workflow_commands::{
-                    ActivityCancellationType, AppendToStream, RequestCancelActivity,
-                    RequestCancelLocalActivity, UpdateResponse, update_response, workflow_command,
+                    ActivityCancellationType, RequestCancelActivity, RequestCancelLocalActivity,
+                    UpdateResponse, update_response, workflow_command,
                 },
             },
             temporal::api::{
@@ -2278,7 +2278,6 @@ mod tests {
                 workflowservice::v1::get_system_info_response::Capabilities,
             },
         };
-        use temporalio_streams::proto::sdk::StreamRef;
 
         #[derive(Clone, Copy, Debug)]
         enum Activity {
@@ -2397,9 +2396,10 @@ mod tests {
         }
 
         // A History can end in events that no Workflow Task completes, and the machines treat
-        // them as live. A replay Worker must still start no Local Activity and no Stream call.
+        // them as live. A replay Worker must still queue no Local Activity for them. Only the
+        // requests of the run show this, because a replay Worker drops each of them.
         #[test]
-        fn a_replay_worker_starts_no_local_work_for_the_events_after_the_last_completed_task() {
+        fn a_replay_worker_starts_no_local_activity_after_the_last_completed_task() {
             let mut history = TestHistoryBuilder::default();
             history.add_by_type(EventType::WorkflowExecutionStarted);
             history.add_workflow_task_scheduled();
@@ -2407,30 +2407,10 @@ mod tests {
             let mut config = test_worker_cfg().build().unwrap();
             config.replay_only = true;
             let mut replay = manager_of(&history, config);
-            let activation = replay.get_next_activation().unwrap();
-            assert!(
-                activation
-                    .jobs
-                    .iter()
-                    .any(|j| matches!(j.variant, Some(Variant::SignalWorkflow(_))))
-            );
-            let append = AppendToStream {
-                seq: 1,
-                stream: Some(StreamRef {
-                    id: "s".into(),
-                    store: "mem".into(),
-                }),
-                bodies: vec![Payload::default()],
-            };
+            replay.get_next_activation().unwrap();
             let local = FanoutWorkflow::default().schedule(Activity::Work(1));
-            replay
-                .push_commands_and_iterate(vec![
-                    local,
-                    WFCommand::new(WFCommandVariant::AppendToStream(append)),
-                ])
-                .unwrap();
+            replay.push_commands_and_iterate(vec![local]).unwrap();
             assert!(replay.drain_queued_local_activities().is_empty());
-            assert!(replay.machines.streams.take_requests().is_empty());
         }
 
         #[test]

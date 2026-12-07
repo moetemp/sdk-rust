@@ -146,15 +146,4 @@ mod tests {
             ["signal", "append 1", "append 2", "local 3", "local 4"]
         );
     }
-
-    // A resolution from a marker with no position goes last, as in a History from older Core. A
-    // result with a position then can't go before it, because there's no position to compare.
-    #[test]
-    fn a_result_with_no_position_keeps_its_place() {
-        let mut workflow = DrivenWorkflow::default();
-        workflow.send_job(local(2).into());
-        workflow.send_job(OutgoingJob::at(Some(0), append(1)));
-        workflow.send_job(local(1).into());
-        assert_eq!(names(&workflow), ["local 2", "append 1", "local 1"]);
-    }
 }

@@ -169,7 +169,9 @@ async fn workflow_task_producers_survive_eviction_and_replace_only_failed_attemp
             if lose_response {
                 // The eviction comes after the Store writes append 2, and before Core has its
                 // answer.
-                store.wait_for_records("s", 2).await;
+                store
+                    .wait_until(|store| store.records("s").len() >= 2)
+                    .await;
                 core.request_workflow_eviction(&run_id);
             }
             if done {

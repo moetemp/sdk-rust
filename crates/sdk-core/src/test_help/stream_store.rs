@@ -3,7 +3,10 @@
 
 use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    time::Duration,
+};
 use temporalio_streams::{
     AnyError, AnyReason, AppendError, AppendReason, CreateError, DescribeError, ReadError,
     StreamError, StreamStore,
@@ -78,8 +81,8 @@ const WINDOW: usize = 4;
 pub struct MemoryStore {
     state: Mutex<State>,
     released: watch::Sender<u64>,
-    /// Counts the appends that the Store handled, so a test can wait for a write.
-    appended: watch::Sender<u64>,
+    /// Counts the requests and the writes of the Store, so a test can wait for one.
+    changes: watch::Sender<u64>,
 }
 
 impl MemoryStore {
@@ -136,13 +139,17 @@ impl MemoryStore {
         self.state.lock().requests.clone()
     }
 
-    /// Waits until the Stream `id` has at least `count` Records.
-    pub async fn wait_for_records(&self, id: &str, count: usize) {
-        let mut appended = self.appended.subscribe();
-        while self.records(id).len() < count {
-            // The sender lives as long as the Store, so this can't fail.
-            let _ = appended.changed().await;
-        }
+    /// Waits until `done` is true of the Store, and checks it again after each request and each
+    /// write. Panics after 30 seconds, so that a test fails and doesn't hang.
+    pub async fn wait_until(&self, mut done: impl FnMut(&Self) -> bool) {
+        let mut changes = self.changes.subscribe();
+        let wait = async {
+            while !done(self) {
+                // The sender lives as long as the Store, so this can't fail.
+                let _ = changes.changed().await;
+            }
+        };
+        (tokio::time::timeout(Duration::from_secs(30), wait).await).expect("The wait timed out");
     }
 
     /// Returns the Records of the Stream `id`, in order.
@@ -164,6 +171,7 @@ impl MemoryStore {
         let held = {
             let mut state = self.state.lock();
             state.requests.push(request);
+            self.changes.send_modify(|count| *count += 1);
             assert!(!state.panic_once.remove(&op), "test Store panic");
             state.held.contains(&op)
         };
@@ -288,7 +296,7 @@ impl StreamStore for MemoryStore {
             let arrived = Request::Append(request.clone(), request_id.clone());
             self.arrive(Op::Append, arrived).await?;
             let appended = self.state.lock().append(request, request_id);
-            self.appended.send_modify(|count| *count += 1);
+            self.changes.send_modify(|count| *count += 1);
             self.answer(Op::Append, appended)
         })
     }
