@@ -7,7 +7,7 @@ use super::{
     complete_workflow_state_machine::complete_workflow,
     continue_as_new_workflow_state_machine::continue_as_new,
     fail_workflow_state_machine::fail_workflow,
-    local_activity_state_machine::{ResultSlot, new_local_activity},
+    local_activity_state_machine::{ResolveDat, ResultSlot, new_local_activity},
     patch_state_machine::has_change,
     signal_external_state_machine::new_external_signal,
     timer_state_machine::new_timer,
@@ -39,10 +39,12 @@ use crate::{
                 child_workflow_state_machine::ChildWorkflowMachine,
                 modify_workflow_properties_state_machine::modify_workflow_properties,
                 nexus_operation_state_machine::NexusOperationMachine,
+                stream_marker_state_machine::stream_marker,
                 update_state_machine::{REJECTION_TYPE_URL, UpdateMachine},
                 upsert_search_attributes_state_machine::upsert_search_attrs_internal,
             },
             nondeterminism,
+            streams::{PeekedMarker, StreamJob, WorkflowStreamState, peeked_marker},
         },
     },
 };
@@ -193,6 +195,9 @@ pub(crate) struct WorkflowMachines {
 
     /// Contains extra local-activity related data
     local_activity_data: LocalActivityData,
+    /// The Stream calls of the run. `ManagedRun` uses them too. It sets their Workflow Task, gives
+    /// their Store calls to the Worker's Stream manager, and asks if they keep the task open.
+    pub(in crate::worker::workflow) streams: WorkflowStreamState,
     /// Counts the activations of the current Workflow Task, to place the results of markers.
     activation_order: ActivationOrder,
 
@@ -261,6 +266,11 @@ pub(super) enum MachineResponse {
     /// Set the workflow time to the provided time
     #[display("UpdateWFTime({_0:?})")]
     UpdateWFTime(Option<SystemTime>),
+
+    /// A Stream marker machine matched its marker event in History, which completes each append
+    /// with a result in the marker.
+    #[display("StreamMarkerRecorded")]
+    StreamMarkerRecorded(PeekedMarker),
 }
 
 impl<T> From<T> for MachineResponse
@@ -302,6 +312,13 @@ impl WorkflowMachines {
         if let Some(attrs) = basics.history.peek_next_wft_completed(0) {
             observed_internal_flags.add_from_complete(attrs);
         };
+        let config = &basics.worker_config;
+        let streams = WorkflowStreamState::new(
+            &config.namespace,
+            &basics.workflow_id,
+            &basics.run_id,
+            config.stream_runtimes.clone(),
+        );
         Self {
             last_history_from_server: basics.history,
             failed_wft_started_ids: BTreeSet::new(),
@@ -340,6 +357,7 @@ impl WorkflowMachines {
             message_outbox: Default::default(),
             encountered_patch_markers: Default::default(),
             local_activity_data: LocalActivityData::default(),
+            streams,
             activation_order: Default::default(),
             have_seen_terminal_event: false,
             worker_config: basics.worker_config,
@@ -427,18 +445,22 @@ impl WorkflowMachines {
                 }
                 self.local_activity_data.done_executing(seq);
             }
+            LocalResolution::Stream(resolution) => {
+                let sub_index = self.next_result_position();
+                result_important = self.streams.resolve(resolution, sub_index);
+            }
         }
         Ok(result_important)
     }
 
-    /// Returns the position of a live result that arrives now, among the Local Activity
-    /// resolutions of the next activation. Core orders them as it receives them, so the position
-    /// is the number of resolutions that already wait for that activation.
+    /// Returns the position of a live result that arrives now, among the Stream results and Local
+    /// Activity resolutions of the next activation. Core orders them as it receives them, so the
+    /// position is the number of results of both kinds that already wait for that activation.
     fn next_result_position(&self) -> u32 {
         let queued = (self.drive_me.peek_pending_jobs().iter())
             .filter(|job| job.is_local_result())
             .count();
-        u32::try_from(queued).unwrap_or(u32::MAX)
+        u32::try_from(queued + self.streams.waiting_results()).unwrap_or(u32::MAX)
     }
 
     /// Returns the activation index and position of a Local Activity resolution that Core queues
@@ -448,6 +470,17 @@ impl WorkflowMachines {
             activation_index: self.activation_order.current_index(),
             sub_index: self.next_result_position(),
         }
+    }
+
+    /// Returns a Local Activity resolution from History, with its recorded position only in a
+    /// Workflow Task that has a Stream marker. In any other task, a replay can give the results
+    /// of several activations together, and their positions would clash. So Core queues those
+    /// in the order of their markers.
+    fn replayed_resolution(&self, mut dat: ResolveDat) -> ResolveDat {
+        if !self.activation_order.has_stream_marker() {
+            dat.activation_sub_index = None;
+        }
+        dat
     }
 
     /// Drain all queued local activities that need executing or cancellation
@@ -461,9 +494,15 @@ impl WorkflowMachines {
         self.local_activity_data.outstanding_la_count()
     }
 
-    /// Returns true if the run can start a Local Activity now. A replay Worker never can. Its
-    /// History can end in a Workflow Task that never completes, which the machines treat as a
-    /// live task.
+    /// Returns the number of Local Activities and live Stream calls that hold the Workflow Task
+    /// open.
+    pub(crate) fn outstanding_local_work(&self) -> usize {
+        self.local_activity_data.outstanding_la_count() + self.streams.outstanding()
+    }
+
+    /// Returns true if the run can start a Local Activity or a Stream call now. A replay Worker
+    /// never can. Its History can end in a Workflow Task that never completes, which the machines
+    /// treat as a live task, and a replay must not write to a Store.
     fn can_execute_local_work(&self) -> bool {
         !self.replaying && !self.update_only_task && !self.worker_config.replay_only
     }
@@ -570,13 +609,35 @@ impl WorkflowMachines {
             .map(|c| c.command.clone())
     }
 
+    /// Moves the Stream results that are due into the job queue of the next activation, each at
+    /// its position among the Stream results and Local Activity resolutions. Also queues the
+    /// marker command that records the live ones.
+    fn queue_stream_results(&mut self) {
+        for StreamJob { sub_index, job } in self.streams.take_jobs(self.result_activation()) {
+            self.drive_me
+                .send_job(OutgoingJob::at(Some(sub_index), job));
+        }
+        // The Stream marker command goes before the commands that Workflow code issues in this
+        // activation, as a Local Activity marker does. A command that ends the Workflow must be
+        // the last one.
+        if let Some(data) = self.streams.take_marker().map(PeekedMarker::Append) {
+            self.add_cmd_to_wf_task(
+                stream_marker(data),
+                Default::default(),
+                CommandIdKind::CoreInternal,
+            );
+        }
+    }
+
     /// Returns the next activation that needs to be performed by the lang sdk. Things like unblock
-    /// timer, etc. This does *not* cause any advancement of the state machines, it merely drains
-    /// from the outgoing queue of activation jobs.
+    /// timer, etc. It drains the outgoing queue of activation jobs. The only state machines it
+    /// advances are the appends whose results are due. Their results enter the queue here, because
+    /// the marker of a result records the index of the activation that delivers it.
     ///
     /// The job list may be empty, in which case it is expected the caller handles what to do in a
     /// "no work" situation. Possibly, it may know about some work the machines don't, like queries.
     pub(crate) fn get_wf_activation(&mut self) -> WorkflowActivation {
+        self.queue_stream_results();
         let jobs = if self.activation_needed() {
             self.drive_me.drain_jobs()
         } else {
@@ -634,6 +695,15 @@ impl WorkflowMachines {
         }
     }
 
+    fn result_activation(&self) -> u64 {
+        let local = self
+            .local_activity_data
+            .next_resolution()
+            .and_then(|marker| marker.activation_index);
+        self.activation_order
+            .result_activation(local, self.streams.next_ready_activation())
+    }
+
     pub(crate) fn activation_needed(&self) -> bool {
         self.drive_me.peek_pending_jobs().iter().any(|job| {
             // Avoid sending activations containing only patch notifications: they exist only on
@@ -644,7 +714,7 @@ impl WorkflowMachines {
                     job.variant,
                     workflow_activation_job::Variant::NotifyHasPatch(_)
                 )
-        })
+        }) || self.streams.has_jobs(self.result_activation())
     }
 
     fn has_non_update_jobs(jobs: &[OutgoingJob]) -> bool {
@@ -722,6 +792,12 @@ impl WorkflowMachines {
             });
             if accepts_update {
                 self.update_only_task = false;
+                // The appends that waited for the Update enter their queues before the appends of
+                // this completion, so a later append to the same Stream can't reach the Store
+                // first.
+                if self.can_execute_local_work() {
+                    self.streams.start_unrecorded_operations()?;
+                }
             } else if results.iter().any(|cmd| {
                 !matches!(
                     &cmd.variant,
@@ -955,6 +1031,7 @@ impl WorkflowMachines {
         enum DelayedAction {
             LocalActivityMarker(Box<CompleteLocalActivityData>),
             ProtocolMessage(IncomingProtocolMessage),
+            StreamMarker(i64, PeekedMarker),
         }
         let mut delayed_actions = vec![];
         // Scan through to the next WFT, searching for any patch / la markers, so that we can
@@ -990,6 +1067,9 @@ impl WorkflowMachines {
                 } else {
                     return Err(fatal!("Local activity marker was unparsable: {e:?}"));
                 }
+            } else if let Some(data) = peeked_marker(e) {
+                self.activation_order.observe_stream_marker();
+                delayed_actions.push(DelayedAction::StreamMarker(e.event_id, data?));
             } else if let Some(
                 history_event::Attributes::WorkflowExecutionUpdateAcceptedEventAttributes(ref atts),
             ) = e.attributes
@@ -1026,6 +1106,9 @@ impl WorkflowMachines {
                 DelayedAction::ProtocolMessage(pm) => {
                     self.handle_protocol_message(pm)?;
                 }
+                DelayedAction::StreamMarker(event_id, data) => {
+                    self.streams.peeked(event_id, data)?;
+                }
             }
         }
         self.release_held_local_activity_resolutions_if_idle()?;
@@ -1037,6 +1120,7 @@ impl WorkflowMachines {
         // Wait until marker lookahead is applied before starting LAs without recorded results.
         // This also covers a live task whose started event was already consumed by a legacy query.
         if self.can_execute_local_work() {
+            self.streams.start_unrecorded_operations()?;
             let mut resps = vec![];
             for (k, mach) in self.all_machines.iter_mut() {
                 if let Machines::LocalActivityMachine(lam) = mach {
@@ -1174,6 +1258,9 @@ impl WorkflowMachines {
         }
 
         let event_id = event.event_id;
+        if self.streams.replayed_marker_event(event_id)? {
+            return Ok(EventHandlingOutcome::Normal);
+        }
 
         let consumed_cmd = loop {
             let maybe_machine = self.commands.front().map(|mk| self.machine(mk.machine));
@@ -1451,7 +1538,7 @@ impl WorkflowMachines {
                     // cancels the activity during an earlier one.
                     if self
                         .local_activity_data
-                        .has_held_preresolution(seq, self.activation_order.current_index())
+                        .has_held_preresolution(seq, self.result_activation())
                     {
                         continue;
                     }
@@ -1460,6 +1547,7 @@ impl WorkflowMachines {
                     // activations during replay that didn't happen during execution, just like
                     // we sometimes pre-resolve activities when first requested.
                     if let Some(preres) = self.local_activity_data.take_preresolution(seq) {
+                        let preres = self.replayed_resolution(preres);
                         if let Machines::LocalActivityMachine(lam) = self.machine_mut(smk) {
                             let more_responses = lam.try_resolve_with_dat(preres)?;
                             self.process_machine_responses(smk, more_responses)?;
@@ -1506,6 +1594,9 @@ impl WorkflowMachines {
                     if let Some(t) = t {
                         self.set_current_time(t);
                     }
+                }
+                MachineResponse::StreamMarkerRecorded(data) => {
+                    self.streams.marker_recorded(&data)?
                 }
             }
         }
@@ -1792,6 +1883,9 @@ impl WorkflowMachines {
                         annotations
                     );
                 }
+                WFCommandVariant::AppendToStream(attrs) => {
+                    self.streams.append(attrs, !self.can_execute_local_work())?;
+                }
             }
         }
         Ok(())
@@ -1832,6 +1926,7 @@ impl WorkflowMachines {
         // Wipe out any pending / executing local activity data since we're about to terminate
         // and there's nothing to be done with them.
         self.local_activity_data.indicate_terminating();
+        self.streams.stop();
     }
 
     /// Add a new command/machines for that command to the current workflow task
@@ -1918,7 +2013,10 @@ impl WorkflowMachines {
     /// recorded resolutions so the task can make progress.
     fn release_held_local_activity_resolutions_if_idle(&mut self) -> Result<()> {
         if !self.activation_needed() {
-            if self.last_history_from_server.chunking_disabled {
+            if self
+                .activation_order
+                .preserves_groups(self.last_history_from_server.chunking_disabled)
+            {
                 // Advance to the next marker's activation index without sending an empty activation.
                 // Stop there so resolutions recorded in later activations remain separate.
                 if let Some(next) = self.local_activity_data.next_resolution()
@@ -1926,9 +2024,17 @@ impl WorkflowMachines {
                         .get_machine_key(CommandID::LocalActivity(next.seq))
                         .is_ok()
                 {
-                    self.activation_order
-                        .advance_to_next_result(next.activation_index);
+                    if let Some(local) = next.activation_index {
+                        let stream = self.streams.next_ready_activation();
+                        self.activation_order
+                            .advance_to_next_result(Some(local), stream);
+                    }
                     self.apply_local_activity_peeked_resolutions(false)?;
+                }
+                // With no Local Activity result to give, Core gives the next Stream result.
+                if !self.activation_needed() {
+                    self.activation_order
+                        .advance_to_next_result(None, self.streams.next_ready_activation());
                 }
             } else {
                 self.apply_local_activity_peeked_resolutions(true)?;
@@ -1942,7 +2048,7 @@ impl WorkflowMachines {
     /// activation in this WFT. Older markers lack grouping information and retain the historical
     /// batching behavior.
     fn apply_local_activity_peeked_resolutions(&mut self, include_held: bool) -> Result<()> {
-        let activation = self.activation_order.current_index();
+        let activation = self.result_activation();
         while let Some(marker) = self.local_activity_data.next_resolution() {
             let held = marker
                 .activation_index
@@ -1958,6 +2064,9 @@ impl WorkflowMachines {
                 .local_activity_data
                 .take_preresolution(seq)
                 .expect("The next local resolution is still queued");
+            let dat = self.replayed_resolution(dat);
+            self.activation_order
+                .queue_local_result(dat.activation_index);
             if let Machines::LocalActivityMachine(lam) = self.machine_mut(mk) {
                 let responses = lam.try_resolve_with_dat(dat)?;
                 self.process_machine_responses(mk, responses)?;
@@ -2009,6 +2118,21 @@ impl MachinesWFTResponseContent<'_> {
 
     pub(crate) fn metadata_for_complete(&mut self) -> WorkflowTaskCompletedMetadata {
         self.me.get_metadata_for_wft_complete()
+    }
+
+    /// Adds the marker with no result that a completion needs while a live append is unfinished.
+    /// Call it only for a completion that goes to the server. `prepare_commands` runs after each
+    /// activation, also when the Workflow Task stays open, so it can't add this marker. It already
+    /// ran for this completion, so the command goes straight to the command queue.
+    pub(crate) fn end_stream_calls_of_task(&mut self) {
+        let Some(data) = self.me.streams.take_completion_marker() else {
+            return;
+        };
+        let marker = (self.me).add_new_command_machine(stream_marker(data), Default::default());
+        (self.me.machine_mut(marker.machine))
+            .handle_command(marker.command.command_type())
+            .expect("A new Stream marker machine takes its command");
+        self.me.commands.push_back(marker);
     }
 }
 

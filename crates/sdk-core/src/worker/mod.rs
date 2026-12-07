@@ -298,9 +298,9 @@ pub struct WorkerConfig {
     #[builder(default)]
     pub stream_runtimes: StreamRuntimes,
 
-    /// True for a replay Worker, which starts no Local Activity. The History that it replays can
-    /// end in a Workflow Task that never completes, and a replay must not run the local work of
-    /// that task.
+    /// True for a replay Worker, which starts no Local Activity and no Stream call. The History
+    /// that it replays can end in a Workflow Task that never completes, and a replay must not run
+    /// the local work of that task.
     #[builder(skip)]
     pub(crate) replay_only: bool,
 
