@@ -720,11 +720,13 @@ async fn a_recorded_result_that_workflow_code_does_not_take_is_a_nondeterminism_
     let mut opts = StartOpts::new(&store);
     opts.replay = true;
     let replay = start(t, opts);
+    // Both cases end the Workflow as the first run did, so the result that Workflow code doesn't
+    // take is the only difference from History.
     let workflow = |_: &WorkflowActivation| {
         if makes_the_append {
             vec![append(1, "a"), complete()]
         } else {
-            vec![]
+            vec![complete()]
         }
     };
     let (_, evicted) = drive_until_evicted(&replay.worker, workflow).await;
@@ -920,7 +922,14 @@ async fn the_last_command_of_a_workflow_drops_each_call_with_no_result(#[case] d
     }
     let mut opts = StartOpts::new(&store);
     opts.served = None;
-    let run = start(ending.history(Duration::from_secs(60)), opts);
+    // With the Store down, the task timeout is so short that the heartbeat of the task is due as
+    // soon as Core arms its timer.
+    let task_timeout = if down {
+        Duration::from_millis(1)
+    } else {
+        Duration::from_secs(60)
+    };
+    let run = start(ending.history(task_timeout), opts);
     let worker = &run.worker;
     let mut live = vec![];
     let last = 1 + ending.taken.len();
@@ -949,6 +958,13 @@ async fn the_last_command_of_a_workflow_drops_each_call_with_no_result(#[case] d
             for call in ending.with(Answered) {
                 store.release_stream(&call.stream);
                 wait_until(|| written(&store, call)).await;
+            }
+            if down {
+                // Core sends the running call again only after its first retry wait, which is far
+                // longer than the task timeout. So once the Store has the second request, the
+                // heartbeat is pending. The last command must still complete the task, and not
+                // fail it for the outage.
+                wait_until(|| store.requests().len() >= 2).await;
             }
         }
         worker
