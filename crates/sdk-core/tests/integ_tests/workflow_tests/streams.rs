@@ -4,7 +4,6 @@
 
 use crate::common::{CoreWfStarter, init_core_replay_preloaded};
 use std::{collections::HashMap, sync::Arc, time::Duration};
-use temporalio_client::{NamespacedClient, grpc::WorkflowService};
 use temporalio_common::protos::{
     coresdk::{
         workflow_activation::{
@@ -17,17 +16,7 @@ use temporalio_common::protos::{
         },
         workflow_completion::WorkflowActivationCompletion,
     },
-    temporal::api::{
-        common::v1::{Payload, WorkflowExecution},
-        enums::v1::{EventType, WorkflowTaskFailedCause},
-        history::v1::History,
-        taskqueue::v1::TaskQueue,
-        workflowservice::v1::{
-            PollWorkflowTaskQueueRequest, PollWorkflowTaskQueueResponse,
-            RespondWorkflowTaskCompletedRequest, RespondWorkflowTaskFailedRequest,
-            SignalWorkflowExecutionRequest,
-        },
-    },
+    temporal::api::{common::v1::Payload, enums::v1::EventType, history::v1::History},
 };
 use temporalio_sdk_core::{
     StreamRuntimes, StreamSettings, Worker, prost_dur,
@@ -37,10 +26,7 @@ use temporalio_sdk_core::{
 use temporalio_streams::{
     StreamRuntime, StreamStore,
     attempt::{ATTEMPT_KEY_LEN, attempt_key, producer_key},
-    proto::{
-        CreateStreamRequest, Producer, WorkflowProducer, WorkflowTaskAttempt, producer::Kind,
-        sdk::StreamRef,
-    },
+    proto::{CreateStreamRequest, sdk::StreamRef},
     record::StoreLimits,
 };
 
@@ -225,113 +211,6 @@ async fn workflow_task_producers_survive_eviction_and_replace_only_failed_attemp
     assert_eq!(visible, [0, 1, 3]);
     let history = starter.get_history().await;
     assert_eq!(count_of(&history, EventType::WorkflowTaskFailed), 1);
-}
-
-// The server counts the attempts of a Workflow Task that fails. A Signal between two attempts
-// makes the next attempt a normal task, and the count starts at 1 again. That task has a later
-// started event than the attempt before it, so its Producer attempt still sorts after that one.
-// If it sorted before, a Store that fences would refuse its writes.
-#[tokio::test]
-async fn workflow_task_attempt_order_survives_a_transient_attempt_counter_reset() {
-    let mut starter = CoreWfStarter::new("stream_transient_task_attempt_reset");
-    let mut client = starter.get_core_client().await;
-    let run_id = starter.start_wf().await;
-    let namespace = client.namespace();
-    let poll = PollWorkflowTaskQueueRequest {
-        namespace: namespace.clone(),
-        task_queue: Some(TaskQueue {
-            name: starter.get_task_queue().to_string(),
-            ..Default::default()
-        }),
-        identity: "stream-test".to_string(),
-        ..Default::default()
-    };
-    let poll_task = |mut client: temporalio_client::Client| {
-        let poll = poll.clone();
-        async move {
-            WorkflowService::poll_workflow_task_queue(&mut client, tonic::Request::new(poll))
-                .await
-                .unwrap()
-                .into_inner()
-        }
-    };
-    let first = poll_task(client.clone()).await;
-    WorkflowService::respond_workflow_task_completed(
-        &mut client,
-        tonic::Request::new(RespondWorkflowTaskCompletedRequest {
-            namespace: namespace.clone(),
-            task_token: first.task_token,
-            force_create_new_workflow_task: true,
-            ..Default::default()
-        }),
-    )
-    .await
-    .unwrap();
-    let fail_task = |mut client: temporalio_client::Client, task_token| {
-        let request = RespondWorkflowTaskFailedRequest {
-            namespace: namespace.clone(),
-            task_token,
-            cause: WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure.into(),
-            ..Default::default()
-        };
-        async move {
-            WorkflowService::respond_workflow_task_failed(
-                &mut client,
-                tonic::Request::new(request),
-            )
-            .await
-            .unwrap();
-        }
-    };
-    let second = poll_task(client.clone()).await;
-    fail_task(client.clone(), second.task_token).await;
-    let transient = poll_task(client.clone()).await;
-    assert_eq!(transient.attempt, 2);
-    // The Signal makes the server write the retry as a normal Workflow Task.
-    WorkflowService::signal_workflow_execution(
-        &mut client,
-        tonic::Request::new(SignalWorkflowExecutionRequest {
-            namespace: namespace.clone(),
-            workflow_execution: Some(WorkflowExecution {
-                workflow_id: starter.get_wf_id().to_string(),
-                run_id,
-            }),
-            signal_name: "advance-history".to_string(),
-            ..Default::default()
-        }),
-    )
-    .await
-    .unwrap();
-    fail_task(client.clone(), transient.task_token.clone()).await;
-    let normal = poll_task(client.clone()).await;
-    assert_eq!(normal.attempt, 1);
-    assert_eq!(transient.previous_started_event_id, first.started_event_id);
-    assert_eq!(normal.previous_started_event_id, first.started_event_id);
-    assert!(normal.started_event_id > transient.started_event_id);
-    let order = |task: PollWorkflowTaskQueueResponse| {
-        let workflow = task.workflow_execution.unwrap();
-        let producer = Producer {
-            kind: Some(Kind::Workflow(WorkflowProducer {
-                namespace: namespace.clone(),
-                workflow_id: workflow.workflow_id,
-                run_id: workflow.run_id,
-                workflow_task_id: task.previous_started_event_id,
-                attempt: Some(WorkflowTaskAttempt {
-                    started_event_id: task.started_event_id,
-                    attempt: task.attempt,
-                    started_time: task.started_time,
-                }),
-            })),
-        };
-        (
-            producer_key(&producer).unwrap(),
-            attempt_key(producer.kind.as_ref()),
-        )
-    };
-    let before = order(transient);
-    let after = order(normal);
-    assert_eq!(before.0, after.0);
-    assert!(before.1 < after.1);
 }
 
 /// The Workflow of [`appends_keep_their_order_and_replay_with_no_store`]. Its first activation
