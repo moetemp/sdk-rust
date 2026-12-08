@@ -2,14 +2,14 @@
 //! responses to exercise Core against a slow or broken Store.
 
 use futures_util::future::BoxFuture;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     time::Duration,
 };
 use temporalio_streams::{
     AnyError, AnyReason, AppendError, AppendReason, CreateError, DescribeError, ReadError,
-    StreamError, StreamStore,
+    ReadReason, StreamError, StreamStore,
     attempt::{ATTEMPT_KEY_LEN, attempt_key, producer_key},
     proto::{
         AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest, CreateStreamResponse,
@@ -24,6 +24,7 @@ use tokio::sync::watch;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Op {
     Append,
+    Read,
 }
 
 /// A call received by the Store, so tests can check what Core sent.
@@ -31,6 +32,7 @@ pub enum Op {
 pub enum Request {
     /// An append and its request id.
     Append(AppendRecordsRequest, String),
+    Read(ReadRecordsRequest),
 }
 
 /// A written batch. A resend with the same attempt key and request id gets these offsets back
@@ -61,10 +63,20 @@ struct State {
     streams: HashMap<String, Stream>,
     requests: Vec<Request>,
     held: HashSet<Op>,
+    /// How many more held calls of each kind may proceed.
+    passes: HashMap<Op, usize>,
     panic_once: HashSet<Op>,
     held_streams: HashSet<String>,
     failures: HashMap<Op, (AnyError, usize)>,
     lost_answers: HashMap<Op, usize>,
+    /// Whether arriving reads wait at the gate.
+    gating: bool,
+    /// The reads waiting at the gate, by their index in `requests`.
+    gated: HashSet<usize>,
+    /// How many reads have passed the gate.
+    let_go: usize,
+    /// Whether reads block their thread until [`MemoryStore::unblock`].
+    blocking: bool,
 }
 
 /// How many recent batches per Producer and Stream are kept for resend detection. A resend of an
@@ -74,12 +86,14 @@ const WINDOW: usize = 4;
 /// In-memory Store that detects resends and fences. On each Stream, a resend of one of a
 /// Producer's last `WINDOW` batches gets that batch's offsets back, even from an earlier attempt.
 /// Any other write from an earlier attempt, after a later attempt has written, is FENCED.
+/// A read with no Record to return waits up to its `wait` for one.
 #[derive(Default)]
 pub struct MemoryStore {
     state: Mutex<State>,
     released: watch::Sender<u64>,
     /// Bumped on every request and write, so [`Self::wait_until`] knows when to recheck.
     changes: watch::Sender<u64>,
+    unblocked: Condvar,
 }
 
 impl MemoryStore {
@@ -88,9 +102,19 @@ impl MemoryStore {
         self.state.lock().held.insert(op);
     }
 
+    /// Lets `count` held calls of `op` proceed while the hold lasts. A call dropped while waiting
+    /// doesn't use one up.
+    pub fn pass(&self, op: Op, count: usize) {
+        *self.state.lock().passes.entry(op).or_default() += count;
+        self.released.send_modify(|count| *count += 1);
+    }
+
     /// Releases all held calls and stops holding new ones.
     pub fn release(&self) {
-        self.state.lock().held.clear();
+        let mut state = self.state.lock();
+        state.held.clear();
+        state.passes.clear();
+        drop(state);
         self.released.send_modify(|count| *count += 1);
     }
 
@@ -130,6 +154,34 @@ impl MemoryStore {
         self.state.lock().lost_answers.insert(op, times);
     }
 
+    /// While `on`, makes each arriving read wait for [`Self::let_go`], so a test can decide the
+    /// order in which reads of one Stream finish.
+    pub fn gate_reads(&self, on: bool) {
+        self.state.lock().gating = on;
+    }
+
+    /// Lets the reads at indexes `reads` of [`Self::requests`] pass the gate.
+    pub fn let_go(&self, reads: std::ops::Range<usize>) {
+        self.state.lock().gated.retain(|at| !reads.contains(at));
+        self.released.send_modify(|count| *count += 1);
+    }
+
+    /// Makes each read block its thread until [`Self::unblock`], as a Store with a blocking client
+    /// does.
+    pub fn block_reads(&self) {
+        self.state.lock().blocking = true;
+    }
+
+    pub fn unblock(&self) {
+        self.state.lock().blocking = false;
+        self.unblocked.notify_all();
+    }
+
+    /// Returns the number of reads that have passed the gate.
+    pub fn reads_let_go(&self) -> usize {
+        self.state.lock().let_go
+    }
+
     /// All calls received, oldest first.
     pub fn requests(&self) -> Vec<Request> {
         self.state.lock().requests.clone()
@@ -160,21 +212,62 @@ impl MemoryStore {
             .unwrap_or_default()
     }
 
+    /// Removes the Stream `id`, as Retention would, so a replay finds its Records gone.
+    pub fn forget(&self, id: &str) {
+        self.state.lock().streams.remove(id);
+    }
+
+    /// Returns the reads the Store has received.
+    pub fn reads(&self) -> Vec<ReadRecordsRequest> {
+        self.requests()
+            .into_iter()
+            .filter_map(|request| match request {
+                Request::Read(read) => Some(read),
+                Request::Append(..) => None,
+            })
+            .collect()
+    }
+
     /// Records the call, then applies any fault set by `panic_once`, `hold`, `hold_stream` or
     /// `fail`.
     async fn arrive(&self, op: Op, request: Request) -> Result<(), AnyError> {
-        let Request::Append(append, _) = &request;
-        let id = append.stream_id.clone();
+        let id = match &request {
+            Request::Append(append, _) => append.stream_id.clone(),
+            Request::Read(read) => read.stream_id.clone(),
+        };
         let mut released = self.released.subscribe();
-        let held = {
+        let (held, gated) = {
             let mut state = self.state.lock();
             state.requests.push(request);
             self.changes.send_modify(|count| *count += 1);
             assert!(!state.panic_once.remove(&op), "test Store panic");
-            state.held.contains(&op)
+            let at = state.requests.len() - 1;
+            let gated = (state.gating && op == Op::Read).then_some(at);
+            state.gated.extend(gated);
+            (state.held.contains(&op), gated)
         };
         if held {
-            let _ = released.changed().await;
+            loop {
+                {
+                    let mut state = self.state.lock();
+                    if !state.held.contains(&op) {
+                        break;
+                    }
+                    let passes = state.passes.entry(op).or_default();
+                    if *passes > 0 {
+                        *passes -= 1;
+                        break;
+                    }
+                }
+                let _ = released.changed().await;
+            }
+        }
+        if let Some(at) = gated {
+            while self.state.lock().gated.contains(&at) {
+                let _ = released.changed().await;
+            }
+            self.state.lock().let_go += 1;
+            self.changes.send_modify(|count| *count += 1);
         }
         while self.state.lock().held_streams.contains(&id) {
             let _ = released.changed().await;
@@ -302,11 +395,48 @@ impl StreamStore for MemoryStore {
         })
     }
 
-    fn read_records<'a>(
-        &'a self,
-        _: &'a ReadRecordsRequest,
-    ) -> BoxFuture<'a, Result<ReadRecordsResponse, ReadError>> {
-        unimplemented!("No test reads this Store")
+    fn read_records(
+        &self,
+        request: ReadRecordsRequest,
+    ) -> BoxFuture<'_, Result<ReadRecordsResponse, ReadError>> {
+        Box::pin(async move {
+            self.arrive(Op::Read, Request::Read(request.clone()))
+                .await?;
+            {
+                let mut state = self.state.lock();
+                while state.blocking {
+                    self.unblocked.wait(&mut state);
+                }
+            }
+            let wait = request
+                .wait
+                .map_or(Duration::ZERO, |wait| wait.try_into().unwrap());
+            let until = tokio::time::Instant::now() + wait;
+            let mut changes = self.changes.subscribe();
+            loop {
+                let page = {
+                    let state = self.state.lock();
+                    let stream = state.streams.get(&request.stream_id);
+                    let reason = ReadReason::NotFound;
+                    let stream = stream.ok_or_else(|| ReadError::operation(reason, NOT_CREATED))?;
+                    let records: Vec<StreamRecord> = stream
+                        .records
+                        .iter()
+                        .filter(|record| record.offset > request.after_offset)
+                        .take(request.max_records.max(1) as usize)
+                        .cloned()
+                        .collect();
+                    ReadRecordsResponse { records }
+                };
+                if !page.records.is_empty() {
+                    return Ok(page);
+                }
+                let changed = tokio::time::timeout_at(until, changes.changed()).await;
+                if changed.is_err() {
+                    return Ok(page);
+                }
+            }
+        })
     }
 
     fn describe_stream<'a>(

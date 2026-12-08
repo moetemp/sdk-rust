@@ -4,23 +4,25 @@
 //! them, each with the activation's index. For example, if Workflow code receives the results of
 //! appends 1 and 2 in one activation and of append 3 in the next, the completion has two markers:
 //! one for 1 and 2, and one for 3. Replay then delivers 1 and 2 together and 3 after them, as the
-//! first run did. A burst of results adds one event to History, not one per append.
+//! first run did. A burst of results adds one event to History, not one per append. A
+//! `core_stream_read` marker records the read results of an activation the same way.
 //!
-//! A marker with no results is also recorded when a Workflow Task completes while an append is
-//! still waiting for its result. See `WorkflowStreamState::take_completion_marker` for when and
-//! why.
+//! A marker with no results is also recorded when a Workflow Task completes while an append or a
+//! read is still waiting for its result. See `WorkflowStreamState::take_completion_marker` for
+//! when and why.
 //!
 //! # Why a second machine
 //!
 //! Each command sent to the server has one machine, which receives the History event that answers
-//! it. An append sends no command, and one marker holds the results of several appends, or none,
-//! so no append machine can own the marker command. This machine owns it: it checks that History
-//! has the marker it sent and passes the marker event to each append the marker holds.
+//! it. An append or a read sends no command, and one marker holds the results of several calls,
+//! or none, so no call can own the marker command. This machine owns it: it checks that History
+//! has the marker it sent and passes the marker event to each append the marker holds. Reads need
+//! no marker event, because a read is done once Workflow code has its result.
 //!
 //! A Local Activity needs no second machine, because each one has its own marker.
 //!
 //! A replay doesn't send any marker command, so it doesn't create any marker machine. Lookahead
-//! finds the marker and gives its results to the appends, and Core matches the marker event by its
+//! finds the marker and gives its results to the calls, and Core matches the marker event by its
 //! event id. So a replay doesn't check where a marker sits among the command events.
 
 use super::{
@@ -32,7 +34,7 @@ use crate::worker::workflow::{
     streams::{PeekedMarker, marker_details, peeked_marker},
 };
 use temporalio_common::protos::{
-    constants::STREAM_APPEND_MARKER_NAME,
+    constants::{STREAM_APPEND_MARKER_NAME, STREAM_READ_MARKER_NAME},
     temporal::api::{command::v1::RecordMarkerCommandAttributes, enums::v1::CommandType},
 };
 
@@ -51,6 +53,7 @@ fsm! {
 pub(super) fn stream_marker(data: PeekedMarker) -> NewMachineWithCommand {
     let (name, details) = match &data {
         PeekedMarker::Append(append) => (STREAM_APPEND_MARKER_NAME, marker_details(append)),
+        PeekedMarker::Read(read) => (STREAM_READ_MARKER_NAME, marker_details(read)),
     };
     let attrs = RecordMarkerCommandAttributes {
         marker_name: name.to_owned(),
@@ -65,7 +68,7 @@ pub(super) fn stream_marker(data: PeekedMarker) -> NewMachineWithCommand {
 
 #[derive(Debug, derive_more::Display)]
 pub(super) enum StreamMarkerCommand {
-    /// History has the marker, so its appends are done.
+    /// History has the marker, so its calls are done.
     #[display("Recorded")]
     Recorded(PeekedMarker),
 }

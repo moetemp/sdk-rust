@@ -45,8 +45,8 @@ use crate::{
             },
             nondeterminism,
             streams::{
-                PeekedMarker, StreamJob, StreamRequest, TaskState, WorkflowStreamState,
-                peeked_marker,
+                PeekedMarker, READ_WAIT_SHARE, ReplayReads, StreamJob, StreamRequest,
+                StreamSettings, TaskState, WorkflowStreamState, peeked_marker,
             },
         },
     },
@@ -77,7 +77,7 @@ use temporalio_common::{
         temporal::api::{
             command::v1::{Command as ProtoCommand, command::Attributes as ProtoCmdAttrs},
             common::v1::SearchAttributes,
-            enums::v1::EventType,
+            enums::v1::{CommandType, EventType},
             history::v1::{HistoryEvent, history_event},
             protocol::v1::{Message as ProtocolMessage, message::SequencingId},
             sdk::v1::WorkflowTaskCompletedMetadata,
@@ -430,14 +430,29 @@ impl WorkflowMachines {
         Ok(())
     }
 
-    pub(crate) fn new_history_from_server(&mut self, mut update: HistoryUpdate) -> Result<()> {
+    pub(crate) fn new_history_from_server(&mut self, update: HistoryUpdate) -> Result<()> {
         self.note_wft_events(update.get_events());
+        self.install_history(update);
+        self.apply_next_wft_from_history()?;
+        Ok(())
+    }
+
+    pub(crate) fn add_history_page(&mut self, mut page: HistoryUpdate) {
+        self.note_wft_events(page.get_events());
+        page.prepend_unapplied(&mut self.last_history_from_server);
+        self.install_history(page);
+    }
+
+    fn install_history(&mut self, mut update: HistoryUpdate) {
         update.chunking_disabled |= self.last_history_from_server.chunking_disabled;
         self.last_history_from_server = update;
         self.replaying = self.preparing_legacy_query
             || self.last_history_from_server.previous_wft_started_id > 0;
-        self.apply_next_wft_from_history()?;
-        Ok(())
+    }
+
+    /// Adds the Records replay read for the next read markers.
+    pub(crate) fn add_stream_reads(&mut self, reads: ReplayReads) {
+        reads.add_to(&mut self.last_history_from_server);
     }
 
     /// Let this workflow know that something we've been waiting locally on has resolved, like a
@@ -483,7 +498,7 @@ impl WorkflowMachines {
             }
             LocalResolution::Stream(resolution) => {
                 let sub_index = self.next_result_position();
-                result_important = self.streams.resolve(resolution, sub_index);
+                result_important = self.streams.resolve(resolution, sub_index)?;
             }
         }
         Ok(result_important)
@@ -533,14 +548,28 @@ impl WorkflowMachines {
 
     /// Local Activities and live Stream calls that keep the Workflow Task open.
     pub(crate) fn outstanding_local_work(&self) -> usize {
-        self.outstanding_local_activity_count() + self.outstanding_stream_call_count()
+        self.outstanding_local_activity_count()
+            + self.streams.outstanding(self.has_work_for_server())
+    }
+
+    /// Whether a live Stream result is waiting for an activation, or a read needs the next
+    /// Workflow Task.
+    pub(crate) fn stream_results_await_next_task(&self) -> bool {
+        self.streams.waiting_results() > 0 || self.streams.reads_need_next_task()
     }
 
     pub(crate) fn outstanding_stream_call_count(&self) -> usize {
-        self.streams.outstanding()
+        self.streams.outstanding(false)
     }
 
-    pub(crate) fn drain_store_requests(&mut self) -> Vec<StreamRequest> {
+    /// `time_left` is the read time left, which caps the wait of each read about to start.
+    pub(crate) fn drain_store_stops(&mut self) -> Vec<StreamRequest> {
+        self.streams.take_stop_requests()
+    }
+
+    pub(crate) fn drain_store_requests(&mut self, time_left: Duration) -> Vec<StreamRequest> {
+        self.streams
+            .limit_read_waits(time_left.mul_f32(READ_WAIT_SHARE));
         self.streams.take_requests()
     }
 
@@ -556,6 +585,63 @@ impl WorkflowMachines {
     /// treat as a live task, and a replay must not write to a Store.
     fn can_execute_local_work(&self) -> bool {
         !self.replaying && !self.update_only_task && !self.worker_config.replay_only
+    }
+
+    /// Closes the open Workflow Task to reads at its heartbeat (see [`TaskState::Completing`]).
+    pub(in crate::worker::workflow) fn complete_stream_task(&mut self) {
+        self.streams.complete_task();
+    }
+
+    /// Prepares the live reads for a completion, unless local work holds the Workflow Task open
+    /// (see [`WorkflowStreamState::check_open_reads`]).
+    pub(in crate::worker::workflow) fn prepare_stream_read_checks(&mut self) -> Result<()> {
+        let hold = self.has_work_for_server();
+        self.streams.hold_check_pages(hold);
+        if self.outstanding_local_work() == 0 {
+            self.streams.check_open_reads()?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::worker::workflow) fn has_running_stream_read(&self) -> bool {
+        self.streams.read_runs()
+    }
+
+    /// Ends the read time of the Workflow Task. [`Self::cut_stream_reads`] then ends the reads
+    /// whose wait it stopped.
+    pub(in crate::worker::workflow) fn end_stream_read_wait(&mut self) -> Result<()> {
+        if self.can_execute_local_work() {
+            self.streams.read_limit()?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::worker::workflow) fn cut_stream_reads(&mut self) {
+        if self.can_execute_local_work() {
+            let sub_index = self.next_result_position();
+            self.streams.cut_reads(sub_index);
+        }
+    }
+
+    pub(in crate::worker::workflow) fn check_stream_read_outage(&self) -> Result<()> {
+        self.streams.check_read_outage()
+    }
+
+    pub(in crate::worker::workflow) fn live_stream_settings(&self) -> Option<StreamSettings> {
+        self.can_execute_local_work()
+            .then(|| self.streams.settings())
+    }
+
+    /// Whether the Workflow Task has a command or a message for the server. A marker command
+    /// doesn't count, because the server only records it.
+    fn has_work_for_server(&self) -> bool {
+        let has_command = self.commands.iter().any(|c| {
+            c.is_reportable(&self.all_machines)
+                && c.command
+                    .as_ref()
+                    .is_some_and(|command| command.command_type() != CommandType::RecordMarker)
+        });
+        has_command || !self.message_outbox.is_empty()
     }
 
     /// Returns start info for the workflow if it has started
@@ -680,10 +766,12 @@ impl WorkflowMachines {
             self.drive_me
                 .send_job(OutgoingJob::at(Some(sub_index), job));
         }
-        // Like a Local Activity marker, the Stream marker command goes before the commands
+        // Like a Local Activity marker, the Stream marker commands go before the commands
         // Workflow code issues in this activation, because a command that ends the Workflow must
         // be the last one.
-        if let Some(data) = self.streams.take_marker().map(PeekedMarker::Append) {
+        let appends = self.streams.take_marker().map(PeekedMarker::Append);
+        let reads = self.streams.take_read_marker().map(PeekedMarker::Read);
+        for data in appends.into_iter().chain(reads) {
             self.add_cmd_to_wf_task(
                 stream_marker(data),
                 Default::default(),
@@ -1158,7 +1246,9 @@ impl WorkflowMachines {
                     self.handle_protocol_message(pm)?;
                 }
                 DelayedAction::StreamMarker(event_id, data) => {
-                    self.streams.peeked(event_id, data)?;
+                    let update = &mut self.last_history_from_server;
+                    let records = ReplayReads::take_from(update, event_id);
+                    self.streams.peeked(event_id, data, records)?;
                 }
             }
         }
@@ -1933,6 +2023,9 @@ impl WorkflowMachines {
                 WFCommandVariant::AppendToStream(attrs) => {
                     self.streams.append(attrs, !self.can_execute_local_work())?;
                 }
+                WFCommandVariant::ReadStream(attrs) => {
+                    self.streams.read(attrs, !self.can_execute_local_work())?;
+                }
             }
         }
         Ok(())
@@ -2166,10 +2259,23 @@ impl WFTResponsePreview<'_> {
             })
     }
 
-    pub(crate) fn commit(self) -> CommittedWFTResponse {
+    /// `forced` is set if the completion asks the server for a new Workflow Task. Without one, each
+    /// live read with no result for the next task stops until that task opens.
+    pub(crate) fn commit(self, forced: bool) -> CommittedWFTResponse {
+        let live = self.me.can_execute_local_work();
+        if live && !forced {
+            self.me.streams.stop_idle_reads();
+        }
+        let has_command_event =
+            self.me.has_reportable_commands() || !self.me.message_outbox.is_empty();
+        let chunking_disabled = self.me.last_history_from_server.chunking_disabled;
         // `prepare_commands` runs after every activation, even when the task stays open. Only a
         // completion that will be sent to the server needs this marker.
-        if let Some(data) = self.me.streams.take_completion_marker() {
+        if let Some(data) = self.me.streams.take_completion_marker(
+            forced && live,
+            has_command_event,
+            chunking_disabled,
+        ) {
             let marker = self
                 .me
                 .add_new_command_machine(stream_marker(data), Default::default());

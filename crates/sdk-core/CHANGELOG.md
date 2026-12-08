@@ -50,6 +50,16 @@ relevant information.
   clones whatever it keeps past the call. `StreamRuntime` takes the same Store requests by
   reference, with the Stream id in place of the SDK request's Stream ref, and `create_stream`
   returns the Store's response.
+* [lang-internal] Core runs `ReadStream` commands and delivers each Store page in a
+  `ResolveStreamRead` job. `StreamSettings::read_time` bounds how long reads hold a Workflow Task
+  open. A `core_stream_read` marker records each page's offset, Record count and digest, and replay
+  reads the Records from the Store again, failing with `StreamReplayError` if they changed or are
+  gone. Adding the new `WorkflowErrorType::StreamReplay` to `workflow_failure_errors` fails the
+  Workflow instead of the Workflow Task in that case.
+
+### Fixed
+* Query answers are no longer lost when the completion that carries them waits for the next
+  History page.
 
 ## [0.13.0] - 2026-12-07
 
