@@ -2,6 +2,8 @@
 //! the Workflow Task attempts, so these tests check Producer attempts and replay against what it
 //! actually records.
 
+mod reads;
+
 use crate::common::{CoreWfStarter, init_core_replay_preloaded};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use temporalio_common::protos::{
