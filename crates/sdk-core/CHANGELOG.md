@@ -47,6 +47,13 @@ relevant information.
   reads the Records from the Store again, failing with `StreamReplayError` if they changed or are
   gone. Adding the new `WorkflowErrorType::StreamReplay` to `workflow_failure_errors` fails the
   Workflow instead of the Workflow Task in that case.
+* New Stream metrics count each try of a Store call, labeled by `stream_store`, and label failures
+  by `failure_reason`: `stream_append_total`, `stream_append_execution_failed` and
+  `stream_append_execution_latency` for appends, and `stream_read_total`,
+  `stream_read_execution_failed` and `stream_read_records` for live reads, which aren't timed
+  because a read can wait for a Record. Replay reads from the Store have their own
+  `stream_replay_read_total`, `stream_replay_read_execution_failed`, `stream_replay_read_records`
+  and `stream_replay_read_execution_latency`, so live counters exclude replay.
 
 ### Fixed
 * Query answers are no longer lost when the completion that carries them waits for the next

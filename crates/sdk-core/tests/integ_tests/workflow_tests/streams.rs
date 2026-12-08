@@ -2,7 +2,7 @@
 //! the Workflow Task attempts, so these tests check Producer attempts and replay against what it
 //! actually records.
 
-mod reads;
+pub(crate) mod reads;
 
 use crate::common::{CoreWfStarter, init_core_replay_preloaded};
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -32,9 +32,9 @@ use temporalio_streams::{
     record::StoreLimits,
 };
 
-const STORE: &str = "mem";
+pub(crate) const STORE: &str = "mem";
 
-fn stream() -> StreamRef {
+pub(crate) fn stream() -> StreamRef {
     StreamRef {
         id: "s".to_string(),
         store: STORE.to_string(),
@@ -42,7 +42,7 @@ fn stream() -> StreamRef {
 }
 
 /// Returns a Store holding an empty Stream `s`, and Worker runtimes backed by it.
-async fn store() -> (Arc<MemoryStore>, StreamRuntimes) {
+pub(crate) async fn store() -> (Arc<MemoryStore>, StreamRuntimes) {
     let store = Arc::new(MemoryStore::default());
     let create = CreateStreamRequest {
         stream_id: "s".to_string(),
