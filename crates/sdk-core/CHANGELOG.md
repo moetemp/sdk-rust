@@ -41,6 +41,11 @@ relevant information.
   records their results in `core_stream_append` markers, so replay makes no Store call. Lang must
   handle the new `ResolveStreamAppend` activation job. A Store outage that lasts until the Workflow
   Task heartbeat fails the task with a message that starts with `StreamStoreUnavailable:`.
+### Changed
+* [lang-internal] `StreamStore` methods borrow their request and request id, so a bridge's Store
+  clones whatever it keeps past the call. `StreamRuntime` takes the same Store requests by
+  reference, with the Stream id in place of the SDK request's Stream ref, and `create_stream`
+  returns the Store's response.
 
 ## [0.13.0] - 2026-12-07
 
