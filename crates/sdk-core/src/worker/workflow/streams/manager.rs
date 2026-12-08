@@ -371,8 +371,7 @@ async fn read_page(
         // The Store can take the whole wait to answer, so the try's deadline includes it.
         let deadline = settings.try_deadline.saturating_add(wait);
         let asked = Instant::now();
-        let sent = request.clone();
-        let read = runtime.read_records_with_more(&sent);
+        let read = runtime.read_records_with_more(&request);
         let answer = match tokio::time::timeout(deadline, read).await {
             Ok(Err(error)) if !is_outage(&error) => {
                 *last_try.lock() = None;

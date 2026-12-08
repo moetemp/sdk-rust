@@ -397,19 +397,18 @@ impl ReplayReader {
         let recorded = usize::try_from(entry.record_bytes).unwrap_or(usize::MAX);
         let mut records: Vec<StreamRecord> = vec![];
         let mut bytes = 0_usize;
-        let mut cursor = entry.after_offset.clone();
+        let mut request = ReadRecordsRequest {
+            stream_id: stream.id.clone(),
+            after_offset: entry.after_offset.clone(),
+            ..Default::default()
+        };
         let mut waits = retry_waits(&settings);
         while (records.len() as u64) < count {
             let left = count - records.len() as u64;
-            let request = ReadRecordsRequest {
-                stream_id: stream.id.clone(),
-                after_offset: cursor.clone(),
-                max_records: i32::try_from(left).unwrap_or(i32::MAX),
-                // Past the recorded bytes the hint is 0, which means no cap, so a replay whose Records
-                // grew reads the rest in pages of the Store's size.
-                max_bytes: i64::try_from(recorded.saturating_sub(bytes)).unwrap_or(i64::MAX),
-                ..Default::default()
-            };
+            request.max_records = i32::try_from(left).unwrap_or(i32::MAX);
+            // Past the recorded bytes the hint is 0, which means no cap, so a replay whose Records
+            // grew reads the rest in pages of the Store's size.
+            request.max_bytes = i64::try_from(recorded.saturating_sub(bytes)).unwrap_or(i64::MAX);
             let read = runtime.read_records(&request);
             let read = tokio::time::timeout(settings.try_deadline, read);
             // Once the deadline passes, no try starts, and one in flight stops.
@@ -439,7 +438,7 @@ impl ReplayReader {
                             "its Records exceed the Workflow read byte limit".to_string(),
                         ));
                     }
-                    cursor.clone_from(&last.offset);
+                    request.after_offset.clone_from(&last.offset);
                     records.extend(page.records);
                     continue;
                 }
