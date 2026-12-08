@@ -239,11 +239,7 @@ impl Drop for StreamManager {
 async fn run(runtime: &StreamRuntime, op: Op, settings: StreamSettings, note: &Note) -> Outcome {
     match op {
         Op::Append(request, request_id) => {
-            let send = || {
-                let request = request.clone();
-                let request_id = &request_id;
-                async move { runtime.append_records(&request, request_id).await }
-            };
+            let send = || runtime.append_records(&request, &request_id);
             let answer = tries(settings, note, send).await;
             Outcome::Append(match answer {
                 Ok(appended) => stream_append_result::Result::Appended(StreamAppendOffsets {
