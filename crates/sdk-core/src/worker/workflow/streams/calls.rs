@@ -115,8 +115,7 @@ use temporalio_streams::{
     AnyReason, ReadError,
     ids::{validate_offset, validate_stream_id},
     proto::{
-        StreamErrorReason, StreamRecord, WorkflowProducer,
-        sdk::{ReadRecordsRequest, StreamRef},
+        ReadRecordsRequest, StreamErrorReason, StreamRecord, WorkflowProducer, sdk::StreamRef,
     },
 };
 
@@ -526,7 +525,7 @@ impl WorkflowStreamState {
             max => max,
         };
         let request = ReadRecordsRequest {
-            stream_ref: Some(stream.clone()),
+            stream_id: stream.id.clone(),
             after_offset,
             max_records: match max_records {
                 0 => DEFAULT_PAGE_RECORDS,
@@ -1223,6 +1222,7 @@ impl WorkflowStreamState {
             seq,
             store: read.stream.store.clone(),
             op: Op::Read(ReadCall {
+                stream: read.stream.clone(),
                 request: read.request.clone(),
                 wait: read.sent_wait,
                 check,
@@ -1516,12 +1516,12 @@ mod tests {
                     seq,
                     op: Op::Append(append, _),
                     ..
-                }) => format!("append {seq} of {}", append.stream_ref.unwrap().id),
+                }) => format!("append {seq} of {}", append.stream_id),
                 Request::Run(Call {
                     seq,
                     op: Op::Read(read),
                     ..
-                }) => format!("read {seq} of {}", read.request.stream_ref.unwrap().id),
+                }) => format!("read {seq} of {}", read.request.stream_id),
                 Request::Stop(_) => "stop".to_string(),
             })
             .collect();

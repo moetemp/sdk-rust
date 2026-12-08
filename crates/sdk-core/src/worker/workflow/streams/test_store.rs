@@ -112,7 +112,7 @@ impl ModelStore {
 
     async fn read(
         &self,
-        request: ReadRecordsRequest,
+        request: &ReadRecordsRequest,
         reading: &mut Reading<'_>,
     ) -> Result<ReadRecordsResponse, ReadError> {
         let asked = tokio::time::Instant::now();
@@ -132,7 +132,7 @@ impl ModelStore {
             {
                 violations.push("A read came too soon after an empty answer".to_string());
             }
-            (fault(rng, &request), *ignores_wait)
+            (fault(rng, request), *ignores_wait)
         };
         match fault {
             Some(Fault::Fails(error)) => return Err(error),
@@ -206,9 +206,12 @@ impl ModelStore {
             .map(|record| field_len(record.encoded_len()))
             .sum();
         self.answered.fetch_add(given, Ordering::Relaxed);
-        *empty_until = records
-            .is_empty()
-            .then(|| (request.after_offset, asked + wait.min(MIN_ASK_AGAIN)));
+        *empty_until = records.is_empty().then(|| {
+            (
+                request.after_offset.clone(),
+                asked + wait.min(MIN_ASK_AGAIN),
+            )
+        });
         *answered_early += usize::from(empty_until.is_some() && now < asked + wait);
         Ok(ReadRecordsResponse { records })
     }
@@ -234,26 +237,26 @@ impl Drop for Reading<'_> {
 }
 
 impl StreamStore for ModelStore {
-    fn create_stream(
-        &self,
-        _: CreateStreamRequest,
-        _: String,
-    ) -> BoxFuture<'_, Result<CreateStreamResponse, CreateError>> {
+    fn create_stream<'a>(
+        &'a self,
+        _: &'a CreateStreamRequest,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<CreateStreamResponse, CreateError>> {
         unimplemented!("A model Store only reads")
     }
 
-    fn append_records(
-        &self,
-        _: AppendRecordsRequest,
-        _: String,
-    ) -> BoxFuture<'_, Result<AppendRecordsResponse, AppendError>> {
+    fn append_records<'a>(
+        &'a self,
+        _: &'a AppendRecordsRequest,
+        _: &'a str,
+    ) -> BoxFuture<'a, Result<AppendRecordsResponse, AppendError>> {
         unimplemented!("A model Store only reads")
     }
 
-    fn read_records(
-        &self,
-        request: ReadRecordsRequest,
-    ) -> BoxFuture<'_, Result<ReadRecordsResponse, ReadError>> {
+    fn read_records<'a>(
+        &'a self,
+        request: &'a ReadRecordsRequest,
+    ) -> BoxFuture<'a, Result<ReadRecordsResponse, ReadError>> {
         Box::pin(async move {
             {
                 let mut model = self.model.lock();
@@ -271,10 +274,10 @@ impl StreamStore for ModelStore {
         })
     }
 
-    fn describe_stream(
-        &self,
-        _: DescribeStreamRequest,
-    ) -> BoxFuture<'_, Result<DescribeStreamResponse, DescribeError>> {
+    fn describe_stream<'a>(
+        &'a self,
+        _: &'a DescribeStreamRequest,
+    ) -> BoxFuture<'a, Result<DescribeStreamResponse, DescribeError>> {
         unimplemented!("A model Store only reads")
     }
 }

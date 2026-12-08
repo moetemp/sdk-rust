@@ -55,7 +55,7 @@ async fn fill(store: &MemoryStore, id: &str, count: usize) {
         producer: client(),
         records,
     };
-    store.append_records(append, String::new()).await.unwrap();
+    store.append_records(&append, "").await.unwrap();
 }
 
 /// Appends a Record whose body has `size` bytes to the Stream `id` as a client.
@@ -69,7 +69,7 @@ async fn append_sized(store: &MemoryStore, id: &str, size: usize) {
         producer: client(),
         records: vec![AppendRecord { body: Some(body) }],
     };
-    store.append_records(append, String::new()).await.unwrap();
+    store.append_records(&append, "").await.unwrap();
 }
 
 /// A read of Stream `id` after `after_offset` that asks the Store to wait up to `wait` for a

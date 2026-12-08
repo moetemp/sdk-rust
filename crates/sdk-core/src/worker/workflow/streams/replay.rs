@@ -49,10 +49,7 @@ use temporalio_common::protos::{
 };
 use temporalio_streams::{
     AnyReason, ReadReason,
-    proto::{
-        StreamRecord,
-        sdk::{ReadRecordsRequest, StreamRef},
-    },
+    proto::{ReadRecordsRequest, StreamRecord, sdk::StreamRef},
     record::field_len,
 };
 use tokio::{sync::watch, time::Instant};
@@ -405,7 +402,7 @@ impl ReplayReader {
         while (records.len() as u64) < count {
             let left = count - records.len() as u64;
             let request = ReadRecordsRequest {
-                stream_ref: Some(stream.clone()),
+                stream_id: stream.id.clone(),
                 after_offset: cursor.clone(),
                 max_records: i32::try_from(left).unwrap_or(i32::MAX),
                 // Past the recorded bytes the hint is 0, which means no cap, so a replay whose Records
@@ -413,7 +410,7 @@ impl ReplayReader {
                 max_bytes: i64::try_from(recorded.saturating_sub(bytes)).unwrap_or(i64::MAX),
                 ..Default::default()
             };
-            let read = runtime.read_records(request);
+            let read = runtime.read_records(&request);
             let read = tokio::time::timeout(settings.try_deadline, read);
             // Once the deadline passes, no try starts, and one in flight stops.
             let answer = match future::select(pin!(deadline.passed()), pin!(read)).await {
@@ -546,8 +543,7 @@ mod tests {
         },
     };
     use temporalio_streams::{
-        ReadError, ReadReason, StreamError, StreamRuntime, proto::ReadRecordsRequest as StoreRead,
-        record::StoreLimits,
+        ReadError, ReadReason, StreamError, StreamRuntime, record::StoreLimits,
     };
 
     /// How the Store of a replay differs from the Store of the first run.
@@ -744,7 +740,7 @@ mod tests {
         }
         let tries = Tries::default();
         let kept = tries.clone();
-        let fault = move |rng: &mut StdRng, _: &StoreRead| {
+        let fault = move |rng: &mut StdRng, _: &ReadRecordsRequest| {
             let now = Instant::now();
             let fails = |error| Some(Fault::Fails(error));
             let (fault, failed) = match kind {
@@ -1001,7 +997,7 @@ mod tests {
         bounds: ReadBounds,
         limits: StoreLimits,
         edit: impl FnOnce(&mut StreamReadPage),
-        fault: impl FnMut(&mut StdRng, &StoreRead) -> Option<Fault> + Send + 'static,
+        fault: impl FnMut(&mut StdRng, &ReadRecordsRequest) -> Option<Fault> + Send + 'static,
     ) -> MarkerReads {
         let stream = StreamRef {
             id: "s".to_string(),
@@ -1113,7 +1109,7 @@ mod tests {
             ..Default::default()
         };
         let mut failed = false;
-        let fault = move |_: &mut StdRng, _: &StoreRead| {
+        let fault = move |_: &mut StdRng, _: &ReadRecordsRequest| {
             let down = StreamError::store_unavailable("Down");
             (!std::mem::replace(&mut failed, true)).then_some(Fault::Fails(down))
         };

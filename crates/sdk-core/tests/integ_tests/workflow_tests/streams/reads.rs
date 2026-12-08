@@ -48,7 +48,7 @@ async fn fill(store: &MemoryStore, count: usize) {
         producer: Some(producer),
         records,
     };
-    store.append_records(fill, String::new()).await.unwrap();
+    store.append_records(&fill, "").await.unwrap();
 }
 
 /// Returns the read of one Record of `s` after `after_offset`, with no wait.

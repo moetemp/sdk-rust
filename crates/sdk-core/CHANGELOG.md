@@ -48,6 +48,12 @@ relevant information.
   are gone. Adding the new `WorkflowErrorType::StreamReplay` to `workflow_failure_errors` fails the
   Workflow instead of the Workflow Task in that case.
 
+### Changed
+* [lang-internal] `StreamStore` methods borrow their request and request id, so a bridge's Store
+  clones whatever it keeps past the call. `StreamRuntime` takes the same Store requests by
+  reference, with the Stream id in place of the SDK request's Stream ref, and `create_stream`
+  returns the Store's response.
+
 ### Fixed
 * Query answers are no longer lost when the completion that carries them waits for the next
   History page.

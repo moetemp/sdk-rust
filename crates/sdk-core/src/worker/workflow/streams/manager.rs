@@ -39,10 +39,7 @@ use temporalio_common::protos::{
 };
 use temporalio_streams::{
     AnyReason, ReadError, ReadPage, StreamError, StreamRuntime,
-    proto::{
-        StreamErrorReason,
-        sdk::{AppendRecordsRequest, ReadRecordsRequest},
-    },
+    proto::{AppendRecordsRequest, ReadRecordsRequest, StreamErrorReason, sdk::StreamRef},
 };
 use tokio::{runtime::Handle, task::AbortHandle, time::Instant};
 
@@ -94,6 +91,8 @@ pub(crate) enum Op {
 
 #[derive(Debug)]
 pub(crate) struct ReadCall {
+    /// The ref of the command, which the read's marker entry keeps.
+    pub(crate) stream: StreamRef,
     /// Sent by each try.
     pub(crate) request: ReadRecordsRequest,
     /// How long to wait for a Record.
@@ -239,11 +238,10 @@ impl StreamManager {
             store,
             op,
         } = call;
-        let (what, stream) = match &op {
-            Op::Append(request, _) => ("append", &request.stream_ref),
-            Op::Read(read) => ("read", &read.request.stream_ref),
+        let (what, stream_id) = match &op {
+            Op::Append(request, _) => ("append", &request.stream_id),
+            Op::Read(read) => ("read", &read.request.stream_id),
         };
-        let stream_id = stream.as_ref().map_or("", |stream| &stream.id);
         let runtime = self
             .runtimes
             .get(&store)
@@ -295,7 +293,7 @@ async fn run(
 ) -> Outcome {
     match op {
         Op::Append(request, request_id) => {
-            let send = || runtime.append_records(request.clone(), request_id.clone());
+            let send = || runtime.append_records(&request, &request_id);
             let answer = tries(settings, note, send).await;
             Outcome::Append(match answer {
                 Ok(appended) => stream_append_result::Result::Appended(StreamAppendOffsets {
@@ -305,12 +303,8 @@ async fn run(
                 Err(error) => stream_append_result::Result::Failure(recorded(&error)),
             })
         }
-        Op::Read(read) => {
-            let stream = read
-                .request
-                .stream_ref
-                .clone()
-                .expect("A read has the ref of its command");
+        Op::Read(mut read) => {
+            let stream = std::mem::take(&mut read.stream);
             let after_offset = read.request.after_offset.clone();
             let page = read_page(runtime, read, settings, bounds).await;
             let page = page
@@ -351,11 +345,13 @@ async fn read_page(
         wait,
         check,
         last_try,
+        ..
     } = read;
     if check {
         request.wait = None;
         let deadline = bounds.read_check_deadline;
-        return match tokio::time::timeout(deadline, runtime.read_records_with_more(request)).await {
+        return match tokio::time::timeout(deadline, runtime.read_records_with_more(&request)).await
+        {
             Ok(answer) => answer,
             Err(_) => Err(StreamError::store_unavailable(format!(
                 "The Store gave no answer in {deadline:?}"
@@ -375,7 +371,8 @@ async fn read_page(
         // The Store can take the whole wait to answer, so the try's deadline includes it.
         let deadline = settings.try_deadline.saturating_add(wait);
         let asked = Instant::now();
-        let read = runtime.read_records_with_more(request.clone());
+        let sent = request.clone();
+        let read = runtime.read_records_with_more(&sent);
         let answer = match tokio::time::timeout(deadline, read).await {
             Ok(Err(error)) if !is_outage(&error) => {
                 *last_try.lock() = None;
@@ -571,9 +568,8 @@ mod tests {
     use temporalio_streams::{
         AnyError, ReadReason, StreamStore,
         proto::{
-            AppendRecord, CreateStreamRequest, Producer, ReadRecordsRequest as StoreRead,
-            StreamErrorDetails, StreamRecord, WorkflowProducer, WorkflowTaskAttempt,
-            producer::Kind, sdk::StreamRef,
+            AppendRecord, CreateStreamRequest, Producer, StreamErrorDetails, StreamRecord,
+            WorkflowProducer, WorkflowTaskAttempt, producer::Kind,
         },
         record::{StoreLimits, field_len},
     };
@@ -588,20 +584,13 @@ mod tests {
             stream_id: "s".to_string(),
             ..Default::default()
         };
-        store.create_stream(create, "c".to_string()).await.unwrap();
+        store.create_stream(&create, "c").await.unwrap();
         let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
         let runtimes = StreamRuntimes::new([("mem".to_string(), Arc::new(runtime))]).unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
         let sink = move |run_id, resolution| tx.send((run_id, resolution)).unwrap();
         let manager = StreamManager::new(runtimes, Handle::current(), sink);
         (store, manager, rx)
-    }
-
-    fn stream() -> StreamRef {
-        StreamRef {
-            id: "s".to_string(),
-            store: "mem".to_string(),
-        }
     }
 
     fn producer() -> Option<Producer> {
@@ -627,7 +616,7 @@ mod tests {
             store: "mem".to_string(),
             op: Op::Append(
                 AppendRecordsRequest {
-                    stream_ref: Some(stream()),
+                    stream_id: "s".to_string(),
                     producer: producer(),
                     records: vec![AppendRecord {
                         body: Some(Payload::default()),
@@ -842,7 +831,7 @@ mod tests {
             let fails = rng.random_bool(0.3);
             let reading = Arc::new(Mutex::new(Reading::default()));
             let checked = reading.clone();
-            let fault = move |rng: &mut StdRng, request: &StoreRead| {
+            let fault = move |rng: &mut StdRng, request: &ReadRecordsRequest| {
                 let mut reading = checked.lock();
                 // The Store waits at most the time that the read has left.
                 let left = reading.wait_until.map_or(Duration::MAX, |until| {
@@ -900,7 +889,7 @@ mod tests {
                     reading.answers = 0;
                 }
                 let request = ReadRecordsRequest {
-                    stream_ref: Some(stream()),
+                    stream_id: "s".to_string(),
                     after_offset: cursor.clone(),
                     max_records,
                     max_bytes,
@@ -908,6 +897,10 @@ mod tests {
                 };
                 let last_try = LastTry::default();
                 let read = ReadCall {
+                    stream: StreamRef {
+                        id: "s".to_string(),
+                        store: "mem".to_string(),
+                    },
                     request,
                     wait,
                     check: false,
