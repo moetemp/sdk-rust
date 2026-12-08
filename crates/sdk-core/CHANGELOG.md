@@ -51,10 +51,10 @@ relevant information.
   reference, with the Stream id in place of the SDK request's Stream ref, and `create_stream`
   returns the Store's response.
 * [lang-internal] Core runs `ReadStream` commands and delivers each Store page in a
-  `ResolveStreamRead` job. `StreamSettings::read_time` bounds how long reads hold a Workflow Task
-  open. A `core_stream_read` marker records each page's offset, Record count and digest, and replay
-  reads the Records from the Store again, failing with `StreamReplayError` if they changed or are
-  gone. Adding the new `WorkflowErrorType::StreamReplay` to `workflow_failure_errors` fails the
+  `ResolveStreamRead` job. `StreamRuntimes::with_read_time` bounds how long reads hold a Workflow
+  Task open. A `core_stream_read` marker records each page's offset, Record count and digest, and
+  replay reads the Records from the Store again, failing with `StreamReplayError` if they changed or
+  are gone. Adding the new `WorkflowErrorType::StreamReplay` to `workflow_failure_errors` fails the
   Workflow instead of the Workflow Task in that case.
 
 ### Fixed

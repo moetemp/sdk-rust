@@ -239,6 +239,20 @@ impl StreamRuntimes {
         self.settings
     }
 
+    /// Sets how long the reads of a Workflow Task can hold it open. See
+    /// [`StreamSettings::read_time`]. The only setting SDKs change; the others keep their defaults.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamRuntimesError::ReadTime`] if `read_time` is zero.
+    pub fn with_read_time(mut self, read_time: Duration) -> Result<Self, StreamRuntimesError> {
+        if read_time.is_zero() {
+            return Err(StreamRuntimesError::ReadTime);
+        }
+        self.settings.read_time = Some(read_time);
+        Ok(self)
+    }
+
     /// Fails unless the Worker has a runtime for the Store of `stream`. An empty Store name
     /// selects the runtime registered under the empty name.
     pub(crate) fn check_store(&self, stream: &StreamRef) -> Result<(), WFMachinesError> {
@@ -931,5 +945,16 @@ mod tests {
             ..settings
         };
         assert_eq!(with(zero_read_time), Err(StreamRuntimesError::ReadTime));
+    }
+
+    #[test]
+    fn with_read_time_refuses_zero() {
+        let runtimes = || StreamRuntimes::new([]).unwrap();
+        assert_eq!(
+            runtimes().with_read_time(Duration::ZERO).err(),
+            Some(StreamRuntimesError::ReadTime)
+        );
+        let set = runtimes().with_read_time(Duration::from_secs(3)).unwrap();
+        assert_eq!(set.settings().read_time, Some(Duration::from_secs(3)));
     }
 }
