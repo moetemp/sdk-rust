@@ -26,13 +26,15 @@
 //! the reads that wait on it.
 
 use super::{ReadBounds, StreamRuntimes, StreamSettings, read::ReadDone};
-use crate::worker::workflow::WFMachinesError;
+use crate::{
+    telemetry::metrics::{FailureReason, MetricsContext, failure_reason},
+    worker::workflow::WFMachinesError,
+};
 use backon::{BackoffBuilder, ExponentialBackoff, ExponentialBuilder};
 use parking_lot::Mutex;
 use std::{
     collections::HashMap,
     fmt,
-    future::Future,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -48,8 +50,11 @@ use temporalio_common::protos::{
     },
 };
 use temporalio_streams::{
-    AnyReason, ReadError, ReadPage, StreamError, StreamRuntime,
-    proto::{AppendRecordsRequest, ReadRecordsRequest, StreamErrorReason, sdk::StreamRef},
+    AnyReason, AppendError, ReadError, ReadPage, StreamError, StreamRuntime,
+    proto::{
+        AppendRecordsRequest, AppendRecordsResponse, ReadRecordsRequest, StreamErrorReason,
+        sdk::StreamRef,
+    },
 };
 use tokio::{runtime::Handle, sync::Semaphore, task::AbortHandle, time::Instant};
 
@@ -179,8 +184,14 @@ impl StreamManager {
         }
     }
 
-    /// Starts and stops calls of the run `run_id`.
-    pub(crate) fn dispatch(&self, run_id: &str, requests: Vec<Request>) {
+    /// Starts and stops calls of the run `run_id`. `metrics` gives the metrics context of a Store,
+    /// so each call counts under the label of its own Store.
+    pub(crate) fn dispatch(
+        &self,
+        run_id: &str,
+        requests: Vec<Request>,
+        mut metrics: impl FnMut(&str) -> MetricsContext,
+    ) {
         // Hold the lock across each spawn: a call that finishes immediately removes its entry, so
         // the entry must exist first.
         let mut tasks = self.tasks.lock();
@@ -189,7 +200,8 @@ impl StreamManager {
                 Request::Run(call) => {
                     let call_id = call.call_id;
                     let is_read = matches!(call.op, Op::Read(_));
-                    let abort = self.spawn(run_id, call);
+                    let metrics = metrics(&call.store);
+                    let abort = self.spawn(run_id, call, metrics);
                     let run = tasks.entry(run_id.to_string()).or_default();
                     run.insert(
                         call_id,
@@ -251,7 +263,7 @@ impl StreamManager {
         Ok(())
     }
 
-    fn spawn(&self, run_id: &str, call: Call) -> AbortHandle {
+    fn spawn(&self, run_id: &str, call: Call, metrics: MetricsContext) -> AbortHandle {
         let Call {
             call_id,
             seq,
@@ -278,7 +290,7 @@ impl StreamManager {
         };
         let sink = self.sink.clone();
         let task = self.handle.spawn(async move {
-            let outcome = run(&runtime, seq, op, settings, bounds, &slots, &note).await;
+            let outcome = run(&runtime, seq, op, settings, bounds, &slots, &note, &metrics).await;
             if note.end() {
                 sink(
                     note.run_id,
@@ -304,6 +316,7 @@ impl Drop for StreamManager {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run(
     runtime: &StreamRuntime,
     seq: u32,
@@ -312,11 +325,20 @@ async fn run(
     bounds: ReadBounds,
     slots: &Semaphore,
     note: &Note,
+    metrics: &MetricsContext,
 ) -> Outcome {
     match op {
         Op::Append(request, request_id) => {
-            let send = || runtime.append_records(&request, &request_id);
-            let answer = tries(settings, slots, note, send).await;
+            let answer = append(
+                runtime,
+                &request,
+                &request_id,
+                settings,
+                slots,
+                note,
+                metrics,
+            )
+            .await;
             Outcome::Append(match answer {
                 Ok(appended) => stream_append_result::Result::Appended(StreamAppendOffsets {
                     first_offset: appended.first_offset,
@@ -328,7 +350,7 @@ async fn run(
         Op::Read(mut read) => {
             let stream = std::mem::take(&mut read.stream);
             let after_offset = read.request.after_offset.clone();
-            let page = read_page(runtime, read, settings, bounds, slots).await;
+            let page = read_page(runtime, read, settings, bounds, slots, metrics).await;
             let page = page
                 .and_then(|page| {
                     // The runtime returns one Record even if it's over the request's `max_bytes`,
@@ -362,6 +384,7 @@ async fn read_page(
     settings: StreamSettings,
     bounds: ReadBounds,
     slots: &Semaphore,
+    metrics: &MetricsContext,
 ) -> Result<ReadPage, ReadError> {
     let ReadCall {
         mut request,
@@ -372,18 +395,11 @@ async fn read_page(
     } = read;
     if check {
         request.wait = None;
-        let deadline = bounds.read_check_deadline;
         let _slot = slots
             .acquire()
             .await
             .expect("The manager never closes its slots");
-        return match tokio::time::timeout(deadline, runtime.read_records_with_more(&request)).await
-        {
-            Ok(answer) => answer,
-            Err(_) => Err(StreamError::store_unavailable(format!(
-                "The Store gave no answer in {deadline:?}"
-            ))),
-        };
+        return read_try(runtime, &request, bounds.read_check_deadline, metrics).await;
     }
     // A time past the end of the clock never ends the wait.
     let wait_until = Instant::now().checked_add(wait);
@@ -404,19 +420,8 @@ async fn read_page(
         request.wait = (!wait.is_zero()).then(|| wait.try_into().unwrap_or(longest));
         // The Store can take the whole wait to answer, so the try's deadline includes it.
         let deadline = settings.try_deadline.saturating_add(wait);
-        let read = runtime.read_records_with_more(&request);
-        let answer = tokio::time::timeout(deadline, read).await;
+        let answer = read_try(runtime, &request, deadline, metrics).await;
         drop(slot);
-        let answer = match answer {
-            Ok(Err(error)) if !is_outage(&error) => {
-                *last_try.lock() = None;
-                return Err(error);
-            }
-            Ok(answer) => answer,
-            Err(_) => Err(StreamError::store_unavailable(format!(
-                "The Store gave no answer in {deadline:?}"
-            ))),
-        };
         match answer {
             Ok(page) => {
                 *last_try.lock() = None;
@@ -434,6 +439,10 @@ async fn read_page(
                 }
                 waits = retry_waits(&settings);
             }
+            Err(error) if !is_outage(&error) => {
+                *last_try.lock() = None;
+                return Err(error);
+            }
             Err(error) => {
                 *last_try.lock() = Some(recorded(&error));
                 tokio::time::sleep(next_wait(&mut waits)).await;
@@ -442,19 +451,50 @@ async fn read_page(
     }
 }
 
-/// Sends the request, resending while the Store reports an outage or doesn't answer. There's no
+/// Runs one try of a live read. A try counts only if its request reaches the Store, so the count
+/// reflects Store traffic. Tries aren't timed, since one can wait as long as the read asks the
+/// Store to wait.
+async fn read_try(
+    runtime: &StreamRuntime,
+    request: &ReadRecordsRequest,
+    deadline: Duration,
+    metrics: &MetricsContext,
+) -> Result<ReadPage, ReadError> {
+    let mut started = false;
+    let read = runtime.read_records_observed(
+        request,
+        true,
+        || {
+            started = true;
+            metrics.stream_read_executed();
+        },
+        |count| metrics.stream_read_records(count as u64),
+    );
+    let answer = tokio::time::timeout(deadline, read)
+        .await
+        .unwrap_or_else(|_| {
+            Err(StreamError::store_unavailable(format!(
+                "The Store gave no answer in {deadline:?}"
+            )))
+        });
+    if started && let Err(error) = &answer {
+        failed(metrics, error).stream_read_execution_failed();
+    }
+    answer
+}
+
+/// Sends the append, resending while the Store reports an outage or doesn't answer. There's no
 /// time limit, because the run fails its Workflow Task at the heartbeat instead. The request id
 /// lets the Store recognize a resend.
-async fn tries<T, R, F>(
+async fn append(
+    runtime: &StreamRuntime,
+    request: &AppendRecordsRequest,
+    request_id: &str,
     settings: StreamSettings,
     slots: &Semaphore,
     note: &Note,
-    mut send: impl FnMut() -> F,
-) -> Result<T, StreamError<R>>
-where
-    R: Copy + From<AnyReason> + Into<StreamErrorReason>,
-    F: Future<Output = Result<T, StreamError<R>>>,
-{
+    metrics: &MetricsContext,
+) -> Result<AppendRecordsResponse, AppendError> {
     let mut waits = retry_waits(&settings);
     loop {
         // The wait for a slot doesn't count against `try_deadline`.
@@ -462,18 +502,34 @@ where
             .acquire()
             .await
             .expect("The manager never closes its slots");
-        let answer = tokio::time::timeout(settings.try_deadline, send()).await;
+        let mut started = None;
+        let send = runtime.append_records_with_start(request, request_id, || {
+            started = Some(Instant::now());
+            metrics.stream_append_executed();
+        });
+        let answer = tokio::time::timeout(settings.try_deadline, send)
+            .await
+            .unwrap_or_else(|_| {
+                Err(StreamError::store_unavailable(format!(
+                    "The Store gave no answer in {:?}",
+                    settings.try_deadline
+                )))
+            });
         drop(slot);
-        let error = match answer {
-            Ok(Err(error)) if is_outage(&error) => error,
-            Ok(answer) => return answer,
-            Err(_) => StreamError::store_unavailable(format!(
-                "The Store gave no answer in {:?}",
-                settings.try_deadline
-            )),
-        };
-        note.set(&error);
-        tokio::time::sleep(next_wait(&mut waits)).await;
+        // The latency leaves out the backoff, so it shows how fast the Store answers.
+        if let Some(started) = started {
+            metrics.stream_append_exec_latency(started.elapsed());
+            if let Err(error) = &answer {
+                failed(metrics, error).stream_append_execution_failed();
+            }
+        }
+        match &answer {
+            Err(error) if is_outage(error) => {
+                note.set(error);
+                tokio::time::sleep(next_wait(&mut waits)).await;
+            }
+            _ => return answer,
+        }
     }
 }
 
@@ -529,6 +585,14 @@ impl Note {
         }
         ended
     }
+}
+
+/// `metrics` labeled with the token of `error` as its `failure_reason`.
+pub(super) fn failed<R: Copy + Into<StreamErrorReason>>(
+    metrics: &MetricsContext,
+    error: &StreamError<R>,
+) -> MetricsContext {
+    metrics.with_new_attrs([failure_reason(FailureReason::StreamError(error.token()))])
 }
 
 /// Whether `error` is a Store outage, which a retry may get past.
@@ -594,7 +658,7 @@ pub(super) fn cut(text: String) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{
         super::{
             read::After,
@@ -602,11 +666,28 @@ mod tests {
         },
         *,
     };
-    use crate::test_help::stream_store::{MemoryStore, Op as StoreOp, Request as StoreRequest};
+    use crate::{
+        telemetry::metrics::{MetricsCallBuffer, stream_store},
+        test_help::stream_store::{MemoryStore, Op as StoreOp, Request as StoreRequest},
+    };
     use prost::Message;
     use prost_types::Timestamp;
     use rand::{RngExt, SeedableRng, rngs::StdRng};
-    use temporalio_common::protos::coresdk::external_data::stream_read_result;
+    use std::any::Any;
+    use temporalio_common::{
+        protos::coresdk::external_data::stream_read_result,
+        telemetry::{
+            TelemetryOptions,
+            metrics::{
+                CoreMeter,
+                core::{
+                    BufferAttributes, BufferInstrumentRef, CustomMetricAttributes,
+                    MetricCallBufferer, MetricEvent, MetricUpdateVal,
+                },
+            },
+            telemetry_init,
+        },
+    };
     use temporalio_streams::{
         AnyError, ReadReason, StreamStore,
         proto::{
@@ -640,6 +721,10 @@ mod tests {
         let sink = move |run_id, resolution| tx.send((run_id, resolution)).unwrap();
         let manager = StreamManager::new(runtimes, Handle::current(), sink);
         (store, manager, rx)
+    }
+
+    fn no_metrics(_: &str) -> MetricsContext {
+        MetricsContext::no_op()
     }
 
     fn producer() -> Option<Producer> {
@@ -680,7 +765,7 @@ mod tests {
     async fn a_try_with_no_answer_is_an_outage() {
         let (store, manager, mut results) = manager().await;
         store.hold(StoreOp::Append);
-        manager.dispatch("r", vec![append(1)]);
+        manager.dispatch("r", vec![append(1)], no_metrics);
         tokio::time::sleep(Duration::from_millis(5010)).await;
         let outage = "StreamStoreUnavailable: append of Stream \"s\" on Store \"mem\": \
                       stream_store_unavailable: The Store gave no answer in 5s";
@@ -705,11 +790,16 @@ mod tests {
             ..Default::default()
         };
         let (store, manager, mut results) = manager_with(settings).await;
+        let (buffer, metrics) = metric_buffer();
+        let of_store = |store: &str| metrics.with_new_attrs([stream_store(store.to_string())]);
         store.hold(StoreOp::Append);
-        manager.dispatch("r", vec![append(1), append(2)]);
+        manager.dispatch("r", vec![append(1), append(2)], of_store);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(store.requests().len(), 1);
         assert_eq!(manager.outage("r"), None);
+        // The call that waits for a slot hasn't reached the Store, so it doesn't count yet.
+        let sent = (("stream_append_total".to_string(), String::new()), 1);
+        assert_eq!(totals(&buffer), HashMap::from([sent]));
         store.release();
         let mut ended = vec![];
         for _ in 0..2 {
@@ -765,7 +855,11 @@ mod tests {
             call.store = store.to_string();
             Request::Run(call)
         };
-        manager.dispatch("r", vec![on(1, "slow"), on(2, "slow"), on(3, "fast")]);
+        manager.dispatch(
+            "r",
+            vec![on(1, "slow"), on(2, "slow"), on(3, "fast")],
+            no_metrics,
+        );
         let (_, resolution) = results.recv().await.unwrap();
         assert_eq!(resolution.call_id, 3);
         assert_eq!(stores[0].requests().len(), 1);
@@ -787,7 +881,7 @@ mod tests {
         let (store, manager, mut results) = manager_with(settings).await;
         let down = AnyError::store_unavailable("The Store is down");
         store.fail(StoreOp::Append, down, 1);
-        manager.dispatch("r", vec![append(1), append(2)]);
+        manager.dispatch("r", vec![append(1), append(2)], no_metrics);
         let (_, first) = results.recv().await.unwrap();
         assert_eq!(first.call_id, 2);
         let (_, second) = results.recv().await.unwrap();
@@ -802,10 +896,10 @@ mod tests {
         };
         let (store, manager, mut results) = manager_with(settings).await;
         store.hold(StoreOp::Append);
-        manager.dispatch("r", vec![append(1), append(2)]);
+        manager.dispatch("r", vec![append(1), append(2)], no_metrics);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(store.requests().len(), 1);
-        manager.dispatch("r", vec![Request::Stop(1)]);
+        manager.dispatch("r", vec![Request::Stop(1)], no_metrics);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(store.requests().len(), 2);
         store.release();
@@ -815,27 +909,16 @@ mod tests {
         assert!(results.try_recv().is_err());
     }
 
-    fn read(call_id: u64, wait: Duration, check: bool) -> Request {
-        Request::Run(Call {
-            call_id,
-            seq: 1,
-            store: "mem".to_string(),
-            op: Op::Read(ReadCall {
-                stream: StreamRef {
-                    id: "s".to_string(),
-                    store: "mem".to_string(),
-                },
-                request: ReadRecordsRequest {
-                    stream_id: "s".to_string(),
-                    max_records: 1,
-                    max_bytes: 1000,
-                    ..Default::default()
-                },
-                wait,
-                check,
-                last_try: LastTry::default(),
-            }),
-        })
+    /// A read of the Stream `s` that waits up to `wait` for a Record.
+    fn waiting_read(call_id: u64, wait: Duration) -> Request {
+        let Request::Run(mut call) = read(call_id, "s", false) else {
+            unreachable!()
+        };
+        let Op::Read(read) = &mut call.op else {
+            unreachable!()
+        };
+        read.wait = wait;
+        Request::Run(call)
     }
 
     fn one_slot() -> StreamSettings {
@@ -848,7 +931,8 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_waiting_read_holds_its_slot_until_its_wait_ends() {
         let (store, manager, mut results) = manager_with(one_slot()).await;
-        manager.dispatch("r", vec![read(1, Duration::from_secs(2), false), append(2)]);
+        let calls = vec![waiting_read(1, Duration::from_secs(2)), append(2)];
+        manager.dispatch("r", calls, no_metrics);
         tokio::time::sleep(Duration::from_millis(1900)).await;
         assert!(matches!(store.requests()[..], [StoreRequest::Read(_)]));
         let (_, resolution) = results.recv().await.unwrap();
@@ -861,13 +945,11 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_stopped_read_gives_its_slot_back() {
         let (store, manager, mut results) = manager_with(one_slot()).await;
-        manager.dispatch(
-            "r",
-            vec![read(1, Duration::from_secs(100), false), append(2)],
-        );
+        let calls = vec![waiting_read(1, Duration::from_secs(100)), append(2)];
+        manager.dispatch("r", calls, no_metrics);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(store.requests().len(), 1);
-        manager.dispatch("r", vec![Request::Stop(1)]);
+        manager.dispatch("r", vec![Request::Stop(1)], no_metrics);
         let (_, resolution) = results.recv().await.unwrap();
         assert_eq!(resolution.call_id, 2);
         assert_eq!(store.requests().len(), 2);
@@ -879,7 +961,7 @@ mod tests {
     async fn a_check_holds_its_slot_until_the_store_answers() {
         let (store, manager, mut results) = manager_with(one_slot()).await;
         store.hold(StoreOp::Read);
-        manager.dispatch("r", vec![read(1, Duration::ZERO, true), append(2)]);
+        manager.dispatch("r", vec![read(1, "s", true), append(2)], no_metrics);
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(store.requests().len(), 1);
         store.release();
@@ -893,7 +975,8 @@ mod tests {
     async fn a_read_asks_for_only_the_wait_it_has_left_after_a_slot_wait() {
         let (store, manager, mut results) = manager_with(one_slot()).await;
         store.hold(StoreOp::Append);
-        manager.dispatch("r", vec![append(1), read(2, Duration::from_secs(2), false)]);
+        let calls = vec![append(1), waiting_read(2, Duration::from_secs(2))];
+        manager.dispatch("r", calls, no_metrics);
         tokio::time::sleep(Duration::from_secs(1)).await;
         store.release();
         for _ in 0..2 {
@@ -909,11 +992,11 @@ mod tests {
         let (store, manager, mut results) = manager().await;
         let down = || AnyError::store_unavailable("The Store is down");
         store.fail(StoreOp::Append, down(), usize::MAX);
-        manager.dispatch("a", vec![append(1), append(2), append(3)]);
-        manager.dispatch("b", vec![append(4)]);
+        manager.dispatch("a", vec![append(1), append(2), append(3)], no_metrics);
+        manager.dispatch("b", vec![append(4)], no_metrics);
         tokio::time::sleep(Duration::from_millis(10)).await;
         assert!(manager.outage("a").is_some());
-        manager.dispatch("a", vec![Request::Stop(3)]);
+        manager.dispatch("a", vec![Request::Stop(3)], no_metrics);
         let tries_of_3 = || {
             let of_3 = |request: &StoreRequest| match request {
                 StoreRequest::Append(_, id) => id == "r3",
@@ -943,6 +1026,212 @@ mod tests {
         let after = store.requests().len();
         tokio::time::sleep(Duration::from_secs(10)).await;
         assert_eq!(store.requests().len(), after);
+    }
+
+    #[derive(Debug)]
+    struct Labels(HashMap<String, String>);
+
+    impl CustomMetricAttributes for Labels {
+        fn as_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+            self
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub(in crate::worker::workflow::streams) struct Instrument(String);
+
+    impl BufferInstrumentRef for Instrument {}
+
+    fn labels(attributes: &BufferAttributes) -> Arc<Labels> {
+        attributes
+            .get()
+            .clone()
+            .as_any()
+            .downcast::<Labels>()
+            .unwrap()
+    }
+
+    /// Returns the sum of each Stream counter and the sample count of each Stream histogram in
+    /// `buffer`, by the name of the metric and its `failure_reason`.
+    pub(in crate::worker::workflow::streams) fn totals(
+        buffer: &MetricsCallBuffer<Instrument>,
+    ) -> HashMap<(String, String), u64> {
+        let mut totals = HashMap::new();
+        for event in buffer.retrieve() {
+            match event {
+                MetricEvent::Create {
+                    params,
+                    populate_into,
+                    ..
+                } => populate_into
+                    .set(Instrument(params.name.to_string()))
+                    .unwrap(),
+                MetricEvent::CreateAttributes {
+                    populate_into,
+                    append_from,
+                    attributes,
+                } => {
+                    let mut set =
+                        append_from.map_or_else(HashMap::new, |from| labels(&from).0.clone());
+                    set.extend(
+                        attributes
+                            .into_iter()
+                            .map(|kv| (kv.key, kv.value.to_string())),
+                    );
+                    populate_into.set(Arc::new(Labels(set))).unwrap();
+                }
+                MetricEvent::Update {
+                    instrument,
+                    attributes,
+                    update,
+                } => {
+                    let name = instrument.get().0.strip_prefix("temporal_");
+                    let Some(name) = name.filter(|name| name.starts_with("stream_")) else {
+                        continue;
+                    };
+                    let name = name.to_string();
+                    let set = labels(&attributes);
+                    assert_eq!(set.0["stream_store"], "mem", "{name}");
+                    let reason = set.0.get("failure_reason").cloned().unwrap_or_default();
+                    let value = match update {
+                        MetricUpdateVal::Delta(value) => value,
+                        MetricUpdateVal::Duration(_) => 1,
+                        other => panic!("{name} has the update {other:?}"),
+                    };
+                    *totals.entry((name, reason)).or_default() += value;
+                }
+            }
+        }
+        totals
+    }
+
+    fn read(call_id: u64, stream_id: &str, check: bool) -> Request {
+        let request = ReadRecordsRequest {
+            stream_id: stream_id.to_string(),
+            max_records: 10,
+            max_bytes: 1000,
+            ..Default::default()
+        };
+        Request::Run(Call {
+            call_id,
+            seq: call_id as u32,
+            store: "mem".to_string(),
+            op: Op::Read(ReadCall {
+                stream: StreamRef {
+                    id: stream_id.to_string(),
+                    store: "mem".to_string(),
+                },
+                request,
+                wait: Duration::ZERO,
+                check,
+                last_try: LastTry::default(),
+            }),
+        })
+    }
+
+    pub(in crate::worker::workflow::streams) fn metric_buffer()
+    -> (Arc<MetricsCallBuffer<Instrument>>, MetricsContext) {
+        let buffer = Arc::new(MetricsCallBuffer::<Instrument>::new(1000));
+        let meter: Arc<dyn CoreMeter> = buffer.clone();
+        let telemetry = telemetry_init(TelemetryOptions::builder().metrics(meter).build()).unwrap();
+        let metrics = MetricsContext::top_level("n".to_string(), "q".to_string(), &telemetry);
+        (buffer, metrics)
+    }
+
+    #[tokio::test]
+    async fn an_invalid_batch_produces_no_store_metrics() {
+        let (store, manager, mut results) = manager().await;
+        let (buffer, metrics) = metric_buffer();
+        let mut invalid = append(1);
+        let Request::Run(Call {
+            op: Op::Append(request, _),
+            ..
+        }) = &mut invalid
+        else {
+            unreachable!();
+        };
+        request.records.clear();
+        manager.dispatch("r", vec![invalid], |store| {
+            metrics.with_new_attrs([stream_store(store.to_string())])
+        });
+        let (_, resolution) = results.recv().await.unwrap();
+        let Outcome::Append(stream_append_result::Result::Failure(error)) = resolution.outcome
+        else {
+            panic!("The empty batch should fail");
+        };
+        assert_eq!(
+            error.reason,
+            StreamErrorReason::InvalidArgument.as_str_name()
+        );
+        assert!(store.requests().is_empty());
+        assert!(totals(&buffer).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_metrics_count_each_try_of_a_call() {
+        let (store, manager, mut results) = manager().await;
+        let (buffer, metrics) = metric_buffer();
+        let of_store = |store: &str| metrics.with_new_attrs([stream_store(store.to_string())]);
+        let down = || AnyError::store_unavailable("The Store is down");
+        let mut batch = append(1);
+        let Request::Run(Call {
+            op: Op::Append(append, _),
+            ..
+        }) = &mut batch
+        else {
+            unreachable!();
+        };
+        append.records.push(append.records[0].clone());
+        let mut first = read(2, "s", false);
+        let Request::Run(Call {
+            op: Op::Read(read_call),
+            ..
+        }) = &mut first
+        else {
+            unreachable!();
+        };
+        read_call.request.max_records = 1;
+        let calls = [
+            (Some(StoreOp::Append), batch),
+            (Some(StoreOp::Read), first),
+            (Some(StoreOp::Read), read(3, "s", true)),
+            (None, read(4, "missing", true)),
+        ];
+        for (outage, call) in calls {
+            if let Some(op) = outage {
+                store.fail(op, down(), 1);
+            }
+            manager.dispatch("r", vec![call], of_store);
+            let (_, resolution) = results.recv().await.unwrap();
+            if resolution.seq == 2 {
+                let Outcome::Read(page) = resolution.outcome else {
+                    panic!("Expected the limited read");
+                };
+                assert_eq!(page.records.len(), 1);
+            }
+        }
+        let expected = [
+            ("stream_append_total", "", 2),
+            (
+                "stream_append_execution_failed",
+                "stream_store_unavailable",
+                1,
+            ),
+            ("stream_append_execution_latency", "", 2),
+            ("stream_read_total", "", 4),
+            (
+                "stream_read_execution_failed",
+                "stream_store_unavailable",
+                2,
+            ),
+            ("stream_read_execution_failed", "stream_not_found", 1),
+            ("stream_read_records", "", 2),
+        ];
+        let expected = expected
+            .into_iter()
+            .map(|(name, reason, value)| ((name.to_string(), reason.to_string()), value))
+            .collect();
+        assert_eq!(totals(&buffer), expected);
     }
 
     /// A failure message of at least `bytes` bytes, mixing 1- to 4-byte characters so a cut can
@@ -1167,7 +1456,7 @@ mod tests {
                     store: "mem".to_string(),
                     op: Op::Read(read),
                 };
-                manager.dispatch("r", vec![Request::Run(call)]);
+                manager.dispatch("r", vec![Request::Run(call)], no_metrics);
                 let resolution = loop {
                     let look = Duration::from_millis(rng.random_range(1..40));
                     tokio::select! {
