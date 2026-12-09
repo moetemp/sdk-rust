@@ -46,8 +46,8 @@ relevant information.
   Task open. A `core_stream_read` marker records each page's offset, Record count and digest, and
   replay reads the Records from the Store again, failing with `StreamReplayError` if they changed or
   are gone. Adding the new `WorkflowErrorType::StreamReplay` to `workflow_failure_errors` fails the
-  Workflow instead of the Workflow Task in that case.
-
+  Workflow instead of the Workflow Task in that case. A read holds one of its Store's
+  `max_concurrent_requests` slots while the Store holds its request, also during the read's wait.
 * [lang-internal] `StreamRuntimes::with_settings` sets the retry settings, try deadline and
   request limit for every Store that has no settings of its own, and
   `StreamRuntimes::with_store_settings` sets them for one Store. Each Store has its own request

@@ -331,8 +331,8 @@ async fn run(
             let page = read_page(runtime, read, settings, bounds, slots).await;
             let page = page
                 .and_then(|page| {
-                    // The runtime returns one Record even if it's over the request's `max_bytes`, but
-                    // a Record over the Workflow Task limit would fit in no task.
+                    // The runtime returns one Record even if it's over the request's `max_bytes`,
+                    // but a Record over the Workflow Task limit would fit in no task.
                     if super::read::record_bytes(&page.response.records)
                         > super::MAX_TASK_RECORD_BYTES
                     {
@@ -393,16 +393,17 @@ async fn read_page(
         nanos: 0,
     };
     loop {
-        let wait = wait_until.map_or(wait, |at| at.saturating_duration_since(Instant::now()));
-        request.wait = (!wait.is_zero()).then(|| wait.try_into().unwrap_or(longest));
-        // The Store can take the whole wait to answer, so the try's deadline includes it.
-        let deadline = settings.try_deadline.saturating_add(wait);
-        // A read holds its slot while the Store holds its request, so also during its wait.
+        // A read holds its slot while the Store holds its request, so also during its wait. The
+        // slot comes first, so the Store isn't asked to wait longer than the read has left.
         let slot = slots
             .acquire()
             .await
             .expect("The manager never closes its slots");
         let asked = Instant::now();
+        let wait = wait_until.map_or(wait, |at| at.saturating_duration_since(asked));
+        request.wait = (!wait.is_zero()).then(|| wait.try_into().unwrap_or(longest));
+        // The Store can take the whole wait to answer, so the try's deadline includes it.
+        let deadline = settings.try_deadline.saturating_add(wait);
         let read = runtime.read_records_with_more(&request);
         let answer = tokio::time::timeout(deadline, read).await;
         drop(slot);
@@ -812,6 +813,95 @@ mod tests {
         assert_eq!(resolution.call_id, 2);
         tokio::time::sleep(Duration::from_secs(10)).await;
         assert!(results.try_recv().is_err());
+    }
+
+    fn read(call_id: u64, wait: Duration, check: bool) -> Request {
+        Request::Run(Call {
+            call_id,
+            seq: 1,
+            store: "mem".to_string(),
+            op: Op::Read(ReadCall {
+                stream: StreamRef {
+                    id: "s".to_string(),
+                    store: "mem".to_string(),
+                },
+                request: ReadRecordsRequest {
+                    stream_id: "s".to_string(),
+                    max_records: 1,
+                    max_bytes: 1000,
+                    ..Default::default()
+                },
+                wait,
+                check,
+                last_try: LastTry::default(),
+            }),
+        })
+    }
+
+    fn one_slot() -> StreamSettings {
+        StreamSettings {
+            max_concurrent_requests: 1,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_read_holds_its_slot_until_its_wait_ends() {
+        let (store, manager, mut results) = manager_with(one_slot()).await;
+        manager.dispatch("r", vec![read(1, Duration::from_secs(2), false), append(2)]);
+        tokio::time::sleep(Duration::from_millis(1900)).await;
+        assert!(matches!(store.requests()[..], [StoreRequest::Read(_)]));
+        let (_, resolution) = results.recv().await.unwrap();
+        assert_eq!(resolution.call_id, 1);
+        let (_, resolution) = results.recv().await.unwrap();
+        assert_eq!(resolution.call_id, 2);
+        assert_eq!(store.requests().len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_read_gives_its_slot_back() {
+        let (store, manager, mut results) = manager_with(one_slot()).await;
+        manager.dispatch(
+            "r",
+            vec![read(1, Duration::from_secs(100), false), append(2)],
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(store.requests().len(), 1);
+        manager.dispatch("r", vec![Request::Stop(1)]);
+        let (_, resolution) = results.recv().await.unwrap();
+        assert_eq!(resolution.call_id, 2);
+        assert_eq!(store.requests().len(), 2);
+        tokio::time::sleep(Duration::from_secs(200)).await;
+        assert!(results.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_check_holds_its_slot_until_the_store_answers() {
+        let (store, manager, mut results) = manager_with(one_slot()).await;
+        store.hold(StoreOp::Read);
+        manager.dispatch("r", vec![read(1, Duration::ZERO, true), append(2)]);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(store.requests().len(), 1);
+        store.release();
+        let (_, resolution) = results.recv().await.unwrap();
+        assert_eq!(resolution.call_id, 1);
+        let (_, resolution) = results.recv().await.unwrap();
+        assert_eq!(resolution.call_id, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_read_asks_for_only_the_wait_it_has_left_after_a_slot_wait() {
+        let (store, manager, mut results) = manager_with(one_slot()).await;
+        store.hold(StoreOp::Append);
+        manager.dispatch("r", vec![append(1), read(2, Duration::from_secs(2), false)]);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        store.release();
+        for _ in 0..2 {
+            results.recv().await.unwrap();
+        }
+        let reads = store.reads();
+        let wait: Duration = reads[0].wait.unwrap().try_into().unwrap();
+        assert!(wait <= Duration::from_secs(1), "{wait:?}");
     }
 
     #[tokio::test(start_paused = true)]

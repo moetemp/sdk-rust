@@ -2,8 +2,8 @@
 //!
 //! [`WorkflowStreamState`] holds the state machine of each append and the state of each read, and
 //! decides which call starts next, which activation delivers each result, and what each
-//! activation's markers record. It does no I/O: the Worker's [`StreamManager`](super::StreamManager)
-//! runs the Store calls it requests.
+//! activation's markers record. It does no I/O: the Worker's
+//! [`StreamManager`](super::StreamManager) runs the Store calls it requests.
 //!
 //! # Order
 //!
@@ -44,8 +44,8 @@
 //! its Stream has nothing new:
 //!
 //! * Read time: The reads of a Workflow Task hold it open only for its read time
-//!   (`StreamRuntimes::with_read_time`), which ends before the task's heartbeat, so a read alone never
-//!   holds a task until its heartbeat.
+//!   (`StreamRuntimes::with_read_time`), which ends before the task's heartbeat, so a read alone
+//!   never holds a task until its heartbeat.
 //! * Cut read: When the read time ends, a read that is waiting for a Record and has no answer yet
 //!   gets a page with no Records and `wait_cut` set, so Workflow code has an answer in this task
 //!   and can carry on. It reads again from the same offset if it still wants a Record. The Store

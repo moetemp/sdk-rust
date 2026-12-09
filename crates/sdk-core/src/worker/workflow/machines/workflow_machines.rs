@@ -583,7 +583,7 @@ impl WorkflowMachines {
     /// Returns true if the run can start a Local Activity or a Stream call now. A replay Worker
     /// never can. Its History can end in a Workflow Task that doesn't complete, which the machines
     /// treat as a live task, and a replay must not write to a Store.
-    fn can_execute_local_work(&self) -> bool {
+    pub(in crate::worker::workflow) fn can_execute_local_work(&self) -> bool {
         !self.replaying && !self.update_only_task && !self.worker_config.replay_only
     }
 
@@ -627,11 +627,9 @@ impl WorkflowMachines {
         self.streams.check_read_outage()
     }
 
-    /// The Worker's read time if the run can do live work, which a replay can't. The inner `None`
-    /// means the default read time.
-    pub(in crate::worker::workflow) fn live_stream_read_time(&self) -> Option<Option<Duration>> {
-        self.can_execute_local_work()
-            .then(|| self.streams.read_time())
+    /// The Worker's read time, or `None` for the default.
+    pub(in crate::worker::workflow) fn stream_read_time(&self) -> Option<Duration> {
+        self.streams.read_time()
     }
 
     /// Whether the Workflow Task has a command or a message for the server. A marker command

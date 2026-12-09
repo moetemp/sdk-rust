@@ -1093,7 +1093,8 @@ impl ManagedRun {
     }
 
     fn set_read_limit(&mut self) {
-        if let Some(read_time) = self.wfm.machines.live_stream_read_time()
+        // A replay does no live reads, so it has no read limit.
+        if self.wfm.machines.can_execute_local_work()
             && let Some(wft) = self.wft.as_ref()
             && let Some(timeout) = self
                 .wfm
@@ -1101,6 +1102,7 @@ impl ManagedRun {
                 .get_started_info()
                 .and_then(|attrs| attrs.workflow_task_timeout)
         {
+            let read_time = self.wfm.machines.stream_read_time();
             self.read_limit.set(read_time, wft.start_time, timeout);
         }
     }

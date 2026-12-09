@@ -328,7 +328,8 @@ pub struct StreamSettings {
     pub try_deadline: Duration,
     /// The most requests that the Worker has in flight to one Store at once, 100 by default. A call
     /// over the limit waits for a free slot, and a call that waits to retry gives its slot back.
-    /// Must be nonzero and at most
+    /// A read holds its slot while the Store holds its request, also during the read's wait, so
+    /// the limit must leave room for the reads that wait on the Store. Must be nonzero and at most
     /// [`Semaphore::MAX_PERMITS`](tokio::sync::Semaphore::MAX_PERMITS).
     #[builder(default = 100)]
     pub max_concurrent_requests: usize,
