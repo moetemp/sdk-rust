@@ -5,15 +5,14 @@
 //! A try hits an outage when the Store returns `StoreUnavailable` or doesn't answer within
 //! `try_deadline`. The call then backs off and resends the same request, so the Store can tell a
 //! resend from a new write. A call has no time limit of its own, because the Workflow Task bounds
-//! it. If a call is still waiting out an outage at the Workflow Task heartbeat, the run fails the
-//! task with `StreamStoreUnavailable` instead of completing it, since completing would force a new
-//! task that only adds events to History while the Store is down. The server then retries the
-//! task, and the new attempt resends the append. A call whose tokio task ends without an answer,
-//! as after a panic, also counts as an outage at the heartbeat. A read keeps its last failure in
-//! its [`LastTry`] instead, which the run checks when the read time ends, at the completion and at
-//! the heartbeat.
+//! it. If a call is still in an outage at the Workflow Task heartbeat, the run fails the task with
+//! `StreamStoreUnavailable` instead of completing it. [`StreamSettings`] says why. The server then
+//! retries the task, and the new attempt resends the append. A call whose tokio task ends without
+//! an answer, as after a panic, also counts as an outage at the heartbeat. A read keeps its last
+//! failure in its [`LastTry`] instead, which the run checks when the read time ends, at the
+//! completion and at the heartbeat.
 //!
-//! Any other answer is final: it's delivered to Workflow code and recorded in a marker.
+//! Any other answer is final. It's delivered to Workflow code and recorded in a marker.
 //!
 //! # Concurrency
 //!
@@ -192,7 +191,7 @@ impl StreamManager {
         requests: Vec<Request>,
         mut metrics: impl FnMut(&str) -> MetricsContext,
     ) {
-        // Hold the lock across each spawn: a call that finishes immediately removes its entry, so
+        // Hold the lock across each spawn. A call that finishes immediately removes its entry, so
         // the entry must exist first.
         let mut tasks = self.tasks.lock();
         for request in requests {
@@ -881,9 +880,12 @@ pub(super) mod tests {
         let (store, manager, mut results) = manager_with(settings).await;
         let down = AnyError::store_unavailable("The Store is down");
         store.fail(StoreOp::Append, down, 1);
+        let dispatched = tokio::time::Instant::now();
         manager.dispatch("r", vec![append(1), append(2)], no_metrics);
         let (_, first) = results.recv().await.unwrap();
         assert_eq!(first.call_id, 2);
+        // Call 2 doesn't wait for the retry wait of call 1, so no paused time has passed.
+        assert_eq!(dispatched.elapsed(), Duration::ZERO);
         let (_, second) = results.recv().await.unwrap();
         assert_eq!(second.call_id, 1);
     }

@@ -141,7 +141,7 @@ pub enum StreamRuntimesError {
          `tokio::sync::Semaphore::MAX_PERMITS`"
     )]
     MaxConcurrentRequests,
-    /// Settings name a Store that has no runtime.
+    /// The settings are for a Store that has no runtime.
     #[error("This Worker has no Stream runtime for {store}")]
     UnknownStore {
         /// The Store name, quoted, or "the empty name".
@@ -413,7 +413,7 @@ pub(crate) struct WorkflowTask {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum TaskState {
     /// No call starts and no live result is delivered. Results from History are still delivered,
-    /// and calls already running carry on.
+    /// and calls that already run continue.
     #[default]
     NoTask,
     /// Calls start, and new calls write as this task's attempt.
@@ -481,7 +481,6 @@ impl RunStreams {
         }
     }
 
-    /// Starts and stops the Store calls requested by the run's `WorkflowStreamState`.
     pub(super) fn dispatch(&mut self, requests: Vec<StreamRequest>) {
         if requests.is_empty() {
             return;
@@ -544,8 +543,7 @@ impl RunStreams {
             let input = LocalInputs::HeartbeatTimeout(run_id);
             let _ = local_tx.send(LocalInput { input, span });
         };
-        // The timer runs on the runs' thread, so an aborted timer sends nothing, and a timeout sent
-        // before the abort arrives before the run's next task.
+        // The timer runs on the runs' thread, so a run that aborts it can't race its send.
         tokio::spawn(Abortable::new(timer, abort));
     }
 }

@@ -2,8 +2,8 @@
 //!
 //! [`WorkflowStreamState`] holds the state machine of each append and the state of each read, and
 //! decides which call starts next, which activation delivers each result, and what each
-//! activation's markers record. It does no I/O: the Worker's
-//! [`StreamManager`](super::StreamManager) runs the Store calls it requests.
+//! activation's markers record. It does no I/O. The Worker's
+//! [`StreamManager`](super::StreamManager) runs the Store calls that it requests.
 //!
 //! # Order
 //!
@@ -26,8 +26,8 @@
 //! hasn't issued yet waits for that command. Once replay is over, every append whose result isn't
 //! in History goes live, in `seq` order, and so does every read.
 //!
-//! The live calls of a cached run can't take a result recorded by another attempt or Worker:
-//! they wait for their own Store calls, and only replaying calls take results from History. So
+//! The live calls of a cached run can't take a result recorded by another attempt or Worker.
+//! They wait for their own Store calls, and only replaying calls take results from History. So
 //! when another attempt or Worker completes a Workflow Task of the run and records a Stream marker,
 //! the run is evicted and its replacement replays from History.
 //!
@@ -102,8 +102,8 @@ use std::{
 use temporalio_common::protos::{
     coresdk::{
         external_data::{
-            StreamAppendMarkerData, StreamAppendOrigin, StreamAppendResult, StreamFailure,
-            StreamReadMarkerData, StreamReadResult,
+            StreamAppendMarkerData, StreamAppendResult, StreamFailure, StreamReadMarkerData,
+            StreamReadResult,
         },
         workflow_activation::workflow_activation_job,
         workflow_commands::{AppendToStream, ReadStream},
@@ -292,8 +292,7 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     /// The run's Producer ids. Each append fills in the Workflow Task it started in.
     producer: WorkflowProducer,
     runtimes: StreamRuntimes,
-    /// Set once a command ends the Workflow or another attempt or Worker overtakes the cached run.
-    /// After that, no call starts and no result is delivered.
+    /// Set by [`Self::stop`]. After that, no call starts and no result is delivered.
     stopped: bool,
     task: TaskState,
     /// Maps `seq` to its append, until History has the marker event with the append's result. A
@@ -377,7 +376,6 @@ impl WorkflowStreamState {
         }
     }
 
-    /// Opening a task starts the head of each queue and each waiting read.
     pub(crate) fn set_task(&mut self, state: TaskState) {
         if state == TaskState::NoTask {
             self.marked = false;
@@ -423,7 +421,7 @@ impl WorkflowStreamState {
         }
     }
 
-    /// Handles a new `AppendToStream` command. A `held` append can't start a Store call: during
+    /// Handles a new `AppendToStream` command. A `held` append can't start a Store call. During
     /// replay it waits for its result from History or for replay to end, and on a replay Worker it
     /// never runs.
     pub(crate) fn append(
@@ -665,11 +663,10 @@ impl WorkflowStreamState {
             });
         }
         if self.task.task().is_some() {
-            // `deliverable` keeps each read marker under its size limit, but not the append
-            // marker. One activation can deliver any number of append results, and Core doesn't
-            // limit the size of their marker. If the marker is larger than the server's blob size
-            // limit, 2 MiB by default, the server terminates the Workflow. This is a known limit
-            // for now.
+            // `deliverable` keeps each read marker under its size limit, but Core doesn't limit the
+            // size of the append marker. Each append result has a bounded size, and one activation
+            // delivers only a few results per Stream. A marker over the namespace's payload size
+            // limit fails the Workflow Task when Core sends the completion.
             for (call, sub_index) in self.deliverable() {
                 self.done.remove(&call);
                 jobs.push(match call {
@@ -829,12 +826,8 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// Drops every append whose result Workflow code hasn't received, and stops its Store call, if
-    /// any. Called when a command ends the Workflow, as for a running Local Activity, and when the
-    /// run is evicted because a new Workflow Task has a Stream marker from another attempt or
-    /// Worker. The run's replacement then replays History and resends the dropped appends that
-    /// have no result there. Delivered appends stay until History has their marker event. Other
-    /// evictions only cancel the Store calls.
+    /// Drops every read and every append whose result Workflow code hasn't received, and stops
+    /// their Store calls. A delivered append stays until History has its marker event.
     pub(crate) fn stop(&mut self) {
         // A call not yet handed to the manager must not start.
         self.requests
@@ -1076,16 +1069,6 @@ impl WorkflowStreamState {
         (!self.read_marker.reads.is_empty()).then(|| mem::take(&mut self.read_marker))
     }
 
-    /// The current Workflow Task as an origin, if Workflow code is still waiting for the result
-    /// of an append that started in it.
-    fn pending_origin(&self) -> Option<StreamAppendOrigin> {
-        let task = self.task.task()?;
-        self.appends
-            .values()
-            .any(|append| !append.is_delivered() && append.origin() == Some(task))
-            .then(|| task.into())
-    }
-
     /// Returns the marker with no results that a Workflow Task completion needs, in three cases:
     ///
     /// * An append started in this task and is unfinished: The marker records the task as that
@@ -1105,7 +1088,11 @@ impl WorkflowStreamState {
         has_command_event: bool,
         chunking_disabled: bool,
     ) -> Option<PeekedMarker> {
-        let pending_origin = self.pending_origin();
+        let started_here = |task: &WorkflowTask| {
+            let mut appends = self.appends.values();
+            appends.any(|append| !append.is_delivered() && append.origin() == Some(*task))
+        };
+        let pending_origin = self.task.task().filter(started_here).map(Into::into);
         if self.marked && pending_origin.is_none() {
             return None;
         }
@@ -1239,8 +1226,6 @@ impl WorkflowStreamState {
         self.requests.push(Request::Run(call));
     }
 
-    /// Starts the head of each queue and each waiting read. Called when a Workflow Task opens and
-    /// when replay ends.
     fn start_heads(&mut self) {
         if self.task.task().is_none() {
             return;
@@ -1332,14 +1317,9 @@ impl WorkflowStreamState {
 /// Checks that `seq` is above the last one of its kind. A repeated `seq` would give two appends
 /// one request id, and a Store would treat the second as a resend of the first.
 fn next_seq(kind: &str, seq: u32, last: &mut u32) -> Result<(), WFMachinesError> {
-    if seq == 0 {
-        return Err(WFMachinesError::Fatal(format!(
-            "Stream {kind} has seq 0, and a seq starts at 1"
-        )));
-    }
     if seq <= *last {
         return Err(WFMachinesError::Fatal(format!(
-            "Stream {kind} {seq} came after {kind} {last}"
+            "Stream {kind} has seq {seq}, and it must be greater than {last}"
         )));
     }
     *last = seq;

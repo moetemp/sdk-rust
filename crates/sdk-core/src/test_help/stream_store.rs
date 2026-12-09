@@ -77,6 +77,8 @@ struct State {
     let_go: usize,
     /// Whether reads block their thread until [`MemoryStore::unblock`].
     blocking: bool,
+    /// How many reads block their thread now.
+    blocked: usize,
 }
 
 /// How many recent batches per Producer and Stream are kept for resend detection. A resend of an
@@ -177,6 +179,11 @@ impl MemoryStore {
         self.unblocked.notify_all();
     }
 
+    /// The number of reads that block their thread now, after [`Self::block_reads`].
+    pub fn blocked_reads(&self) -> usize {
+        self.state.lock().blocked
+    }
+
     /// Returns the number of reads that have passed the gate.
     pub fn reads_let_go(&self) -> usize {
         self.state.lock().let_go
@@ -200,6 +207,12 @@ impl MemoryStore {
         tokio::time::timeout(Duration::from_secs(30), wait)
             .await
             .expect("The wait timed out");
+    }
+
+    /// The number of calls that arrived and haven't passed the holds. A call that Core cancelled
+    /// doesn't count.
+    pub fn pending_calls(&self) -> usize {
+        self.released.receiver_count()
     }
 
     /// Records of Stream `id`, in order.
@@ -404,8 +417,15 @@ impl StreamStore for MemoryStore {
                 .await?;
             {
                 let mut state = self.state.lock();
-                while state.blocking {
-                    self.unblocked.wait(&mut state);
+                if state.blocking {
+                    // The wait releases the lock, so `blocked_reads` sees the count only once this
+                    // read waits.
+                    state.blocked += 1;
+                    self.changes.send_modify(|count| *count += 1);
+                    while state.blocking {
+                        self.unblocked.wait(&mut state);
+                    }
+                    state.blocked -= 1;
                 }
             }
             let wait = request
