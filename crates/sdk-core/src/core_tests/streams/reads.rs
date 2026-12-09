@@ -655,6 +655,96 @@ async fn a_read_outage_at_the_heartbeat_fails_the_task() {
     run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
+// The heartbeat comes while Workflow code holds an activation and read 1 waits out an outage on
+// Stream "s". So the completion of that activation fails the Workflow Task, and append 3 in that
+// completion must not reach the Store. The retry would write it again as a new attempt. The Store
+// holds the read's first try past the read limit, as in the test above.
+#[tokio::test]
+async fn a_completion_that_fails_at_a_read_outage_starts_no_store_call() {
+    let store = store(&["s", "b", "c"]).await;
+    store.hold(Op::Read);
+    let mut opts = StartOpts::new(&store);
+    opts.fails = 1;
+    let run = start(history(Duration::from_secs(2)), opts);
+    let init = run.worker.poll_workflow_activation().await.unwrap();
+    let first: Workflow = |_| vec![read(1, "s", &[], Duration::ZERO).into(), append(2, "c")];
+    respond(&run.worker, &init, first).await;
+    let resolved = run.worker.poll_workflow_activation().await.unwrap();
+    assert!(resolves_append(&resolved, 2), "{resolved:?}");
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let down = StreamError::store_unavailable("The Store is down");
+    store.fail(Op::Read, down, usize::MAX);
+    store.release();
+    // The heartbeat is due 1.6 s into the Workflow Task.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    respond(&run.worker, &resolved, |_| vec![append(3, "b")]).await;
+    let driven = tokio::time::timeout(Duration::from_secs(10), run.drive(|_| vec![])).await;
+    assert!(driven.expect("The run was never evicted").is_empty());
+    let expected = format!(
+        "StreamStoreUnavailable: read of Stream \"s\" on Store \"{STORE}\": \
+         stream_store_unavailable: The Store is down"
+    );
+    let failed = run.failed.lock().clone();
+    assert_eq!(
+        failed,
+        [(
+            WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure,
+            expected
+        )]
+    );
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    assert_eq!(calls_at(&store), ["c"]);
+}
+
+// The tokio task of read 1 dies, so the next completion fails the Workflow Task before it starts
+// append 4. The Store answers append 3 while Core reports that failure. That answer must not start
+// append 4 as the failing attempt, or the retry would write its Records again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_completion_that_fails_at_a_dead_read_starts_no_store_call() {
+    let store = store(&["s", "a", "b", "c"]).await;
+    store.panic_once(Op::Read);
+    store.hold_stream("a");
+    let mut opts = StartOpts::new(&store);
+    opts.fails = 1;
+    opts.configure = Box::new(long_try_deadline);
+    opts.on_fail = |store| {
+        store.release_stream("a");
+        wait_for_records(store, "b", 1);
+    };
+    let run = start(history(Duration::from_secs(60)), opts);
+    let init = run.worker.poll_workflow_activation().await.unwrap();
+    let first: Workflow = |_| {
+        let read = read(1, "s", &[], Duration::from_secs(60));
+        vec![read.into(), append(2, "c"), append(3, "a")]
+    };
+    respond(&run.worker, &init, first).await;
+    let resolved = run.worker.poll_workflow_activation().await.unwrap();
+    assert!(resolves_append(&resolved, 2), "{resolved:?}");
+    // The read's task panics as the Store records its request.
+    let read_sent = |store: &MemoryStore| {
+        store
+            .requests()
+            .iter()
+            .any(|request| matches!(request, Request::Read(_)))
+    };
+    store.wait_until(read_sent).await;
+    tokio::task::yield_now().await;
+    respond(&run.worker, &resolved, |_| vec![append(4, "b")]).await;
+    let driven = tokio::time::timeout(Duration::from_secs(10), run.drive(|_| vec![])).await;
+    assert!(driven.expect("The run was never evicted").is_empty());
+    let failed = run.failed.lock().clone();
+    assert_eq!(
+        failed,
+        [(
+            WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure,
+            "StreamStoreUnavailable: A Stream Store task ended without a result".to_string()
+        )]
+    );
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    assert_eq!(calls_at(&store), ["a", "c"]);
+    assert_eq!(store.records("a"), []);
+}
+
 // Only the Store can say that a Stream has no Record past the offset of a read with no wait, so the
 // read limit doesn't end such a read while its try is waiting, though past the limit the read no
 // longer holds the task open. The read gets a check before the task completes, and the completion
@@ -3152,8 +3242,8 @@ async fn workflow_reads_respect_the_hard_record_byte_limit(#[values(0, 1)] over:
 // Task, which delivers the read's page.
 //
 // The heartbeat timer runs on real time in the Local Activity manager, and nothing outside the run
-// sees it fire, so neither paused time nor a signal can drive it. The test holds the activation past
-// the heartbeat instead, and checks that it got the activation before the heartbeat was due.
+// sees it fire, so neither paused time nor a signal can drive it. The test holds the activation
+// past the heartbeat instead, and checks that it got the activation before the heartbeat was due.
 #[tokio::test]
 async fn a_read_issued_after_a_heartbeat_gets_its_page_in_the_next_task() {
     let store = store(&["s"]).await;
