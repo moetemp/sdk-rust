@@ -4,8 +4,8 @@
 //! them, each with the activation's index. For example, if Workflow code receives the results of
 //! appends 1 and 2 in one activation and of append 3 in the next, the completion has two markers:
 //! one for 1 and 2, and one for 3. Replay then delivers 1 and 2 together and 3 after them, as the
-//! first run did. A burst of results adds one event to History, not one per append. A
-//! `core_stream_read` marker records the read results of an activation the same way.
+//! first run did. Results that arrive together, from appends to several Streams, add one event to
+//! History. A `core_stream_read` marker records the read results of an activation the same way.
 //!
 //! A marker with no results is also recorded when a Workflow Task completes while an append or a
 //! read is still waiting for its result. See `WorkflowStreamState::take_completion_marker` for
@@ -15,7 +15,7 @@
 //!
 //! Each command sent to the server has one machine, which receives the History event that answers
 //! it. An append or a read sends no command, and one marker holds the results of several calls,
-//! or none, so no call can own the marker command. This machine owns it: it checks that History
+//! or none, so no call can own the marker command. This machine owns it. It checks that History
 //! has the marker it sent and passes the marker event to each append the marker holds. Reads need
 //! no marker event, because a read is done once Workflow code has its result.
 //!

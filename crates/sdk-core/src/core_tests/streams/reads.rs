@@ -697,8 +697,9 @@ async fn a_completion_that_fails_at_a_read_outage_starts_no_store_call() {
 }
 
 // The tokio task of read 1 dies, so the next completion fails the Workflow Task before it starts
-// append 4. The Store answers append 3 while Core reports that failure. That answer must not start
-// append 4 as the failing attempt, or the retry would write its Records again.
+// append 4. Core evicts the run only after it reports the failure. Until then an answer to append 3
+// could start append 4 as the failed attempt, and the retry would write its Records again. So the
+// run cancels append 3 before the report.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_completion_that_fails_at_a_dead_read_starts_no_store_call() {
     let store = store(&["s", "a", "b", "c"]).await;
@@ -707,9 +708,14 @@ async fn a_completion_that_fails_at_a_dead_read_starts_no_store_call() {
     let mut opts = StartOpts::new(&store);
     opts.fails = 1;
     opts.configure = Box::new(long_try_deadline);
+    // The hook blocks the report. Stream "a" stays held, so the call of append 3 can only end by
+    // a cancel.
     opts.on_fail = |store| {
-        store.release_stream("a");
-        wait_for_records(store, "b", 1);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while store.pending_calls() > 0 {
+            assert!(Instant::now() < deadline, "The run didn't cancel its call");
+            std::thread::yield_now();
+        }
     };
     let run = start(history(Duration::from_secs(60)), opts);
     let init = run.worker.poll_workflow_activation().await.unwrap();
@@ -720,15 +726,23 @@ async fn a_completion_that_fails_at_a_dead_read_starts_no_store_call() {
     respond(&run.worker, &init, first).await;
     let resolved = run.worker.poll_workflow_activation().await.unwrap();
     assert!(resolves_append(&resolved, 2), "{resolved:?}");
-    // The read's task panics as the Store records its request.
+    // The read's task panics as the Store records its request, and the Store drops the read's call
+    // as the task ends. Only append 3 is left, held on Stream "a". The drop sends no change to
+    // `wait_until`, so this loop checks the count itself.
     let read_sent = |store: &MemoryStore| {
         store
             .requests()
             .iter()
             .any(|request| matches!(request, Request::Read(_)))
     };
-    store.wait_until(read_sent).await;
-    tokio::task::yield_now().await;
+    let parked = async {
+        while !(read_sent(&store) && calls_at(&store) == ["a", "c"] && store.pending_calls() == 1) {
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), parked)
+        .await
+        .expect("The read's task never ended");
     respond(&run.worker, &resolved, |_| vec![append(4, "b")]).await;
     let driven = tokio::time::timeout(Duration::from_secs(10), run.drive(|_| vec![])).await;
     assert!(driven.expect("The run was never evicted").is_empty());
