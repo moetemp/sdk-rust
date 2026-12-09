@@ -55,7 +55,7 @@ async fn fill(store: &MemoryStore, id: &str, count: usize) {
         producer: client(),
         records,
     };
-    store.append_records(append, String::new()).await.unwrap();
+    store.append_records(&append, "").await.unwrap();
 }
 
 /// Appends a Record whose body has `size` bytes to the Stream `id` as a client.
@@ -69,7 +69,7 @@ async fn append_sized(store: &MemoryStore, id: &str, size: usize) {
         producer: client(),
         records: vec![AppendRecord { body: Some(body) }],
     };
-    store.append_records(append, String::new()).await.unwrap();
+    store.append_records(&append, "").await.unwrap();
 }
 
 /// A read of Stream `id` after `after_offset` that asks the Store to wait up to `wait` for a
@@ -272,7 +272,7 @@ async fn a_read_that_the_read_time_cuts_keeps_the_order_of_the_inputs(
     let read_time = Duration::from_secs(2);
     let mut opts = StartOpts::new(&store);
     opts.configure = Box::new(move |wc| {
-        change_settings(wc, |s| s.read_time = Some(read_time));
+        set_read_time(wc, Some(read_time));
     });
     let begin = Instant::now();
     let run = start(history(Duration::from_secs(60)), opts);
@@ -1320,7 +1320,7 @@ async fn first_run_with_peeked_results(
     opts.chunking_off = !chunking;
     // With the default read time (half the Workflow Task timeout), only the Store and Local
     // Activities end a wait, so each page gets its own task.
-    opts.configure = Box::new(|wc| change_settings(wc, |s| s.read_time = None));
+    opts.configure = Box::new(|wc| set_read_time(wc, None));
     // The server answers each completion with the next task, except the one that starts timer 1.
     opts.eager = Some(Box::new(move |completion, t| {
         let ends = completion.commands.iter().any(|command| {

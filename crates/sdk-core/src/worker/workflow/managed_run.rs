@@ -1093,7 +1093,7 @@ impl ManagedRun {
     }
 
     fn set_read_limit(&mut self) {
-        if let Some(settings) = self.wfm.machines.live_stream_settings()
+        if let Some(read_time) = self.wfm.machines.live_stream_read_time()
             && let Some(wft) = self.wft.as_ref()
             && let Some(timeout) = self
                 .wfm
@@ -1101,7 +1101,7 @@ impl ManagedRun {
                 .get_started_info()
                 .and_then(|attrs| attrs.workflow_task_timeout)
         {
-            self.read_limit.set(&settings, wft.start_time, timeout);
+            self.read_limit.set(read_time, wft.start_time, timeout);
         }
     }
 
@@ -1146,7 +1146,7 @@ impl ManagedRun {
     /// Stream marker, the run is out of date. Then it also stops its Stream calls and asks for an
     /// eviction. Its replacement takes the task and replays the marker from History.
     pub(super) fn buffer_or_return_wft(&mut self, work: PermittedWFT) -> IncomingWft {
-        if self.missed_task_with_stream_marker(&work.work) {
+        if self.missed_task_with_stream_results(&work.work) {
             return IncomingWft::Evicting(self.evict_and_buffer(work));
         }
         let about_to_issue_evict = self.trying_to_evict.is_some();
@@ -1171,10 +1171,10 @@ impl ManagedRun {
 
     /// Whether another attempt or Worker completed a Workflow Task in place of this run, and the
     /// events in `work` include a Stream marker or the run has a live Stream result for the next
-    /// task. A cached run can't apply a result it didn't write (see the `streams::calls`
-    /// docs), so it must replay from History. Checking up front saves a failed Workflow Task:
-    /// otherwise the machines fail the task at the recorded result, and the run replays then.
-    pub(super) fn stream_work_is_stale_for(&self, work: &PreparedWFT) -> bool {
+    /// task. A cached run can't apply a result it didn't write (see the `streams::calls` docs), so
+    /// it must replay from History. Checking up front saves a failed Workflow Task. Otherwise the
+    /// machines fail the task at the recorded result, and the run replays then.
+    fn missed_task_with_stream_results(&self, work: &PreparedWFT) -> bool {
         let machines = &self.wfm.machines;
         let update = &work.update;
         // The server hands out a task only once the previous one is over, so if the run holds an

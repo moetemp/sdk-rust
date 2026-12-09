@@ -384,11 +384,7 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
     mock.worker_cfg(|wc| {
         wc.max_cached_workflows = cache;
         // A read that gets no answer ends at its read limit, so a short limit keeps tests fast.
-        let settings = StreamSettings {
-            read_time: Some(Duration::from_millis(250)),
-            ..runtimes.settings()
-        };
-        wc.stream_runtimes = runtimes.with_settings(settings).unwrap();
+        wc.stream_runtimes = runtimes.with_read_time(Duration::from_millis(250)).unwrap();
         if from_channel {
             // One History fetch at a time keeps the poller from pulling the next Workflow Task off
             // the channel before the previous one is processed.
@@ -957,9 +953,13 @@ fn the_store_under_the_empty_name(wc: &mut WorkerConfig) {
         ("other".to_string(), Arc::new(other)),
     ])
     .unwrap();
-    wc.stream_runtimes = runtimes
-        .with_settings(wc.stream_runtimes.settings())
+    let mut runtimes = runtimes
+        .with_settings(wc.stream_runtimes.settings(STORE))
         .unwrap();
+    if let Some(time) = wc.stream_runtimes.read_time() {
+        runtimes = runtimes.with_read_time(time).unwrap();
+    }
+    wc.stream_runtimes = runtimes;
 }
 
 // A History can end in a Workflow Task that never completed. The machines treat that task as
@@ -1377,9 +1377,18 @@ fn written(store: &MemoryStore, call: &EndingCall) -> bool {
     !store.records(&call.stream).is_empty()
 }
 
+/// Sets the read time of `wc`, or clears it so the default applies.
+fn set_read_time(wc: &mut WorkerConfig, time: Option<Duration>) {
+    let runtimes = wc.stream_runtimes.clone();
+    wc.stream_runtimes = match time {
+        Some(time) => runtimes.with_read_time(time).unwrap(),
+        None => runtimes.without_read_time(),
+    };
+}
+
 /// Changes the Stream settings of `wc`, keeping the others.
 fn change_settings(wc: &mut WorkerConfig, change: impl FnOnce(&mut StreamSettings)) {
-    let mut settings = wc.stream_runtimes.settings();
+    let mut settings = wc.stream_runtimes.settings(STORE);
     change(&mut settings);
     wc.stream_runtimes = wc.stream_runtimes.clone().with_settings(settings).unwrap();
 }
@@ -1631,7 +1640,7 @@ async fn a_panicked_waiting_read_fails_its_task_at_the_read_limit() {
     let mut opts = StartOpts::new(&store);
     opts.fails = 1;
     opts.configure = Box::new(|wc| {
-        change_settings(wc, |s| s.read_time = Some(Duration::from_millis(200)));
+        set_read_time(wc, Some(Duration::from_millis(200)));
     });
     // The task heartbeat is due long after the read limit.
     let run = start(history(Duration::from_secs(60)), opts);
@@ -1674,7 +1683,7 @@ async fn a_panicked_waiting_read_fails_its_task_at_the_read_limit_while_lang_hol
     let mut opts = StartOpts::new(&store);
     opts.fails = 1;
     opts.configure = Box::new(|wc| {
-        change_settings(wc, |s| s.read_time = Some(Duration::from_millis(200)));
+        set_read_time(wc, Some(Duration::from_millis(200)));
     });
     let run = start(history(Duration::from_secs(60)), opts);
     let worker = &run.worker;

@@ -395,10 +395,10 @@ impl StreamStore for MemoryStore {
         })
     }
 
-    fn read_records(
-        &self,
-        request: ReadRecordsRequest,
-    ) -> BoxFuture<'_, Result<ReadRecordsResponse, ReadError>> {
+    fn read_records<'a>(
+        &'a self,
+        request: &'a ReadRecordsRequest,
+    ) -> BoxFuture<'a, Result<ReadRecordsResponse, ReadError>> {
         Box::pin(async move {
             self.arrive(Op::Read, Request::Read(request.clone()))
                 .await?;

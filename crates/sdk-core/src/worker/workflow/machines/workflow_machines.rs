@@ -45,8 +45,8 @@ use crate::{
             },
             nondeterminism,
             streams::{
-                PeekedMarker, READ_WAIT_SHARE, ReplayReads, StreamJob, StreamRequest,
-                StreamSettings, TaskState, WorkflowStreamState, peeked_marker,
+                PeekedMarker, READ_WAIT_SHARE, ReplayReads, StreamJob, StreamRequest, TaskState,
+                WorkflowStreamState, peeked_marker,
             },
         },
     },
@@ -627,9 +627,11 @@ impl WorkflowMachines {
         self.streams.check_read_outage()
     }
 
-    pub(in crate::worker::workflow) fn live_stream_settings(&self) -> Option<StreamSettings> {
+    /// The Worker's read time if the run can do live work, which a replay can't. The inner `None`
+    /// means the default read time.
+    pub(in crate::worker::workflow) fn live_stream_read_time(&self) -> Option<Option<Duration>> {
         self.can_execute_local_work()
-            .then(|| self.streams.settings())
+            .then(|| self.streams.read_time())
     }
 
     /// Whether the Workflow Task has a command or a message for the server. A marker command

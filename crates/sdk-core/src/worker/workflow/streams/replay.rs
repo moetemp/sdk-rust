@@ -49,10 +49,7 @@ use temporalio_common::protos::{
 };
 use temporalio_streams::{
     AnyReason, ReadReason,
-    proto::{
-        StreamRecord,
-        sdk::{ReadRecordsRequest, StreamRef},
-    },
+    proto::{ReadRecordsRequest, StreamRecord, sdk::StreamRef},
     record::field_len,
 };
 use tokio::{sync::watch, time::Instant};
@@ -395,7 +392,7 @@ impl ReplayReader {
                 range()
             ))));
         }
-        let settings = self.runtimes.settings();
+        let settings = self.runtimes.settings(&stream.store);
         let bound = self.runtimes.read_bounds.replay_retry_bound;
         let recorded = usize::try_from(entry.record_bytes).unwrap_or(usize::MAX);
         let mut records: Vec<StreamRecord> = vec![];
@@ -545,8 +542,7 @@ mod tests {
         },
     };
     use temporalio_streams::{
-        ReadError, ReadReason, StreamError, StreamRuntime, proto::ReadRecordsRequest as StoreRead,
-        record::StoreLimits,
+        ReadError, ReadReason, StreamError, StreamRuntime, record::StoreLimits,
     };
 
     /// How the Store of a replay differs from the Store of the first run.
@@ -743,7 +739,7 @@ mod tests {
         }
         let tries = Tries::default();
         let kept = tries.clone();
-        let fault = move |rng: &mut StdRng, _: &StoreRead| {
+        let fault = move |rng: &mut StdRng, _: &ReadRecordsRequest| {
             let now = Instant::now();
             let fails = |error| Some(Fault::Fails(error));
             let (fault, failed) = match kind {
@@ -1000,7 +996,7 @@ mod tests {
         bounds: ReadBounds,
         limits: StoreLimits,
         edit: impl FnOnce(&mut StreamReadPage),
-        fault: impl FnMut(&mut StdRng, &StoreRead) -> Option<Fault> + Send + 'static,
+        fault: impl FnMut(&mut StdRng, &ReadRecordsRequest) -> Option<Fault> + Send + 'static,
     ) -> MarkerReads {
         let stream = StreamRef {
             id: "s".to_string(),
@@ -1112,7 +1108,7 @@ mod tests {
             ..Default::default()
         };
         let mut failed = false;
-        let fault = move |_: &mut StdRng, _: &StoreRead| {
+        let fault = move |_: &mut StdRng, _: &ReadRecordsRequest| {
             let down = StreamError::store_unavailable("Down");
             (!std::mem::replace(&mut failed, true)).then_some(Fault::Fails(down))
         };

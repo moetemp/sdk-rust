@@ -21,7 +21,9 @@
 //! its runs. Each Store has its own limit, so a slow Store can't take the slots of another one. A
 //! call over the limit waits for a free slot, and a call that waits to retry gives its slot back.
 //! The wait for a slot isn't an outage. A call that waits for a slot fails its Workflow Task at
-//! the heartbeat only if an earlier try hit an outage.
+//! the heartbeat only if an earlier try hit an outage. A read holds its slot for as long as the
+//! Store holds its request, also during the read's wait, so a Store's limit must leave room for
+//! the reads that wait on it.
 
 use super::{ReadBounds, StreamRuntimes, StreamSettings, read::ReadDone};
 use crate::worker::workflow::WFMachinesError;
@@ -47,12 +49,9 @@ use temporalio_common::protos::{
 };
 use temporalio_streams::{
     AnyReason, ReadError, ReadPage, StreamError, StreamRuntime,
-    proto::{
-        StreamErrorReason,
-        sdk::{AppendRecordsRequest, ReadRecordsRequest},
-    },
+    proto::{AppendRecordsRequest, ReadRecordsRequest, StreamErrorReason, sdk::StreamRef},
 };
-use tokio::{runtime::Handle, task::AbortHandle, time::Instant};
+use tokio::{runtime::Handle, sync::Semaphore, task::AbortHandle, time::Instant};
 
 /// Maximum failure message length in bytes, as delivered to Workflow code and recorded in a
 /// marker. A Store can return error text of any size, and History keeps the message in the marker.
@@ -102,6 +101,8 @@ pub(crate) enum Op {
 
 #[derive(Debug)]
 pub(crate) struct ReadCall {
+    /// The ref of the command, which the read's marker entry keeps.
+    pub(crate) stream: StreamRef,
     /// Sent by each try.
     pub(crate) request: ReadRecordsRequest,
     /// How long to wait for a Record.
@@ -257,18 +258,18 @@ impl StreamManager {
             store,
             op,
         } = call;
-        let (what, stream) = match &op {
-            Op::Append(request, _) => ("append", &request.stream_ref),
-            Op::Read(read) => ("read", &read.request.stream_ref),
+        let (what, stream_id) = match &op {
+            Op::Append(request, _) => ("append", &request.stream_id),
+            Op::Read(read) => ("read", &read.request.stream_id),
         };
-        let stream_id = stream.as_ref().map_or("", |stream| &stream.id);
         let runtime = self
             .runtimes
             .get(&store)
             .cloned()
             .expect("The run starts no call on a Store with no runtime");
-        let settings = self.runtimes.settings();
+        let settings = self.runtimes.settings(&store);
         let bounds = self.runtimes.read_bounds;
+        let slots = self.slots[&store].clone();
         let note = Note {
             tasks: self.tasks.clone(),
             run_id: run_id.to_string(),
@@ -277,7 +278,7 @@ impl StreamManager {
         };
         let sink = self.sink.clone();
         let task = self.handle.spawn(async move {
-            let outcome = run(&runtime, seq, op, settings, bounds, &note).await;
+            let outcome = run(&runtime, seq, op, settings, bounds, &slots, &note).await;
             if note.end() {
                 sink(
                     note.run_id,
@@ -309,6 +310,7 @@ async fn run(
     op: Op,
     settings: StreamSettings,
     bounds: ReadBounds,
+    slots: &Semaphore,
     note: &Note,
 ) -> Outcome {
     match op {
@@ -323,14 +325,10 @@ async fn run(
                 Err(error) => stream_append_result::Result::Failure(recorded(&error)),
             })
         }
-        Op::Read(read) => {
-            let stream = read
-                .request
-                .stream_ref
-                .clone()
-                .expect("A read has the ref of its command");
+        Op::Read(mut read) => {
+            let stream = std::mem::take(&mut read.stream);
             let after_offset = read.request.after_offset.clone();
-            let page = read_page(runtime, read, settings, bounds).await;
+            let page = read_page(runtime, read, settings, bounds, slots).await;
             let page = page
                 .and_then(|page| {
                     // The runtime returns one Record even if it's over the request's `max_bytes`, but
@@ -363,17 +361,24 @@ async fn read_page(
     read: ReadCall,
     settings: StreamSettings,
     bounds: ReadBounds,
+    slots: &Semaphore,
 ) -> Result<ReadPage, ReadError> {
     let ReadCall {
         mut request,
         wait,
         check,
         last_try,
+        ..
     } = read;
     if check {
         request.wait = None;
         let deadline = bounds.read_check_deadline;
-        return match tokio::time::timeout(deadline, runtime.read_records_with_more(request)).await {
+        let _slot = slots
+            .acquire()
+            .await
+            .expect("The manager never closes its slots");
+        return match tokio::time::timeout(deadline, runtime.read_records_with_more(&request)).await
+        {
             Ok(answer) => answer,
             Err(_) => Err(StreamError::store_unavailable(format!(
                 "The Store gave no answer in {deadline:?}"
@@ -392,9 +397,16 @@ async fn read_page(
         request.wait = (!wait.is_zero()).then(|| wait.try_into().unwrap_or(longest));
         // The Store can take the whole wait to answer, so the try's deadline includes it.
         let deadline = settings.try_deadline.saturating_add(wait);
+        // A read holds its slot while the Store holds its request, so also during its wait.
+        let slot = slots
+            .acquire()
+            .await
+            .expect("The manager never closes its slots");
         let asked = Instant::now();
         let read = runtime.read_records_with_more(&request);
-        let answer = match tokio::time::timeout(deadline, read).await {
+        let answer = tokio::time::timeout(deadline, read).await;
+        drop(slot);
+        let answer = match answer {
             Ok(Err(error)) if !is_outage(&error) => {
                 *last_try.lock() = None;
                 return Err(error);
@@ -597,9 +609,8 @@ mod tests {
     use temporalio_streams::{
         AnyError, ReadReason, StreamStore,
         proto::{
-            AppendRecord, CreateStreamRequest, Producer, ReadRecordsRequest as StoreRead,
-            StreamErrorDetails, StreamRecord, WorkflowProducer, WorkflowTaskAttempt,
-            producer::Kind, sdk::StreamRef,
+            AppendRecord, CreateStreamRequest, Producer, StreamErrorDetails, StreamRecord,
+            WorkflowProducer, WorkflowTaskAttempt, producer::Kind,
         },
         record::{StoreLimits, field_len},
     };
@@ -985,7 +996,7 @@ mod tests {
             let fails = rng.random_bool(0.3);
             let reading = Arc::new(Mutex::new(Reading::default()));
             let checked = reading.clone();
-            let fault = move |rng: &mut StdRng, request: &StoreRead| {
+            let fault = move |rng: &mut StdRng, request: &ReadRecordsRequest| {
                 let mut reading = checked.lock();
                 // The Store waits at most the time that the read has left.
                 let left = reading.wait_until.map_or(Duration::MAX, |until| {
@@ -1043,7 +1054,7 @@ mod tests {
                     reading.answers = 0;
                 }
                 let request = ReadRecordsRequest {
-                    stream_ref: Some(stream()),
+                    stream_id: "s".to_string(),
                     after_offset: cursor.clone(),
                     max_records,
                     max_bytes,
@@ -1051,6 +1062,10 @@ mod tests {
                 };
                 let last_try = LastTry::default();
                 let read = ReadCall {
+                    stream: StreamRef {
+                        id: "s".to_string(),
+                        store: "mem".to_string(),
+                    },
                     request,
                     wait,
                     check: false,

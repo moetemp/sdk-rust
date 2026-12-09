@@ -26,9 +26,9 @@
 //! hasn't issued yet waits for that command. Once replay is over, every append whose result isn't
 //! in History goes live, in `seq` order, and so does every read.
 //!
-//! A cached run can't take a result recorded by another attempt or Worker: its live calls wait
-//! for their own Store calls, and only replaying calls take results from History. So when
-//! another attempt or Worker completes a Workflow Task of the run and records a Stream marker,
+//! The live calls of a cached run can't take a result recorded by another attempt or Worker:
+//! they wait for their own Store calls, and only replaying calls take results from History. So
+//! when another attempt or Worker completes a Workflow Task of the run and records a Stream marker,
 //! the run is evicted and its replacement replays from History.
 //!
 //! # Reads
@@ -44,7 +44,7 @@
 //! its Stream has nothing new:
 //!
 //! * Read time: The reads of a Workflow Task hold it open only for its read time
-//!   (`StreamSettings::read_time`), which ends before the task's heartbeat, so a read alone never
+//!   (`StreamRuntimes::with_read_time`), which ends before the task's heartbeat, so a read alone never
 //!   holds a task until its heartbeat.
 //! * Cut read: When the read time ends, a read that is waiting for a Record and has no answer yet
 //!   gets a page with no Records and `wait_cut` set, so Workflow code has an answer in this task
@@ -84,7 +84,7 @@
 
 use super::{
     DEFAULT_PAGE_BYTES, DEFAULT_PAGE_RECORDS, MAX_READ_MARKER_BYTES, MarkerReads, StreamRuntimes,
-    StreamSettings, TaskState, WorkflowTask,
+    TaskState, WorkflowTask,
     manager::{Call, LastTry, Op, Outcome, ReadCall, Request, StreamResolution},
     marker::PeekedMarker,
     read::{After, ReadDone, read_job},
@@ -115,8 +115,7 @@ use temporalio_streams::{
     AnyReason, ReadError,
     ids::{validate_offset, validate_stream_id},
     proto::{
-        StreamErrorReason, StreamRecord, WorkflowProducer,
-        sdk::{ReadRecordsRequest, StreamRef},
+        ReadRecordsRequest, StreamErrorReason, StreamRecord, WorkflowProducer, sdk::StreamRef,
     },
 };
 
@@ -526,7 +525,7 @@ impl WorkflowStreamState {
             max => max,
         };
         let request = ReadRecordsRequest {
-            stream_ref: Some(stream.clone()),
+            stream_id: stream.id.clone(),
             after_offset,
             max_records: match max_records {
                 0 => DEFAULT_PAGE_RECORDS,
@@ -666,6 +665,11 @@ impl WorkflowStreamState {
             });
         }
         if self.task.task().is_some() {
+            // `deliverable` keeps each read marker under its size limit, but not the append
+            // marker. One activation can deliver any number of append results, and Core doesn't
+            // limit the size of their marker. If the marker is larger than the server's blob size
+            // limit, 2 MiB by default, the server terminates the Workflow. This is a known limit
+            // for now.
             for (call, sub_index) in self.deliverable() {
                 self.done.remove(&call);
                 jobs.push(match call {
@@ -994,8 +998,8 @@ impl WorkflowStreamState {
         appends + reads
     }
 
-    pub(crate) fn settings(&self) -> StreamSettings {
-        self.runtimes.settings()
+    pub(crate) fn read_time(&self) -> Option<Duration> {
+        self.runtimes.read_time()
     }
 
     pub(crate) fn read_runs(&self) -> bool {
@@ -1225,6 +1229,7 @@ impl WorkflowStreamState {
             seq,
             store: read.stream.store.clone(),
             op: Op::Read(ReadCall {
+                stream: read.stream.clone(),
                 request: read.request.clone(),
                 wait: read.sent_wait,
                 check,
@@ -1518,12 +1523,12 @@ mod tests {
                     seq,
                     op: Op::Append(append, _),
                     ..
-                }) => format!("append {seq} of {}", append.stream_ref.unwrap().id),
+                }) => format!("append {seq} of {}", append.stream_id),
                 Request::Run(Call {
                     seq,
                     op: Op::Read(read),
                     ..
-                }) => format!("read {seq} of {}", read.request.stream_ref.unwrap().id),
+                }) => format!("read {seq} of {}", read.request.stream_id),
                 Request::Stop(_) => "stop".to_string(),
             })
             .collect();

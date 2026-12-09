@@ -295,13 +295,10 @@ impl WFStream {
             // The Records were read in case the run was new to the cache, and a cached run needs
             // none.
             ReplayReader::forget(&mut pwft.paginator, &mut pwft.work.update);
-            if rh.stream_work_is_stale_for(&pwft.work) {
-                return Ok(rh.evict_for_stale_stream_work(pwft));
-            }
-            if let Some(w) = rh.buffer_wft_if_outstanding_work(pwft) {
-                w
-            } else {
-                return Ok(None);
+            match rh.buffer_or_return_wft(pwft) {
+                IncomingWft::Process(pwft) => pwft,
+                IncomingWft::Buffered => return Ok(None),
+                IncomingWft::Evicting(act) => return Ok(act),
             }
         } else {
             pwft

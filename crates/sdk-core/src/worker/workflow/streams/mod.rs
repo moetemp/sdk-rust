@@ -133,6 +133,19 @@ pub enum StreamRuntimesError {
     /// `read_time` is zero, which would cut every read's wait at once.
     #[error("The Stream setting `read_time` must be more than 0")]
     ReadTime,
+    /// `max_concurrent_requests` is zero, which would stop every call, or above the most that a
+    /// semaphore can count.
+    #[error(
+        "The Stream setting `max_concurrent_requests` must be more than 0 and at most \
+         `tokio::sync::Semaphore::MAX_PERMITS`"
+    )]
+    MaxConcurrentRequests,
+    /// Settings name a Store that has no runtime.
+    #[error("This Worker has no Stream runtime for {store}")]
+    UnknownStore {
+        /// The Store name, quoted, or "the empty name".
+        store: String,
+    },
 }
 
 /// A Worker's Stream runtimes keyed by Store name, plus the settings for its Stream calls. A live
@@ -145,6 +158,8 @@ pub struct StreamRuntimes {
     runtimes: Arc<HashMap<String, Arc<StreamRuntime>>>,
     settings: StreamSettings,
     pub(crate) read_bounds: ReadBounds,
+    store_settings: Arc<HashMap<String, StreamSettings>>,
+    read_time: Option<Duration>,
 }
 
 impl StreamRuntimes {
@@ -184,6 +199,8 @@ impl StreamRuntimes {
             runtimes: Arc::new(runtimes),
             settings: StreamSettings::default(),
             read_bounds: ReadBounds::default(),
+            store_settings: Default::default(),
+            read_time: None,
         })
     }
 
@@ -234,13 +251,21 @@ impl StreamRuntimes {
         self.runtimes.get(store)
     }
 
-    /// Settings for Stream calls.
-    pub fn settings(&self) -> StreamSettings {
-        self.settings
+    /// The settings for the Stream calls of `store`, or the Worker's settings if `store` has none
+    /// of its own.
+    pub fn settings(&self, store: &str) -> StreamSettings {
+        self.store_settings
+            .get(store)
+            .copied()
+            .unwrap_or(self.settings)
     }
 
-    /// Sets how long the reads of a Workflow Task can hold it open. See
-    /// [`StreamSettings::read_time`]. The only setting SDKs change; the others keep their defaults.
+    /// Sets how long the reads of a Workflow Task can hold it open, counted from the start of the
+    /// task or the end of its replay. It's half the Workflow Task timeout by default, and it always
+    /// ends before the task's heartbeat. When it ends, a read that is waiting for a Record gets a
+    /// page with no Records and `wait_cut` set. A read with no wait carries on, but no longer holds
+    /// the task open. It's a Worker setting, not a Store setting, because it bounds all the reads
+    /// of a task, whatever their Store.
     ///
     /// # Errors
     ///
@@ -249,8 +274,13 @@ impl StreamRuntimes {
         if read_time.is_zero() {
             return Err(StreamRuntimesError::ReadTime);
         }
-        self.settings.read_time = Some(read_time);
+        self.read_time = Some(read_time);
         Ok(self)
+    }
+
+    /// The read time from [`Self::with_read_time`], or `None` for the default.
+    pub fn read_time(&self) -> Option<Duration> {
+        self.read_time
     }
 
     /// Fails unless the Worker has a runtime for the Store of `stream`. An empty Store name
@@ -271,14 +301,19 @@ impl StreamRuntimes {
     }
 }
 
-/// Settings for a Worker's Stream calls. A call is retried when the Store returns
+/// Settings for how a Worker retries the Stream calls to a Store, and how many requests it has in
+/// flight to that Store. [`StreamRuntimes::with_settings`] sets them for every Store that has no
+/// settings of its own, and [`StreamRuntimes::with_store_settings`] sets them for one Store.
+///
+/// A call is retried when the Store returns
 /// [`AnyReason::StoreUnavailable`](temporalio_streams::AnyReason::StoreUnavailable) or doesn't
 /// respond within `try_deadline`. If a call is still retrying when its Workflow Task heartbeats,
 /// Core fails the task rather than completing it, since a forced new task would only add events
 /// to History while the Store is down. The server retries the failed task later. A read that is
 /// still retrying when the read time ends, at the completion or at the heartbeat fails its task
 /// the same way.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, bon::Builder)]
+#[non_exhaustive]
 pub struct StreamSettings {
     /// Wait after the first failed try, 100 ms by default, doubling after each further failure.
     /// Each wait is randomized by up to 20% so calls that failed together don't retry together.
@@ -291,22 +326,17 @@ pub struct StreamSettings {
     /// How long each try waits for the Store, 5 s by default. Must be nonzero.
     #[builder(default = Duration::from_secs(5))]
     pub try_deadline: Duration,
-    /// How long the reads of a Workflow Task can hold it open, counted from the start of the task
-    /// or the end of its replay. Half the Workflow Task timeout if `None`, and it always ends
-    /// before the task's heartbeat. When it ends, a read that is waiting for a Record gets a page
-    /// with no Records and `wait_cut` set. A read with no wait carries on, but no longer holds the
-    /// task open. Must be nonzero.
-    pub read_time: Option<Duration>,
+    /// The most requests that the Worker has in flight to one Store at once, 100 by default. A call
+    /// over the limit waits for a free slot, and a call that waits to retry gives its slot back.
+    /// Must be nonzero and at most
+    /// [`Semaphore::MAX_PERMITS`](tokio::sync::Semaphore::MAX_PERMITS).
+    #[builder(default = 100)]
+    pub max_concurrent_requests: usize,
 }
 
 impl Default for StreamSettings {
     fn default() -> Self {
-        Self {
-            retry_initial_interval: Duration::from_millis(100),
-            retry_max_interval: Duration::from_secs(2),
-            try_deadline: Duration::from_secs(5),
-            read_time: None,
-        }
+        Self::builder().build()
     }
 }
 
@@ -342,26 +372,29 @@ impl Default for ReadBounds {
     }
 }
 
-#[cfg(any(feature = "test-utilities", test))]
+#[cfg(test)]
 impl StreamRuntimes {
-    /// Replaces the settings. Only available to tests.
-    ///
-    /// # Errors
-    ///
-    /// Returns the [`StreamRuntimesError`] for the first out-of-range setting.
-    pub fn with_settings(mut self, settings: StreamSettings) -> Result<Self, StreamRuntimesError> {
-        let first = settings.retry_initial_interval;
-        if first.is_zero() || first > settings.retry_max_interval {
+    /// Clears the read time, so the default applies. Only tests use it.
+    pub(crate) fn without_read_time(mut self) -> Self {
+        self.read_time = None;
+        self
+    }
+}
+
+impl StreamSettings {
+    fn check(&self) -> Result<(), StreamRuntimesError> {
+        let first = self.retry_initial_interval;
+        if first.is_zero() || first > self.retry_max_interval {
             return Err(StreamRuntimesError::RetryInitialInterval);
         }
         if self.try_deadline.is_zero() {
             return Err(StreamRuntimesError::TryDeadline);
         }
-        if settings.read_time.is_some_and(|time| time.is_zero()) {
-            return Err(StreamRuntimesError::ReadTime);
+        let requests = self.max_concurrent_requests;
+        if requests == 0 || requests > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err(StreamRuntimesError::MaxConcurrentRequests);
         }
-        self.settings = settings;
-        Ok(self)
+        Ok(())
     }
 }
 
@@ -516,10 +549,10 @@ impl ReadLimit {
     /// Sets the limit of a Workflow Task received at `start` with timeout `timeout`, unless it's
     /// already set. The caller sets it once the task's replay is over, so replay takes nothing from
     /// the read time.
-    pub(super) fn set(&mut self, settings: &StreamSettings, start: Instant, timeout: Duration) {
+    pub(super) fn set(&mut self, read_time: Option<Duration>, start: Instant, timeout: Duration) {
         // Leaves time for the reads' results to arrive before the heartbeat.
         let latest = timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION * READ_WAIT_SHARE);
-        let time = settings.read_time.unwrap_or(timeout / 2);
+        let time = read_time.unwrap_or(timeout / 2);
         self.at
             .get_or_insert_with(|| (Instant::now() + time).min(start + latest));
     }
@@ -940,11 +973,14 @@ mod tests {
             ..settings
         };
         assert_eq!(with(zero_deadline), Err(StreamRuntimesError::TryDeadline));
-        let zero_read_time = StreamSettings {
-            read_time: Some(Duration::ZERO),
+        let no_calls = StreamSettings {
+            max_concurrent_requests: 0,
             ..settings
         };
-        assert_eq!(with(zero_read_time), Err(StreamRuntimesError::ReadTime));
+        assert_eq!(
+            with(no_calls),
+            Err(StreamRuntimesError::MaxConcurrentRequests)
+        );
     }
 
     #[test]
@@ -955,6 +991,6 @@ mod tests {
             Some(StreamRuntimesError::ReadTime)
         );
         let set = runtimes().with_read_time(Duration::from_secs(3)).unwrap();
-        assert_eq!(set.settings().read_time, Some(Duration::from_secs(3)));
+        assert_eq!(set.read_time(), Some(Duration::from_secs(3)));
     }
 }
