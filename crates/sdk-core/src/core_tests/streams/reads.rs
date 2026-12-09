@@ -2432,7 +2432,6 @@ async fn a_store_that_keeps_its_thread_in_a_replay_holds_up_no_other_workflow() 
     let store = store(&["s"]).await;
     fill(&store, "s", 1).await;
     let (_, t, whole) = first_run_with_a_timer_at_each_page(&store, 1).await;
-    let reads = store.reads().len();
     let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
     let mut opts = StartOpts::new(&store);
     opts.tasks = Some(receiver);
@@ -2445,7 +2444,7 @@ async fn a_store_that_keeps_its_thread_in_a_replay_holds_up_no_other_workflow() 
     let activation = run.worker.poll_workflow_activation().await.unwrap();
     store.block_reads();
     tasks.send(whole).unwrap();
-    store.wait_until(|store| store.reads().len() > reads).await;
+    store.wait_until(|store| store.blocked_reads() == 1).await;
     let completion = WorkflowActivationCompletion::from_cmds(activation.run_id, vec![complete()]);
     let completed = run.worker.complete_workflow_activation(completion);
     let completed = tokio::time::timeout(Duration::from_secs(30), completed).await;

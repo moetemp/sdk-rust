@@ -77,6 +77,8 @@ struct State {
     let_go: usize,
     /// Whether reads block their thread until [`MemoryStore::unblock`].
     blocking: bool,
+    /// How many reads block their thread now.
+    blocked: usize,
 }
 
 /// How many recent batches per Producer and Stream are kept for resend detection. A resend of an
@@ -175,6 +177,11 @@ impl MemoryStore {
     pub fn unblock(&self) {
         self.state.lock().blocking = false;
         self.unblocked.notify_all();
+    }
+
+    /// The number of reads that block their thread now, after [`Self::block_reads`].
+    pub fn blocked_reads(&self) -> usize {
+        self.state.lock().blocked
     }
 
     /// Returns the number of reads that have passed the gate.
@@ -410,8 +417,15 @@ impl StreamStore for MemoryStore {
                 .await?;
             {
                 let mut state = self.state.lock();
-                while state.blocking {
-                    self.unblocked.wait(&mut state);
+                if state.blocking {
+                    // The wait releases the lock, so `blocked_reads` sees the count only once this
+                    // read waits.
+                    state.blocked += 1;
+                    self.changes.send_modify(|count| *count += 1);
+                    while state.blocking {
+                        self.unblocked.wait(&mut state);
+                    }
+                    state.blocked -= 1;
                 }
             }
             let wait = request
