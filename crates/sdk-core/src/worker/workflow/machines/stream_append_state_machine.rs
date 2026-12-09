@@ -69,9 +69,8 @@ use temporalio_common::protos::{
 use temporalio_streams::{
     attempt::attempt_key,
     proto::{
-        AppendRecord, Producer, WorkflowProducer,
-        producer::Kind,
-        sdk::{AppendRecordsRequest, StreamRef},
+        AppendRecord, AppendRecordsRequest, Producer, WorkflowProducer, producer::Kind,
+        sdk::StreamRef,
     },
 };
 
@@ -249,7 +248,7 @@ impl Queued {
         let producer = producer(&run, origin);
         let request_id = request_id(&run.run_id, &producer, data.seq);
         let request = AppendRecordsRequest {
-            stream_ref: Some(data.stream.clone()),
+            stream_id: data.stream.id.clone(),
             producer: Some(producer),
             records: self
                 .bodies

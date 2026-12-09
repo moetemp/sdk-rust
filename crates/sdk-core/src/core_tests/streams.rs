@@ -97,7 +97,7 @@ async fn store(ids: &[&str]) -> Arc<MemoryStore> {
             stream_id: id.to_string(),
             ..Default::default()
         };
-        store.create_stream(create, id.to_string()).await.unwrap();
+        store.create_stream(&create, id).await.unwrap();
     }
     store
 }
