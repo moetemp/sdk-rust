@@ -6,14 +6,15 @@
 //! A **Store** assigns opaque offsets that sort bytewise in Stream order. [`StreamStore`]
 //! defines its contract. [`StreamRuntime`] validates requests and individual responses.
 //!
-//! A **Producer** is a Workflow run, an Activity, a Local Activity or a client.
+//! A **Producer** is one Workflow Task of a Workflow run, an Activity, a Local Activity or a
+//! client.
 //! [`attempt::producer_key`] encodes its kind and ids. [`attempt::attempt_key`] orders attempts
 //! of the same Producer. Attempt numbers can restart. Workflow Task attempts also use their
 //! started event id and time. Activity attempts use the time the server scheduled the attempt.
 //!
-//! A **batch** contains the Records of one append. A Store remembers the batches of the latest
-//! attempt of each Producer by request id. **Retention** starts at create and restarts when an
-//! append writes a batch.
+//! A **batch** contains the Records of one append. A Store remembers batches by Producer, attempt
+//! and request id: every batch of the latest attempt of a Workflow Producer, and recent batches of
+//! other Producers. **Retention** starts at create and restarts when an append writes a batch.
 //!
 //! An SDK pushes the appends to a Stream into a [`StreamAppender`], with flushes between them,
 //! and a consumer writes them from the [`AppendQueue`] in push order. A Store can take the queue
