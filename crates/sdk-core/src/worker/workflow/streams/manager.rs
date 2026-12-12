@@ -1,9 +1,9 @@
 //! Opens the append queues of a Worker's runs, and runs the consumer of each queue in its own
 //! tokio task. A Store that gives the queue back has Core's consumer write it.
 //!
-//! Core's consumer writes one append at a time, and resends an append while the Store is in an
-//! outage. [`StreamSettings`] has the retry and outage rules, and the limit of requests in flight
-//! to each Store.
+//! Core's consumer writes one append at a time, and resends an append through a Store outage up to
+//! a deadline. Then it refuses that append and every later one of the queue. [`StreamSettings`]
+//! has the retry and outage rules, and the limit of requests in flight to each Store.
 //!
 //! # Order of answers
 //!
@@ -11,7 +11,7 @@
 //! one by one. The result of a `FlushStream` comes from the answers before it, so an answer that
 //! overtook an earlier one could put a refusal in the wrong result.
 
-use super::{StreamRuntimes, StreamSettings, cut, is_outage};
+use super::{StreamRuntimes, StreamSettings, is_outage};
 use crate::worker::workflow::{
     LocalResolution, LocalResolutionMsg,
     workflow_stream::{LocalInput, LocalInputs},
@@ -29,6 +29,7 @@ use tokio::{
     runtime::Handle,
     sync::{Semaphore, mpsc, mpsc::UnboundedSender},
     task::AbortHandle,
+    time::Instant,
 };
 use tracing::Span;
 
@@ -155,11 +156,6 @@ impl RunAppender {
         let _ = self.pending.send((flush_id, pending, refused));
     }
 
-    /// The failure of the consumer's last try while it waits to retry, if it shows one.
-    pub(super) fn outage(&self) -> Option<String> {
-        self.appender.outage()
-    }
-
     /// Whether the tokio task has ended, as after a dropped flush. Its flushes then never receive
     /// an answer.
     pub(super) fn ended(&self) -> bool {
@@ -176,9 +172,9 @@ impl Drop for RunAppender {
 /// Consumes an append queue. The Store takes the queue under the rules of
 /// [`StreamStore::consume_appends`](temporalio_streams::StreamStore::consume_appends), or gives it
 /// back to Core's consumer. That consumer writes one append at a time with
-/// [`StreamRuntime::append_records`], and resends an append while the Store is in an outage, under
-/// `settings`. `slots` limits the requests in flight to the Store, and the consumer ends once they
-/// are closed.
+/// [`StreamRuntime::append_records`], and resends an append through an outage, under `settings`.
+/// After it refuses an append for an outage, it refuses the rest of the queue with no request.
+/// `slots` limits the requests in flight to the Store, and the consumer ends once they are closed.
 async fn consume_appends(
     queue: AppendQueue,
     runtime: &StreamRuntime,
@@ -198,19 +194,32 @@ async fn write_appends(
     slots: &Semaphore,
 ) {
     let (mut last_offset, mut refusal) = (None, None);
+    let mut stopped: Option<AppendError> = None;
     while let Some(item) = queue.next().await {
         match item {
             AppendItem::Append {
                 request,
                 request_id,
             } => {
-                let tried = tries(settings, slots, &queue, runtime, &request, &request_id);
-                let Some(answer) = tried.await else {
-                    return;
+                let answer = if let Some(refused) = &stopped {
+                    Err(refused.clone())
+                } else {
+                    let tried = tries(settings, slots, runtime, &request, &request_id);
+                    let Some(answer) = tried.await else {
+                        return;
+                    };
+                    answer
                 };
                 match answer {
                     Ok(appended) => last_offset = Some(appended.last_offset),
-                    Err(refused) => _ = refusal.get_or_insert(refused),
+                    Err(refused) => {
+                        // A later Worker sends a refused append again, so a later append written
+                        // now would come before it in the Stream.
+                        if is_outage(&refused) {
+                            stopped = Some(refused.clone());
+                        }
+                        _ = refusal.get_or_insert(refused);
+                    }
                 }
             }
             AppendItem::Flush(answer) => {
@@ -220,13 +229,13 @@ async fn write_appends(
     }
 }
 
-/// Sends the request, resending while the Store reports an outage or doesn't answer. There's no
-/// time limit, because the run fails its Workflow Task at the heartbeat instead. The request id
-/// lets the Store recognize a resend. Returns none once `slots` are closed.
+/// Sends the request, and resends it while the Store reports an outage or doesn't answer. The
+/// outage starts when the first try fails, and the first failed try after `outage_deadline`
+/// returns its failure as the refusal. The request id lets the Store recognize a resend. Returns
+/// none once `slots` are closed.
 async fn tries(
     settings: StreamSettings,
     slots: &Semaphore,
-    queue: &AppendQueue,
     runtime: &StreamRuntime,
     request: &AppendRecordsRequest,
     request_id: &str,
@@ -237,6 +246,7 @@ async fn tries(
         .with_max_delay(settings.retry_max_interval)
         .without_max_times()
         .build();
+    let mut outage = None;
     loop {
         // The wait for a slot doesn't count against `try_deadline`.
         let Ok(slot) = slots.acquire().await else {
@@ -247,16 +257,15 @@ async fn tries(
         drop(slot);
         let error = match answer {
             Ok(Err(error)) if is_outage(&error) => error,
-            Ok(answer) => {
-                queue.clear_outage();
-                return Some(answer);
-            }
+            Ok(answer) => return Some(answer),
             Err(_) => StreamError::store_unavailable(format!(
                 "The Store gave no answer in {:?}",
                 settings.try_deadline
             )),
         };
-        queue.set_outage(cut(error.to_string()));
+        if outage.get_or_insert_with(Instant::now).elapsed() >= settings.outage_deadline {
+            return Some(Err(error));
+        }
         // Jitter keeps many runs from retrying in lockstep.
         let wait = jittered(waits.next().unwrap_or_default(), RETRY_RANDOMIZATION);
         tokio::time::sleep(wait).await;
@@ -278,19 +287,48 @@ mod tests {
         record::StoreLimits,
     };
 
-    // A try that waits to retry gives its request slot back, so the appends of another queue of
-    // the same Store go on. On a paused clock the time moves only once every tokio task is idle, so
-    // the answer for one Stream arrives at once, while the other Stream waits to retry.
-    #[tokio::test(start_paused = true)]
-    async fn a_try_that_waits_to_retry_gives_its_slot_back() {
+    async fn store(ids: &[&str]) -> Arc<MemoryStore> {
         let store = Arc::new(MemoryStore::default());
-        for id in ["a", "b"] {
+        for id in ids {
             let create = CreateStreamRequest {
                 stream_id: id.to_string(),
                 ..Default::default()
             };
             store.create_stream(&create, id).await.unwrap();
         }
+        store
+    }
+
+    /// An append of one empty Record to Stream `id`, from a Workflow Producer.
+    fn request(id: &str) -> AppendRecordsRequest {
+        let producer = WorkflowProducer {
+            namespace: "n".to_string(),
+            workflow_id: id.to_string(),
+            run_id: id.to_string(),
+            workflow_task_id: 0,
+            attempt: Some(WorkflowTaskAttempt {
+                started_event_id: 3,
+                attempt: 1,
+                started_time: Some(Default::default()),
+            }),
+        };
+        AppendRecordsRequest {
+            stream_id: id.to_string(),
+            producer: Some(Producer {
+                kind: Some(Kind::Workflow(producer)),
+            }),
+            records: vec![AppendRecord {
+                body: Some(Payload::default()),
+            }],
+        }
+    }
+
+    // A try that waits to retry gives its request slot back, so the appends of another queue of
+    // the same Store go on. On a paused clock the time moves only once every tokio task is idle, so
+    // the answer for one Stream arrives at once, while the other Stream waits to retry.
+    #[tokio::test(start_paused = true)]
+    async fn a_try_that_waits_to_retry_gives_its_slot_back() {
+        let store = store(&["a", "b"]).await;
         store.fail(AnyError::store_unavailable("down"), 1);
         let runtime = Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()));
         let settings = StreamSettings::builder()
@@ -310,31 +348,11 @@ mod tests {
                 store: String::new(),
             };
             let appender = manager.open(id, &stream);
-            let producer = WorkflowProducer {
-                namespace: "n".to_string(),
-                workflow_id: id.to_string(),
-                run_id: id.to_string(),
-                workflow_task_id: 0,
-                attempt: Some(WorkflowTaskAttempt {
-                    started_event_id: 3,
-                    attempt: 1,
-                    started_time: Some(Default::default()),
-                }),
-            };
-            let request = AppendRecordsRequest {
-                stream_id: id.to_string(),
-                producer: Some(Producer {
-                    kind: Some(Kind::Workflow(producer)),
-                }),
-                records: vec![AppendRecord {
-                    body: Some(Payload::default()),
-                }],
-            };
-            appender.append(request, id.to_string()).unwrap();
+            appender.append(request(id), id.to_string()).unwrap();
             appender.flush(flush_id, None);
             appender
         };
-        let start = tokio::time::Instant::now();
+        let start = Instant::now();
         let (_a, _b) = (open("a", 1), open("b", 2));
         let mut answered = vec![];
         for _ in 0..2 {
@@ -348,5 +366,59 @@ mod tests {
             answered.push((resolution.flush_id, start.elapsed()));
         }
         assert_eq!(answered[0].1, Duration::ZERO, "{answered:?}");
+    }
+
+    // The first failed try after `outage_deadline` refuses its append, and every later append of
+    // the queue receives the same refusal with no request. A new queue of the Stream writes again.
+    // On a paused clock each try fails at once and each wait takes 8 to 12 s, so the tries of the
+    // first append come at 0 s, 8 to 12 s and 16 to 24 s, and only the third is past the deadline.
+    #[tokio::test(start_paused = true)]
+    async fn an_outage_refusal_refuses_the_rest_of_its_queue() {
+        let store = store(&["s"]).await;
+        let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
+        let deadline = Duration::from_secs(14);
+        let settings = StreamSettings::builder()
+            .retry_initial_interval(Duration::from_secs(10))
+            .retry_max_interval(Duration::from_secs(10))
+            .outage_deadline(deadline)
+            .build();
+        let slots = Semaphore::new(1);
+        let down = || AnyError::store_unavailable("down");
+        let refused = || Some(down().into());
+        // Returns the refusal in the answer of the flush after append `seq`, how long the answer
+        // took, and the number of requests that the Store has received.
+        let appended = async |appender: &StreamAppender, seq: u32| {
+            let start = Instant::now();
+            appender.append(request("s"), seq.to_string()).unwrap();
+            let flushed = appender.flush().await.unwrap();
+            (flushed.refusal, start.elapsed(), store.requests().len())
+        };
+        let (appender, queue) = runtime.open_appender();
+        let first_queue = async {
+            store.fail(down(), 3);
+            let (refusal, after, tries) = appended(&appender, 1).await;
+            assert!(after >= deadline, "{after:?}");
+            assert_eq!((refusal, tries), (refused(), 3));
+            // The Store is up again.
+            assert_eq!(appended(&appender, 2).await, (refused(), Duration::ZERO, 3));
+        };
+        tokio::select! {
+            () = write_appends(queue, &runtime, settings, &slots) => unreachable!(),
+            () = first_queue => {}
+        }
+        let (appender, queue) = runtime.open_appender();
+        let zero = StreamSettings {
+            outage_deadline: Duration::ZERO,
+            ..settings
+        };
+        let second_queue = async {
+            assert_eq!(appended(&appender, 3).await, (None, Duration::ZERO, 4));
+            store.fail(down(), 1);
+            assert_eq!(appended(&appender, 4).await, (refused(), Duration::ZERO, 5));
+        };
+        tokio::select! {
+            () = write_appends(queue, &runtime, zero, &slots) => unreachable!(),
+            () = second_queue => {}
+        }
     }
 }

@@ -69,7 +69,7 @@ use temporalio_common::protos::{
     },
 };
 use temporalio_streams::{
-    StreamRuntime, StreamStore,
+    AnyError, StreamRuntime, StreamStore,
     proto::{
         CreateStreamRequest, WorkflowProducer, producer::Kind as ProducerKind, sdk::StreamRef,
     },
@@ -764,10 +764,10 @@ async fn a_marker_of_the_flushes_that_core_made_restores_the_mark_and_the_offset
     assert_eq!(store.requests(), []);
 }
 
-// The heartbeat is due while Workflow code holds an activation, and append 2 to Stream "a" is in
-// an outage. Its flush was pushed before the heartbeat, so the completion of that activation fails
-// the Workflow Task, and its append 3 must not reach the Store. The retry sends append 3 again as
-// a new attempt, so the Store would write it twice.
+// The heartbeat is due while Workflow code holds an activation, and append 2 to Stream "a" is
+// still waiting for the Store. Workflow code then ends the Workflow after append 3, so the
+// completion of that activation fails the Workflow Task, and append 3 must not reach the Store.
+// The retry sends append 3 again as a new attempt, so the Store would write it twice.
 #[tokio::test]
 async fn a_completion_that_fails_at_the_heartbeat_pushes_nothing() {
     let store = store(&["a", "b", "c"]).await;
@@ -793,13 +793,12 @@ async fn a_completion_that_fails_at_the_heartbeat_pushes_nothing() {
     // takes its full 50 ms deadline, so more than 800 ms have passed, and the heartbeat of the 1 s
     // Workflow Task is due.
     store.wait_until(|store| store.requests().len() >= 19).await;
-    respond(&run.worker, &resolved, |_| vec![append(3, "b")]).await;
+    respond(&run.worker, &resolved, |_| vec![append(3, "b"), complete()]).await;
     let driven = tokio::time::timeout(Duration::from_secs(30), run.drive(|_| vec![])).await;
     assert!(driven.expect("The run was never evicted").is_empty());
-    let message = format!(
-        "StreamStoreUnavailable: append of Stream \"a\" on Store \"{STORE}\": \
-         stream_store_unavailable: The Store gave no answer in 50ms"
-    );
+    let message = "StreamStoreUnavailable: The Store didn't answer the appends before the command \
+                   that ends the Workflow by the Workflow Task heartbeat"
+        .to_string();
     let failed = run.failed.lock().clone();
     assert_eq!(
         failed,
@@ -810,6 +809,205 @@ async fn a_completion_that_fails_at_the_heartbeat_pushes_nothing() {
     );
     run.worker.drain_pollers_and_shutdown_ref().await;
     assert_eq!(calls_at(&store), ["a", "c"]);
+}
+
+// While the Store is in an outage, Workflow Task 1 completes at its heartbeat with a forced new
+// Workflow Task, as for a running Local Activity. The first try of append 1 fails and the second
+// waits at the Store, so the Signal of Workflow Task 2 reaches Workflow code while append 1 is
+// still waiting. Then the second try fails past `outage_deadline`, Core refuses append 1, and
+// `FlushStream` 1 returns the refusal in a later activation. That Workflow Task completes normally,
+// which ends the queue, so append 2 in a later Workflow Task is written, and `FlushStream` 2
+// returns its offset. A replay of the History returns the same results with no request to the
+// Store.
+#[tokio::test]
+async fn a_store_outage_keeps_the_workflow_going_until_the_append_is_refused() {
+    let store = store(&["s"]).await;
+    let down = || AnyError::store_unavailable("The Store is down");
+    store.fail(down(), 1);
+    store.hold_from(2);
+    let mut opts = StartOpts::new(&store);
+    // The deadline passes during the wait before the second try.
+    opts.configure = |wc| {
+        let settings = StreamSettings {
+            retry_initial_interval: Duration::from_millis(50),
+            retry_max_interval: Duration::from_millis(50),
+            try_deadline: Duration::from_secs(600),
+            outage_deadline: Duration::from_millis(10),
+            ..Default::default()
+        };
+        wc.stream_runtimes = wc.stream_runtimes.clone().with_settings(settings).unwrap();
+    };
+    let mut signaled = false;
+    opts.eager = Some(Box::new(move |completion, t| {
+        if completion.force_create_new_workflow_task {
+            // A second heartbeat before the refusal would otherwise add a second Signal.
+            if !std::mem::replace(&mut signaled, true) {
+                t.add_we_signaled("go", vec![]);
+            }
+            return Some(next_task(t));
+        }
+        let ended = command_types(completion).contains(&CommandType::CompleteWorkflowExecution);
+        (!ended).then(|| {
+            t.add_we_signaled("again", vec![]);
+            next_task(t)
+        })
+    }));
+    let run = start(history(Duration::from_millis(200)), opts);
+    let workflow = |activation: &WorkflowActivation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![append(1, "s"), flush(1, "s")],
+        Some(Job::SignalWorkflow(signal)) if signal.signal_name == "go" => {
+            store.fail(down(), 1);
+            store.release();
+            vec![]
+        }
+        Some(Job::SignalWorkflow(_)) => vec![append(2, "s"), flush(2, "s")],
+        _ if flushes(activation, 2) => vec![complete()],
+        _ => vec![],
+    };
+    let jobs = run.drive(&workflow).await;
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    assert!(run.sent()[0].force_create_new_workflow_task);
+    let [_, signal, refused, again, written] = &jobs[..] else {
+        panic!("{jobs:?}");
+    };
+    assert!(matches!(signal[..], [Job::SignalWorkflow(_)]), "{jobs:?}");
+    assert!(matches!(again[..], [Job::SignalWorkflow(_)]), "{jobs:?}");
+    let offset = store.records("s")[0].offset.clone();
+    assert_eq!(*written, [flushed(2, offset)]);
+    let [Job::ResolveStreamFlush(result)] = &refused[..] else {
+        panic!("{jobs:?}");
+    };
+    let Some(resolve_stream_flush::Status::Failed(failure)) = &result.status else {
+        panic!("{result:?}");
+    };
+    let Some(FailureInfo::ApplicationFailureInfo(info)) = &failure.failure_info else {
+        panic!("{failure:?}");
+    };
+    assert_eq!(
+        (info.r#type.as_str(), failure.message.as_str()),
+        ("stream_store_unavailable", "The Store is down")
+    );
+    let markers: Vec<_> = run.sent().iter().flat_map(markers).collect();
+    assert!(
+        markers.iter().all(|marker| marker.refusals.is_empty()),
+        "{markers:?}"
+    );
+    let requests = store.requests().len();
+    let replayed = run.replay(&workflow).await;
+    let results = |jobs: &[Vec<Job>]| -> Vec<Job> {
+        let jobs = jobs.concat().into_iter();
+        jobs.filter(|job| matches!(job, Job::ResolveStreamFlush(_)))
+            .collect()
+    };
+    assert_eq!(results(&replayed), results(&jobs));
+    assert_eq!(store.requests().len(), requests);
+}
+
+/// What completes the Workflow Task that holds an outage refusal, and what is outstanding then.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CompletedBy {
+    /// A query answer with a command, with nothing outstanding.
+    QueryWithNothingOutstanding,
+    /// An eviction, while the append to Stream "t" waits.
+    Eviction,
+    /// The heartbeat, while only a Local Activity runs.
+    Heartbeat,
+}
+
+// The Store refuses append 1 to Stream "s" for an outage, and Workflow code hasn't received the
+// refusal. A completion that recorded it in a marker with `seq` 0 would make every retry fail with
+// it. So a completion with a query answer or at the heartbeat fails the Workflow Task, and an
+// eviction reports no completion. Either way the retry sends the append again. The Activity
+// cancelled in the first activation resolves in a second one, which the refusal waits for, so the
+// run holds the refusal before anything completes the Workflow Task.
+#[rstest::rstest]
+#[case::at_a_query_with_nothing_outstanding(CompletedBy::QueryWithNothingOutstanding)]
+#[case::at_an_eviction(CompletedBy::Eviction)]
+#[case::at_a_heartbeat(CompletedBy::Heartbeat)]
+#[tokio::test]
+async fn no_completion_records_an_outage_refusal(#[case] end: CompletedBy) {
+    let store = store(&["s", "t"]).await;
+    store.fail(AnyError::store_unavailable("The Store is down"), 1);
+    store.hold_stream("t");
+    let batching = Arc::new(BatchingStore::new(store.clone()));
+    let heartbeat = end == CompletedBy::Heartbeat;
+    let t = history(Duration::from_secs(if heartbeat { 1 } else { 60 }));
+    let mut task = task_of(&t);
+    if end == CompletedBy::QueryWithNothingOutstanding {
+        task.queries.insert("q1".to_string(), query());
+    }
+    let evicted = end == CompletedBy::Eviction;
+    let mut opts = StartOpts::new(&store);
+    opts.runtimes = runtimes(batching.clone());
+    opts.responses = vec![ResponseType::Raw(task)];
+    opts.served = None;
+    opts.fails = usize::from(!evicted);
+    let run = start(t, opts);
+    // An Activity that Workflow code cancels when it schedules it resolves in the next activation.
+    let cancelled = |seq: u32| -> [Command; 2] {
+        let activity = ScheduleActivity {
+            seq,
+            activity_id: seq.to_string(),
+            cancellation_type: ActivityCancellationType::TryCancel as i32,
+            ..default_act_sched()
+        };
+        [activity.into(), RequestCancelActivity { seq }.into()]
+    };
+    let workflow = |activation: &WorkflowActivation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => {
+            let mut commands = vec![append(1, "s")];
+            match end {
+                CompletedBy::Eviction => commands.push(append(2, "t")),
+                CompletedBy::Heartbeat => commands.push(local_activity(1)),
+                CompletedBy::QueryWithNothingOutstanding => {}
+            }
+            commands.extend(cancelled(1));
+            commands
+        }
+        Some(Job::QueryWorkflow(_)) => {
+            let mut commands: Vec<Command> = answer(activation).into_iter().collect();
+            // Its resolution waits, so the check of a normal completion is skipped.
+            commands.extend(cancelled(2));
+            commands
+        }
+        _ => vec![],
+    };
+    let respond = async |activation: &WorkflowActivation| {
+        let run_id = activation.run_id.clone();
+        let completion = WorkflowActivationCompletion::from_cmds(run_id, workflow(activation));
+        run.worker
+            .complete_workflow_activation(completion)
+            .await
+            .unwrap();
+    };
+    let init = run.worker.poll_workflow_activation().await.unwrap();
+    respond(&init).await;
+    let resolved = run.worker.poll_workflow_activation().await.unwrap();
+    assert!(
+        matches!(variants(&resolved)[..], [Job::ResolveActivity(_)]),
+        "{resolved:?}"
+    );
+    batching.wait_for_answers(1).await;
+    respond(&resolved).await;
+    if evicted {
+        run.worker.request_workflow_eviction(&init.run_id);
+    }
+    let driven = tokio::time::timeout(Duration::from_secs(30), run.drive(&workflow)).await;
+    driven.expect("The run was never evicted");
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    assert!(run.sent().is_empty());
+    let message = "StreamStoreUnavailable: Workflow code hasn't received the refusal of an append \
+                   to Stream \"s\" on Store \"mem\", and a completion would record it: \
+                   STREAM_ERROR_REASON_STORE_UNAVAILABLE: The Store is down";
+    let failed = run.failed.lock().clone();
+    let expected: Vec<_> = (!evicted)
+        .then(|| {
+            let cause = WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure;
+            (cause, message.to_string())
+        })
+        .into_iter()
+        .collect();
+    assert_eq!(failed, expected);
 }
 
 // A consumer that drops a flush with no answer breaks its contract, and Core can't tell what the

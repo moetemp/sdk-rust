@@ -13,8 +13,8 @@ use std::{
     time::Duration,
 };
 use temporalio_streams::{
-    AnyError, AppendConsumer, AppendError, AppendItem, AppendQueue, AppendReason, CreateError,
-    DescribeError, FlushAnswer, Flushed, ReadError, StreamError, StreamStore,
+    AnyError, AnyReason, AppendConsumer, AppendError, AppendItem, AppendQueue, AppendReason,
+    CreateError, DescribeError, FlushAnswer, Flushed, ReadError, StreamError, StreamStore,
     attempt::{ATTEMPT_KEY_LEN, attempt_key, producer_key},
     proto::{
         AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest, CreateStreamResponse,
@@ -340,7 +340,8 @@ impl StreamStore for MemoryStore {
 
 /// A Store that takes its append queues, for tests of a Store that consumes its own queues. It
 /// writes the appends of one Producer that are ready together in one request to a [`MemoryStore`],
-/// which keeps the Records and can hold or fail the requests. It doesn't retry an outage.
+/// which keeps the Records and can hold or fail the requests. It doesn't retry an outage, and
+/// refuses the rest of the queue after one, as the consumer contract asks.
 pub struct BatchingStore {
     pub inner: Arc<MemoryStore>,
     /// The most items that the Store reads from a queue at once.
@@ -391,8 +392,9 @@ impl BatchingStore {
     }
 
     async fn consume(&self, queue: AppendQueue) {
-        // The offset and the refusal of the appends since the last answer.
-        let (mut last_offset, mut refusal) = (None, None);
+        // The offset and the refusal of the appends since the last answer, and the outage refusal
+        // that ends the writes of the queue.
+        let (mut last_offset, mut refusal, mut outage) = (None, None, None);
         let mut chunks = queue.ready_chunks(self.chunk);
         let mut reads_held = self.reads_held.subscribe();
         loop {
@@ -413,7 +415,7 @@ impl BatchingStore {
                         let first = batch.first();
                         if first.is_some_and(|(first, _)| first.producer != request.producer) {
                             let (batch, flushes) = (mem::take(&mut batch), mem::take(&mut flushes));
-                            self.write(batch, flushes, &mut last_offset, &mut refusal)
+                            self.write(batch, flushes, &mut last_offset, &mut refusal, &mut outage)
                                 .await;
                         }
                         batch.push((request, request_id));
@@ -421,7 +423,7 @@ impl BatchingStore {
                     AppendItem::Flush(answer) => flushes.push((batch.len(), answer)),
                 }
             }
-            self.write(batch, flushes, &mut last_offset, &mut refusal)
+            self.write(batch, flushes, &mut last_offset, &mut refusal, &mut outage)
                 .await;
         }
     }
@@ -434,8 +436,18 @@ impl BatchingStore {
         flushes: Vec<(usize, FlushAnswer)>,
         last_offset: &mut Option<Vec<u8>>,
         refusal: &mut Option<AppendError>,
+        outage: &mut Option<AppendError>,
     ) {
-        let mut results = self.inner.append_batch(&batch).await.into_iter();
+        let results = match outage {
+            Some(refused) => batch.iter().map(|_| Err(refused.clone())).collect(),
+            None => self.inner.append_batch(&batch).await,
+        };
+        let unavailable = AppendReason::Other(AnyReason::StoreUnavailable);
+        let mut failures = results.iter().filter_map(|result| result.as_ref().err());
+        if let Some(refused) = failures.find(|refused| refused.reason == unavailable) {
+            *outage = Some(refused.clone());
+        }
+        let mut results = results.into_iter();
         let note = |result, last_offset: &mut Option<Vec<u8>>, refusal: &mut Option<_>| match result
         {
             Ok(AppendRecordsResponse {

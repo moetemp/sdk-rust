@@ -38,9 +38,9 @@ use futures_util::future::BoxFuture;
 /// connection only after consuming its pending response.
 ///
 /// Return [`AnyReason::StoreUnavailable`](crate::AnyReason::StoreUnavailable) for an outage that
-/// a later try may resolve. For a Store that declines [`Self::consume_appends`], Core retries the
-/// appends of Workflow code. It fails the Workflow Task if an append is still in an outage at the
-/// heartbeat. A read outage at the read limit or final check also fails the Workflow Task.
+/// a later try may resolve. For a Store that declines [`Self::consume_appends`], Core resends the
+/// appends of Workflow code through an outage up to a deadline, and then refuses the append. A
+/// read outage at the read limit or final check fails the Workflow Task.
 ///
 /// # Runtime checks
 ///
@@ -101,8 +101,7 @@ pub trait StreamStore: Send + Sync + 'static {
 
     /// Takes over the appends to one Stream, or gives `queue` back. A Store that takes it chooses
     /// how to write the appends, for example several of one Producer in one request, and how to
-    /// retry. [`AppendQueue`] has the contract of a consumer, and [`AppendQueue::set_outage`] is
-    /// how the caller learns of an outage.
+    /// retry. [`AppendQueue`] has the contract of a consumer.
     ///
     /// The caller polls the returned future, so spawn nothing for it. The caller stops it by
     /// dropping the future. The default gives the queue back, and the caller then writes the

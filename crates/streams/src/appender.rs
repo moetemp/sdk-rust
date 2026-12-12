@@ -16,29 +16,20 @@ use crate::{
 };
 use futures_channel::{mpsc, oneshot};
 use futures_util::{Stream, future::BoxFuture};
-use parking_lot::Mutex;
 use std::{
     fmt,
     future::Future,
     pin::Pin,
-    sync::Arc,
     task::{Context, Poll},
 };
 
 /// Opens a queue. The caller's end checks each append against `limits`.
 pub(crate) fn open(limits: StoreLimits) -> (StreamAppender, AppendQueue) {
     let (items, received) = mpsc::unbounded();
-    let outage = Arc::new(Mutex::new(None));
-    let appender = StreamAppender {
-        items,
-        outage: outage.clone(),
-        limits,
-    };
-    let queue = AppendQueue {
-        items: received,
-        outage,
-    };
-    (appender, queue)
+    (
+        StreamAppender { items, limits },
+        AppendQueue { items: received },
+    )
 }
 
 /// The caller's end of an [`AppendQueue`].
@@ -47,7 +38,6 @@ pub(crate) fn open(limits: StoreLimits) -> (StreamAppender, AppendQueue) {
 /// reads end.
 pub struct StreamAppender {
     items: mpsc::UnboundedSender<AppendItem>,
-    outage: Arc<Mutex<Option<String>>>,
     limits: StoreLimits,
 }
 
@@ -84,11 +74,6 @@ impl StreamAppender {
             .unbounded_send(AppendItem::Flush(FlushAnswer(answer)));
         PendingFlush(pending)
     }
-
-    /// The failure of the consumer's last try while it waits to retry, if the consumer shows it.
-    pub fn outage(&self) -> Option<String> {
-        self.outage.lock().clone()
-    }
 }
 
 impl fmt::Debug for StreamAppender {
@@ -107,19 +92,26 @@ impl fmt::Debug for StreamAppender {
 ///   An answer has the offset of the last Record written, and the first refusal, among the appends
 ///   between its flush and the previous flush,
 /// - goes on with the later appends after a refusal,
-/// - never answers a flush with an outage. It keeps trying, and it can show the failure to the
-///   caller with [`Self::set_outage`] while it waits,
+/// - may resend an append through an outage, and when it stops, refuses that append and every
+///   later append of the queue with the same [`StoreUnavailable`](AnyReason::StoreUnavailable)
+///   refusal, with no request to the Store. A later Worker sends the refused append again, so a
+///   later append written now would come before it in the Stream. The refusal doesn't say that the
+///   Records are absent, since the Store can still write a try that it didn't answer in time,
+/// - never holds an append with no end, because the Workflow Task heartbeats until the answer
+///   comes. Core doesn't bound the resends of a consumer that a Store owns,
 /// - detects a resend of each append by its Producer, attempt and own request id, also when it
 ///   writes several appends in one request. After a takeover the same appends arrive with other
 ///   batch borders.
 ///
 /// ```
 /// use futures_util::StreamExt;
-/// use temporalio_streams::{AppendError, AppendItem, AppendQueue, Flushed};
+/// use temporalio_streams::{
+///     AnyReason, AppendError, AppendItem, AppendQueue, AppendReason, Flushed,
+/// };
 /// # use temporalio_streams::proto::AppendRecordsRequest;
 ///
-/// /// Writes one batch, retrying an outage until the Store answers, and returns the offset of its
-/// /// last Record.
+/// /// Writes one batch and returns the offset of its last Record. It resends the batch through an
+/// /// outage up to its own bound, and then returns the `StoreUnavailable` refusal.
 /// async fn write(
 ///     request: &AppendRecordsRequest,
 ///     request_id: &str,
@@ -130,15 +122,27 @@ impl fmt::Debug for StreamAppender {
 ///
 /// async fn consume(mut queue: AppendQueue) {
 ///     let (mut last_offset, mut refusal) = (None, None);
+///     let mut outage: Option<AppendError> = None;
 ///     while let Some(item) = queue.next().await {
 ///         match item {
 ///             AppendItem::Append {
 ///                 request,
 ///                 request_id,
-///             } => match write(&request, &request_id).await {
-///                 Ok(offset) => last_offset = Some(offset),
-///                 Err(refused) => _ = refusal.get_or_insert(refused),
-///             },
+///             } => {
+///                 let written = match &outage {
+///                     Some(refused) => Err(refused.clone()),
+///                     None => write(&request, &request_id).await,
+///                 };
+///                 match written {
+///                     Ok(offset) => last_offset = Some(offset),
+///                     Err(refused) => {
+///                         if refused.reason == AppendReason::Other(AnyReason::StoreUnavailable) {
+///                             outage = Some(refused.clone());
+///                         }
+///                         _ = refusal.get_or_insert(refused);
+///                     }
+///                 }
+///             }
 ///             AppendItem::Flush(answer) => {
 ///                 answer.answer(Flushed::new(last_offset.take(), refusal.take()));
 ///             }
@@ -148,20 +152,6 @@ impl fmt::Debug for StreamAppender {
 /// ```
 pub struct AppendQueue {
     items: mpsc::UnboundedReceiver<AppendItem>,
-    outage: Arc<Mutex<Option<String>>>,
-}
-
-impl AppendQueue {
-    /// Shows `failure` to the caller while the consumer waits to retry. Core fails a Workflow Task
-    /// at its heartbeat if one of its queues shows an outage.
-    pub fn set_outage(&self, failure: impl fmt::Display) {
-        *self.outage.lock() = Some(failure.to_string());
-    }
-
-    /// Clears the failure of [`Self::set_outage`], once a try has an answer.
-    pub fn clear_outage(&self) {
-        *self.outage.lock() = None;
-    }
 }
 
 impl Stream for AppendQueue {

@@ -436,9 +436,13 @@ message RequestCancelNexusOperation {
 //   the empty name. If there is none, the Workflow Task fails.
 // * Workflow Task: Core reports a normal completion only once the Store has answered every
 //   append. At the Workflow Task heartbeat, as for a running Local Activity, Core completes the
-//   Workflow Task with a forced new one, which waits for the appends that are still unanswered.
-//   The Workflow Task fails instead in three cases, and the server retries it:
-//   * At the heartbeat, the Store is in an outage for an append of the run.
+//   Workflow Task with a forced new one, which waits for the appends that are still unanswered,
+//   also through a Store outage. Core's consumer refuses an append that is still in an outage
+//   after the outage deadline of the Worker's Stream settings, and the later appends to its Stream
+//   with the same refusal. History never records such a refusal. The Workflow Task fails instead
+//   in three cases, and the server retries it:
+//   * At the heartbeat or at a query answer, Workflow code hasn't received the refusal of an
+//     append for an outage.
 //   * At the heartbeat, the command that ends the Workflow still waits for an append.
 //   * At a normal completion, the Store refused an append, and no `FlushStream` result has
 //     reported the refusal.
@@ -478,7 +482,8 @@ message AppendToStream {
 // * Result: It fails with the first refusal among the appends to the Stream between the previous
 //   `FlushStream` of that Stream and this one. Otherwise it succeeds, also when it covers no
 //   append, with the offset of the last Record that the run wrote to the Stream, empty if it wrote
-//   none.
+//   none. A `StoreUnavailable` refusal doesn't say that the Records are absent, since the Store can
+//   still write a try that it didn't answer in time.
 // * Replay: The result is delivered in the same activation, at the same position, as in the
 //   original run. A `FlushStream` for another Stream or Store than History records, or with
 //   another last append to its Stream before it, is a nondeterminism error.

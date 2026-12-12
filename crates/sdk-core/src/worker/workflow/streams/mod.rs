@@ -12,8 +12,9 @@
 //!
 //! Core pushes a flush after each append. Lang receives no job for that flush, and its answer
 //! raises the mark of the Stream. Like a running Local Activity, an unanswered flush is
-//! outstanding work, so a normal completion waits until the Store has answered every append.
-//! [`StreamSettings`] says what happens at the Workflow Task heartbeat.
+//! outstanding work, so a normal completion waits until the Store has answered every append, and
+//! the Workflow Task completes at its heartbeat with a forced new one. [`StreamSettings`] says how
+//! long an append is resent through an outage.
 //!
 //! # Marks
 //!
@@ -22,6 +23,8 @@
 //! mark of each Stream with an append above the mark that History has, in a `core_stream_flush`
 //! marker with `seq` 0, with the refusals that no `FlushStream` result has delivered. The marks are
 //! per Stream because the answer of one Stream's flush says nothing about the appends to another.
+//! A refusal for a Store outage is never recorded. A completion that would record one fails, and
+//! an eviction reports nothing, so the retry sends the append again.
 //!
 //! # `FlushStream` results
 //!
@@ -56,9 +59,12 @@ pub(crate) use manager::{StreamManager, StreamResolution};
 pub(crate) use marker::{marker_details, peeked_marker};
 pub use runtimes::{StreamRuntimes, StreamRuntimesError, StreamSettings};
 
-use crate::worker::workflow::{
-    RunBasics, WFMachinesError,
-    workflow_stream::{LocalInput, LocalInputs},
+use crate::{
+    abstractions::dbg_panic,
+    worker::workflow::{
+        RunBasics, WFMachinesError,
+        workflow_stream::{LocalInput, LocalInputs},
+    },
 };
 use futures_util::future::{AbortRegistration, Abortable};
 use manager::RunAppender;
@@ -656,6 +662,21 @@ impl WorkflowStreamState {
         ))
     }
 
+    /// The failure of a completion that would record a refusal for a Store outage, if the run
+    /// holds one that no delivered `FlushStream` result covers.
+    pub(crate) fn unreceived_outage_refusal(&self) -> Option<String> {
+        let outage = StreamErrorReason::StoreUnavailable.as_str_name();
+        self.streams.iter().find_map(|((store, id), progress)| {
+            let mut refusals = progress.refusals.iter();
+            let (_, failure) = refusals.find(|(_, failure)| failure.reason == outage)?;
+            Some(format!(
+                "StreamStoreUnavailable: Workflow code hasn't received the refusal of an append to \
+                 Stream \"{id}\" on Store \"{store}\", and a completion would record it: {}: {}",
+                failure.reason, failure.message
+            ))
+        })
+    }
+
     /// The index of the first activation with a result from History to deliver.
     pub(crate) fn next_ready_activation(&self) -> Option<u64> {
         let recorded = self
@@ -690,6 +711,10 @@ impl WorkflowStreamState {
     pub(crate) fn take_completion_markers(&mut self) -> Vec<StreamFlushMarkerData> {
         if self.work != Work::Running {
             return vec![];
+        }
+        // The run fails or drops each completion that would record an outage refusal.
+        if let Some(failure) = self.unreceived_outage_refusal() {
+            dbg_panic!("A marker with seq 0 would record: {failure}");
         }
         let mut markers = vec![];
         for ((store, id), progress) in &mut self.streams {
@@ -897,23 +922,16 @@ impl RunStreams {
         self.appenders.clear();
     }
 
-    /// The failure of the Workflow Task at its heartbeat, if a queue of the run reports an outage
-    /// or its consumer ended, so its flushes never receive an answer.
-    pub(super) fn outage(&self) -> Option<String> {
+    /// The failure of the Workflow Task at its heartbeat, if the consumer of a queue of the run
+    /// ended, so its flushes never receive an answer.
+    pub(super) fn ended_consumer(&self) -> Option<String> {
         self.appenders.iter().find_map(|((store, id), appender)| {
-            if let Some(outage) = appender.outage() {
-                Some(format!(
-                    "StreamStoreUnavailable: append of Stream \"{id}\" on Store \"{store}\": \
-                     {outage}"
-                ))
-            } else {
-                appender.ended().then(|| {
-                    format!(
-                        "StreamStoreUnavailable: The consumer of Stream \"{id}\" on Store \
-                         \"{store}\" ended with no answer"
-                    )
-                })
-            }
+            appender.ended().then(|| {
+                format!(
+                    "StreamStoreUnavailable: The consumer of Stream \"{id}\" on Store \"{store}\" \
+                     ended with no answer"
+                )
+            })
         })
     }
 

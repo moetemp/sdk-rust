@@ -191,13 +191,11 @@ impl StreamRuntimes {
 ///
 /// An append is retried when the Store returns
 /// [`AnyReason::StoreUnavailable`](temporalio_streams::AnyReason::StoreUnavailable) or doesn't
-/// respond within `try_deadline`, and the queue reports the outage until a try has an answer. If
-/// a queue of the run reports an outage at the Workflow Task heartbeat, Core fails the Workflow
-/// Task, since a completion would only force a new one and add events to History while the Store
-/// is down. The server retries it later. If the Store is slow but answers, the Workflow Task
-/// completes at its heartbeat, and the appends continue in the next one. The Workflow Task with
-/// the command that ends the Workflow fails at its heartbeat while its appends are unanswered,
-/// since its completion would send that command first.
+/// respond within `try_deadline`, for at most `outage_deadline`. As for a running Local Activity,
+/// the Workflow Task completes at its heartbeat while an append is unanswered, and the appends
+/// continue in the next one. The Workflow Task with the command that ends the Workflow fails at
+/// its heartbeat while its appends are unanswered, since its completion would send that command
+/// first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, bon::Builder)]
 #[non_exhaustive]
 pub struct StreamSettings {
@@ -212,6 +210,13 @@ pub struct StreamSettings {
     /// How long each try waits for the Store, 5 s by default. Must be nonzero.
     #[builder(default = Duration::from_secs(5))]
     pub try_deadline: Duration,
+    /// How long an append is resent through an outage, 1 minute by default. The outage starts when
+    /// the first failed try of the append ends. The first failed try after this long refuses the
+    /// append with `StoreUnavailable`, and the consumer then refuses the rest of the queue at once.
+    /// The queue lasts until a completion leaves no flush unanswered, so Workflow code that appends
+    /// again before that receives the same refusal. Zero refuses an append at its first failed try.
+    #[builder(default = Duration::from_secs(60))]
+    pub outage_deadline: Duration,
     /// The most requests that the Worker has in flight to one Store at once, 100 by default. A try
     /// over the limit waits for a free slot, and a try that waits to retry gives its slot back.
     /// Must be nonzero and at most

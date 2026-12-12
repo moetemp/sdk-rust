@@ -807,6 +807,7 @@ impl ManagedRun {
             is_forced_failure: completion.is_forced_failure,
             versioning_behavior: completion.versioning_behavior,
         };
+        let has_query_responses = !data.query_responses.is_empty();
 
         self.wfm.machines.add_lang_used_flags(completion.used_flags);
 
@@ -843,11 +844,18 @@ impl ManagedRun {
             // new Local Activities may run again on the retry.
             let outstanding = self.wfm.machines.outstanding_local_work() > 0;
             let streams = self.wfm.machines.streams();
-            // A completion at the heartbeat would only add events while the Store is down, or send
-            // the last command before its appends.
+            // History would keep an outage refusal, and every retry would fail with it. A
+            // completion with query responses is reported also when nothing is outstanding.
+            if (has_query_responses || (outstanding && completing_la_heartbeat))
+                && let Some(refusal) = streams.unreceived_outage_refusal()
+            {
+                return Err(WFMachinesError::Stream(refusal));
+            }
+            // A consumer that ended never answers, and a completion at the heartbeat would send the
+            // last command before its appends.
             if heartbeat_timeout_pending && streams.outstanding() > 0 {
-                if let Some(outage) = self.stream_manager.outage() {
-                    return Err(WFMachinesError::Stream(outage));
+                if let Some(ended) = self.stream_manager.ended_consumer() {
+                    return Err(WFMachinesError::Stream(ended));
                 }
                 if streams.last_command_waits() {
                     return Err(WFMachinesError::Stream(
@@ -901,7 +909,7 @@ impl ManagedRun {
                 if let Some(wola) = self.waiting_on_la.as_mut() {
                     wola.hb_timeout_handle.abort();
                 }
-                if completing_la_heartbeat || !data.query_responses.is_empty() {
+                if completing_la_heartbeat || has_query_responses {
                     // Reporting a query while a Local Activity or Stream flush is still running
                     // must request another WFT, or its result could arrive with no WFT to deliver
                     // it on.
@@ -1306,13 +1314,21 @@ impl ManagedRun {
         // A completion would send the command that ends the Workflow before its appends are
         // answered, so the server times the Workflow Task out instead.
         let last_command_waits = self.wfm.machines.streams().last_command_waits();
-        let preview = self.wfm.machines.preview_wft_response();
-        let replaying = preview.replaying;
-        let eviction_has_output = data.activation_was_eviction
+        // A marker would keep an outage refusal in History, so the server times the Workflow Task
+        // out instead, and the retry sends the append again.
+        let eviction_may_report = data.activation_was_eviction
             && self.wft.is_some()
             && !broken_eviction
             && !last_command_waits
-            && preview.has_output();
+            && self
+                .wfm
+                .machines
+                .streams()
+                .unreceived_outage_refusal()
+                .is_none();
+        let preview = self.wfm.machines.preview_wft_response();
+        let replaying = preview.replaying;
+        let eviction_has_output = eviction_may_report && preview.has_output();
 
         let query_responses = data.query_responses;
         let has_query_responses = !query_responses.is_empty();
