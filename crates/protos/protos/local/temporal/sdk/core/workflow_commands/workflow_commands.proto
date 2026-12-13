@@ -439,8 +439,9 @@ message RequestCancelNexusOperation {
 //   Workflow Task with a forced new one, which waits for the appends that are still unanswered,
 //   also through a Store outage. Core's consumer refuses an append that is still in an outage
 //   after the outage deadline of the Worker's Stream settings, and the later appends to its Stream
-//   with the same refusal. History never records such a refusal. The Workflow Task fails instead
-//   in three cases, and the server retries it:
+//   with the same refusal, until a Workflow Task completes with every append to that Stream
+//   answered. History never records such a refusal. The Workflow Task fails instead in three
+//   cases, and the server retries it:
 //   * At the heartbeat or at a query answer, Workflow code hasn't received the refusal of an
 //     append for an outage.
 //   * At the heartbeat, the command that ends the Workflow still waits for an append.

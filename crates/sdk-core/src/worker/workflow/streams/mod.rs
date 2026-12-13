@@ -880,8 +880,8 @@ pub(super) struct RunStreams {
     manager: Arc<StreamManager>,
     run_id: String,
     /// The run's queues, by Store name and Stream id. A queue stays open until a completion is
-    /// reported with every flush answered. So an append can be written after its Workflow Task
-    /// completed at the heartbeat.
+    /// reported with every flush of that queue answered. So an append can be written after its
+    /// Workflow Task completed at the heartbeat.
     appenders: HashMap<(String, String), RunAppender>,
 }
 
@@ -920,6 +920,15 @@ impl RunStreams {
     /// run's machines keep their state.
     pub(super) fn close(&mut self) {
         self.appenders.clear();
+    }
+
+    /// Ends each queue whose flushes are all answered. Every pushed item has its flush in
+    /// `unanswered`, so such a queue is empty, and the next append to its Stream opens a new one.
+    pub(super) fn close_answered(&mut self, state: &WorkflowStreamState) {
+        self.appenders.retain(|stream, _| {
+            let mut unanswered = state.unanswered.values();
+            unanswered.any(|unanswered| unanswered.stream == *stream)
+        });
     }
 
     /// The failure of the Workflow Task at its heartbeat, if the consumer of a queue of the run

@@ -213,8 +213,9 @@ pub struct StreamSettings {
     /// How long an append is resent through an outage, 1 minute by default. The outage starts when
     /// the first failed try of the append ends. The first failed try after this long refuses the
     /// append with `StoreUnavailable`, and the consumer then refuses the rest of the queue at once.
-    /// The queue lasts until a completion leaves no flush unanswered, so Workflow code that appends
-    /// again before that receives the same refusal. Zero refuses an append at its first failed try.
+    /// The queue lasts until a completion leaves none of its flushes unanswered, so Workflow code
+    /// that appends to the Stream again before that receives the same refusal. Zero refuses an
+    /// append at its first failed try.
     #[builder(default = Duration::from_secs(60))]
     pub outage_deadline: Duration,
     /// The most requests that the Worker has in flight to one Store at once, 100 by default. A try

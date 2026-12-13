@@ -1379,10 +1379,10 @@ impl ManagedRun {
                     .is_some_and(|t| t.info.previous_started_event_id == 0)
                 && preview.only_rejects_updates();
             let committed = preview.commit();
-            // Unanswered flushes keep the queues open after a completion. This one left none.
-            if self.wfm.machines.streams().outstanding() == 0 {
-                self.stream_manager.close();
-            }
+            // An unanswered flush keeps its queue open after a completion. Each other queue ends,
+            // so the next append to its Stream reaches the Store also after an outage refusal.
+            self.stream_manager
+                .close_answered(self.wfm.machines.streams());
             self.wfm.hold_local_resolutions_until_next_wft();
             let mut commands = committed.commands;
             // The server already has the replayed task that lang's queued commands came from,

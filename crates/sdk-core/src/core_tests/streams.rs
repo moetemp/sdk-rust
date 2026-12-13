@@ -1010,6 +1010,61 @@ async fn no_completion_records_an_outage_refusal(#[case] end: CompletedBy) {
     assert_eq!(failed, expected);
 }
 
+// Workflow code receives the outage refusal of append 1 to Stream "s", and then appends to Stream
+// "t", which the Store holds, so the Workflow Task completes at its heartbeat. The completion that
+// records the refusal leaves no flush of "s" unanswered, so it ends the stopped queue of "s". On
+// the Signal after it, Workflow code appends 3 to "s". The Store is up again, so the append
+// reaches it, and `FlushStream` 2 returns its offset. Then "t" is released, and the Workflow
+// completes.
+#[tokio::test]
+async fn a_completion_ends_the_stopped_queue_of_one_stream_while_another_waits() {
+    let store = store(&["s", "t"]).await;
+    store.fail(AnyError::store_unavailable("The Store is down"), 1);
+    store.hold_stream("t");
+    let mut opts = StartOpts::new(&store);
+    opts.configure = |wc| {
+        let settings = StreamSettings {
+            try_deadline: Duration::from_secs(600),
+            outage_deadline: Duration::ZERO,
+            ..Default::default()
+        };
+        wc.stream_runtimes = wc.stream_runtimes.clone().with_settings(settings).unwrap();
+    };
+    opts.eager = Some(Box::new(|completion, t| {
+        if !completion.force_create_new_workflow_task {
+            return None;
+        }
+        // Only the completion that records the refusal ends the queue of "s".
+        if markers(completion).iter().any(|marker| marker.seq == 1) {
+            t.add_we_signaled("again", vec![]);
+        }
+        Some(next_task(t))
+    }));
+    let run = start(history(Duration::from_secs(1)), opts);
+    let workflow = |activation: &WorkflowActivation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![append(1, "s"), flush(1, "s")],
+        // The append to "t" comes after the refusal, so the failure can only hit "s".
+        _ if flushes(activation, 1) => vec![append(2, "t")],
+        Some(Job::SignalWorkflow(_)) => vec![append(3, "s"), flush(2, "s")],
+        _ if flushes(activation, 2) => {
+            store.release_stream("t");
+            vec![complete()]
+        }
+        _ => vec![],
+    };
+    let driven = tokio::time::timeout(Duration::from_secs(30), run.drive(&workflow)).await;
+    let jobs = driven.expect("The run was never evicted");
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    assert!(run.sent()[0].force_create_new_workflow_task);
+    assert_eq!(bodies(&store, "s"), [3], "{jobs:?}");
+    let offset = store.records("s")[0].offset.clone();
+    assert_eq!(jobs.last().unwrap(), &[flushed(2, offset)], "{jobs:?}");
+    assert_eq!(bodies(&store, "t"), [2]);
+    let requests = store.requests().into_iter();
+    let to_s = requests.filter(|(append, _)| append.stream_id == "s");
+    assert_eq!(to_s.count(), 2);
+}
+
 // A consumer that drops a flush with no answer breaks its contract, and Core can't tell what the
 // Store wrote. The Workflow Task then fails at its heartbeat, and its retry sends the append again
 // as a new attempt.
