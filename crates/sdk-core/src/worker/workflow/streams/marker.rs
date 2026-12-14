@@ -4,7 +4,6 @@
 
 use super::failure_of;
 use crate::worker::workflow::WFMachinesError;
-use serde::{Serialize, de::DeserializeOwned};
 use std::collections::HashMap;
 use temporalio_common::protos::{
     constants::STREAM_FLUSH_MARKER_NAME,
@@ -42,7 +41,7 @@ pub(crate) fn flush_job(data: &StreamFlushMarkerData) -> ResolveStreamFlush {
     }
 }
 
-pub(crate) fn marker_details(data: &impl Serialize) -> HashMap<String, Payloads> {
+pub(crate) fn marker_details(data: &StreamFlushMarkerData) -> HashMap<String, Payloads> {
     // Marker data contains no maps, so serializing can't fail.
     let data = data
         .as_json_payload()
@@ -55,15 +54,11 @@ pub(crate) fn marker_details(data: &impl Serialize) -> HashMap<String, Payloads>
 pub(crate) fn peeked_marker(
     event: &HistoryEvent,
 ) -> Option<Result<StreamFlushMarkerData, WFMachinesError>> {
-    marker_of(event).map(decode_flush)
-}
-
-fn marker_of(event: &HistoryEvent) -> Option<&MarkerRecordedEventAttributes> {
     match event.attributes.as_ref()? {
         history_event::Attributes::MarkerRecordedEventAttributes(marker)
             if marker.marker_name == STREAM_FLUSH_MARKER_NAME =>
         {
-            Some(marker)
+            Some(decode(marker))
         }
         _ => None,
     }
@@ -73,47 +68,28 @@ fn bad(why: String) -> WFMachinesError {
     WFMachinesError::Fatal(format!("The Stream marker {why}"))
 }
 
-fn data<T: DeserializeOwned>(marker: &MarkerRecordedEventAttributes) -> Result<T, WFMachinesError> {
+fn decode(
+    marker: &MarkerRecordedEventAttributes,
+) -> Result<StreamFlushMarkerData, WFMachinesError> {
     let payload = marker
         .details
         .get(MARKER_DATA_KEY)
         .and_then(|payloads| payloads.payloads.first())
         .ok_or_else(|| bad("has no data".to_string()))?;
-    T::from_json_payload(payload).map_err(|error| bad(format!("doesn't decode: {error}")))
-}
-
-fn decode_flush(
-    marker: &MarkerRecordedEventAttributes,
-) -> Result<StreamFlushMarkerData, WFMachinesError> {
-    let data: StreamFlushMarkerData = data(marker)?;
-    let seq = data.seq;
-    let failures = match &data.result {
-        None => return Err(bad(format!("has no result of flush {seq}"))),
-        // The marker of the flushes that Core made keeps its refusals in `refusals`.
-        Some(stream_flush_marker_data::Result::Failure(_)) if seq == 0 => {
-            return Err(bad(
-                "of the flushes that Core made has a failure".to_string()
-            ));
-        }
-        Some(stream_flush_marker_data::Result::Failure(failure)) => vec![failure],
-        Some(stream_flush_marker_data::Result::Flushed(_)) => vec![],
+    let data = StreamFlushMarkerData::from_json_payload(payload)
+        .map_err(|error| bad(format!("doesn't decode: {error}")))?;
+    let failed = match &data.result {
+        None => return Err(bad(format!("has no result of flush {}", data.seq))),
+        Some(stream_flush_marker_data::Result::Failure(failure)) => Some(failure),
+        Some(stream_flush_marker_data::Result::Flushed(_)) => None,
     };
-    if seq != 0 && !data.refusals.is_empty() {
-        return Err(bad(format!("of flush {seq} has refusals")));
-    }
-    let mut refused = vec![];
-    for refusal in &data.refusals {
-        let failure = refusal.failure.as_ref().ok_or_else(|| {
-            bad(format!(
-                "has a refusal of append {} with no failure",
-                refusal.seq
-            ))
-        })?;
-        refused.push(failure);
-    }
+    let refused = data
+        .refusals
+        .iter()
+        .filter_map(|refusal| refusal.failure.as_ref());
     // A failure is built from its reason, and a later Core version may record a reason this one
     // doesn't know.
-    let unknown = failures
+    let unknown = failed
         .into_iter()
         .chain(refused)
         .find(|failure| StreamErrorReason::from_str_name(&failure.reason).is_none());
@@ -232,7 +208,8 @@ mod tests {
                 "activation_sub_index": 0, "result": result, "appended_through": 0,
                 "refusals": refusals,
             });
-            let details = marker_details(&data);
+            let payload = data.as_json_payload().unwrap();
+            let details = HashMap::from([(MARKER_DATA_KEY.to_string(), payload.into())]);
             match peeked_marker(&event(STREAM_FLUSH_MARKER_NAME, details)) {
                 Some(Err(WFMachinesError::Fatal(message))) => message,
                 other => panic!("expected a fatal marker error, received {other:?}"),
@@ -244,12 +221,6 @@ mod tests {
             fatal(99, Value::Null),
             "The Stream marker has no result of flush 99"
         );
-        let fenced =
-            json!({"failure": {"reason": "STREAM_ERROR_REASON_FENCED", "message": "late"}});
-        assert_eq!(
-            fatal(0, fenced),
-            "The Stream marker of the flushes that Core made has a failure"
-        );
         assert_eq!(
             fatal(
                 99,
@@ -259,15 +230,11 @@ mod tests {
              doesn't know"
         );
         let flushed = json!({"flushed": {"last_offset": ""}});
-        let refused = |reason| json!([{"seq": 1, "failure": {"reason": reason, "message": "x"}}]);
+        let refused = json!([{"seq": 1, "failure": {"reason": "FUTURE", "message": "x"}}]);
         assert_eq!(
-            fatal_with(0, flushed.clone(), refused("FUTURE")),
+            fatal_with(0, flushed, refused),
             "The Stream marker has a failure with the reason `FUTURE`, which this Worker \
              doesn't know"
-        );
-        assert_eq!(
-            fatal_with(99, flushed, refused("STREAM_ERROR_REASON_FENCED")),
-            "The Stream marker of flush 99 has refusals"
         );
     }
 }

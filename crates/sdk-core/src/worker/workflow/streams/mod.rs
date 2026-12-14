@@ -21,7 +21,7 @@
 //! Each Stream has a mark, and every append to the Stream with a `seq` up to the mark is settled.
 //! An append is settled once the Store answered it, written or refused. A completion records the
 //! mark of each Stream with an append above the mark that History has, in a `core_stream_flush`
-//! marker with `seq` 0, with the refusals that no `FlushStream` result has delivered. The marks are
+//! marker with `seq` 0, with the refusals that the next `FlushStream` results report. The marks are
 //! per Stream because the answer of one Stream's flush says nothing about the appends to another.
 //! A refusal for a Store outage is never recorded. A completion that would record one fails, and
 //! an eviction reports nothing, so the retry sends the append again.
@@ -30,9 +30,10 @@
 //!
 //! The answers of one queue arrive in queue order. A `FlushStream` covers the appends to its
 //! Stream after the previous `FlushStream` of that Stream. It fails with the first refusal among
-//! them, and otherwise returns the offset of the last Record that the run wrote to the Stream.
-//! Replay restores the refusals and that offset from the markers. A refusal that no delivered
-//! `FlushStream` result reports fails a normal completion.
+//! them, so the run keeps only that one. Otherwise it returns the last offset that the Store
+//! returned for an append of the run to the Stream. Replay restores the refusals and that offset
+//! from the markers. A refusal that no delivered `FlushStream` result reports fails a normal
+//! completion.
 //!
 //! # Activation index
 //!
@@ -56,7 +57,7 @@ pub(super) mod marker;
 mod runtimes;
 
 pub(crate) use manager::{StreamManager, StreamResolution};
-pub(crate) use marker::{marker_details, peeked_marker};
+pub(crate) use marker::{flush_job, marker_details, peeked_marker};
 pub use runtimes::{StreamRuntimes, StreamRuntimesError, StreamSettings};
 
 use crate::{
@@ -68,7 +69,6 @@ use crate::{
 };
 use futures_util::future::{AbortRegistration, Abortable};
 use manager::RunAppender;
-use marker::flush_job;
 use std::{
     collections::{BTreeMap, HashMap},
     mem,
@@ -84,7 +84,6 @@ use temporalio_common::protos::{
             StreamFailure, StreamFlushMarkerData, StreamFlushOffset, StreamRefusal,
             stream_flush_marker_data,
         },
-        workflow_activation::workflow_activation_job,
         workflow_commands::{AppendToStream, FlushStream},
     },
     temporal::api::{
@@ -110,13 +109,6 @@ type StreamKey = (String, String);
 /// The id of the next flush. A flush id is unique within the process, so a late answer to an
 /// evicted run can't match a flush of the run that replaced it.
 static FLUSH_IDS: AtomicU64 = AtomicU64::new(0);
-
-/// A `FlushStream` result for an activation, with its position among the flush results and Local
-/// Activity resolutions of that activation.
-pub(in crate::worker::workflow) struct StreamJob {
-    pub(in crate::worker::workflow) sub_index: u32,
-    pub(in crate::worker::workflow) job: workflow_activation_job::Variant,
-}
 
 /// What the run pushes into the append queue of a Stream.
 #[derive(Debug)]
@@ -170,10 +162,11 @@ struct StreamProgress {
     recorded: u32,
     /// The `appended_through` of the last `FlushStream` of the Stream.
     flushed_through: u32,
-    /// The refusals that no delivered `FlushStream` result covers, as (`seq` of the append,
-    /// failure), in append order.
+    /// The first refusal among the appends of each `FlushStream` with no delivered result, and
+    /// among the appends after the last `FlushStream`, as (`seq` of the append, failure), in
+    /// append order.
     refusals: Vec<(u32, StreamFailure)>,
-    /// The offset of the last Record that the run wrote to the Stream.
+    /// The last offset that the Store returned for an append of the run to the Stream.
     last_offset: Option<Vec<u8>>,
 }
 
@@ -207,6 +200,10 @@ enum FlushState {
 }
 
 impl Flush {
+    fn is_for(&self, (store, id): &StreamKey) -> bool {
+        self.stream.store == *store && self.stream.id == *id
+    }
+
     fn covers(&self, seq: u32) -> bool {
         self.after < seq && seq <= self.appended_through
     }
@@ -277,8 +274,6 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     items: Vec<StreamItem>,
     /// Maps `seq` to the result in History of a `FlushStream` that Workflow code hasn't issued yet.
     unmatched: HashMap<u32, StreamFlushMarkerData>,
-    /// The marker data of the results that the last [`Self::take_jobs`] delivered.
-    markers: Vec<StreamFlushMarkerData>,
 }
 
 impl WorkflowStreamState {
@@ -307,7 +302,6 @@ impl WorkflowStreamState {
             unanswered: BTreeMap::new(),
             items: vec![],
             unmatched: HashMap::new(),
-            markers: vec![],
         }
     }
 
@@ -432,9 +426,17 @@ impl WorkflowStreamState {
         else {
             return Ok(());
         };
-        let progress = self.streams.entry(stream).or_default();
+        let progress = self.streams.entry(stream.clone()).or_default();
         if let Some(refused) = &flushed.refusal {
-            progress.refusals.push((covers, recorded(refused)));
+            // A `FlushStream` reports only the first refusal among its appends, and a marker
+            // with `seq` 0 would grow with each one that the run keeps.
+            let reported = progress.refusals.last().is_some_and(|(kept, _)| {
+                let mut flushes = self.flushes.values().filter(|flush| flush.is_for(&stream));
+                flushes.all(|flush| flush.covers(*kept) == flush.covers(covers))
+            });
+            if !reported {
+                progress.refusals.push((covers, recorded(refused)));
+            }
         }
         progress.answered = covers;
         progress.last_offset = flushed.last_offset.or(progress.last_offset.take());
@@ -444,11 +446,6 @@ impl WorkflowStreamState {
         else {
             return Ok(());
         };
-        if !matches!(flush.state, FlushState::Queued) {
-            return Err(WFMachinesError::Fatal(format!(
-                "Stream flush {seq} received an answer that it doesn't wait for"
-            )));
-        }
         let refusal = progress
             .refusals
             .iter()
@@ -492,28 +489,45 @@ impl WorkflowStreamState {
     }
 
     /// Takes the `FlushStream` results for the activation with index `activation`, in `seq`
-    /// order. The caller queues each one at its `sub_index`.
-    pub(in crate::worker::workflow) fn take_jobs(&mut self, activation: u64) -> Vec<StreamJob> {
+    /// order, as the data of their markers. The caller queues the job of each one at its
+    /// `activation_sub_index`.
+    pub(in crate::worker::workflow) fn take_results(
+        &mut self,
+        activation: u64,
+    ) -> Vec<StreamFlushMarkerData> {
         // Other jobs can still cause activations after a command ends the Workflow.
         if self.work != Work::Running {
             return vec![];
         }
-        let mut jobs = vec![];
+        let mut results = vec![];
         for (seq, flush) in mem::take(&mut self.flushes) {
-            match flush.state {
-                FlushState::Answered(mut data) => {
-                    data.activation_index = activation;
-                    jobs.push(self.deliver(data));
-                }
-                FlushState::Recorded(data) if data.activation_index <= activation => {
-                    jobs.push(self.deliver(data));
-                }
+            let data = match flush.state {
+                FlushState::Answered(data) => StreamFlushMarkerData {
+                    activation_index: activation,
+                    ..data
+                },
+                FlushState::Recorded(data) if data.activation_index <= activation => data,
                 state => {
                     self.flushes.insert(seq, Flush { state, ..flush });
+                    continue;
                 }
+            };
+            let progress = self.streams.entry(key(&flush.stream)).or_default();
+            // A refusal up to the flush is reported, or it comes after a reported one.
+            progress
+                .refusals
+                .retain(|(appended, _)| *appended > data.appended_through);
+            // A marker of a refusal holds no offset. The completion then records the mark in a
+            // marker with `seq` 0, which has the offset for a `FlushStream` of a later Worker.
+            if matches!(
+                data.result,
+                Some(stream_flush_marker_data::Result::Flushed(_))
+            ) {
+                progress.recorded = progress.recorded.max(data.appended_through);
             }
+            results.push(data);
         }
-        jobs
+        results
     }
 
     /// Takes a marker found during History lookahead, raises the mark that History records for its
@@ -547,10 +561,8 @@ impl WorkflowStreamState {
             return Err(WFMachinesError::Fatal(format!(
                 "History has a result of Stream flush {seq}, which isn't waiting for one"
             )));
-        } else if self.unmatched.insert(seq, data).is_some() {
-            return Err(WFMachinesError::Fatal(format!(
-                "History has two results of Stream flush {seq}"
-            )));
+        } else {
+            self.unmatched.insert(seq, data);
         }
         Ok(())
     }
@@ -614,7 +626,6 @@ impl WorkflowStreamState {
         self.unanswered.clear();
         self.items.clear();
         self.unmatched.clear();
-        self.markers.clear();
     }
 
     /// The number of flushes without an answer, which keep the Workflow Task open as running
@@ -650,10 +661,9 @@ impl WorkflowStreamState {
             let refusals = progress.refusals.iter();
             refusals.map(move |(appended, failure)| (stream, *appended, failure))
         });
-        let ((store, id), _, failure) = refusals.find(|((store, id), appended, _)| {
-            !self.flushes.values().any(|flush| {
-                flush.stream.store == *store && flush.stream.id == *id && flush.covers(*appended)
-            })
+        let ((store, id), _, failure) = refusals.find(|(stream, appended, _)| {
+            let mut flushes = self.flushes.values();
+            !flushes.any(|flush| flush.is_for(stream) && flush.covers(*appended))
         })?;
         Some(format!(
             "StreamAppendRefused: The Store \"{store}\" refused an append to Stream \"{id}\", and \
@@ -687,11 +697,6 @@ impl WorkflowStreamState {
                 FlushState::WaitsForHistory | FlushState::Queued | FlushState::Answered(_) => None,
             });
         recorded.min()
-    }
-
-    /// Takes the marker data of the results that the last [`Self::take_jobs`] delivered.
-    pub(crate) fn take_markers(&mut self) -> Vec<StreamFlushMarkerData> {
-        mem::take(&mut self.markers)
     }
 
     /// Whether a completion records a `core_stream_flush` marker with `seq` 0, which it does when
@@ -821,32 +826,6 @@ impl WorkflowStreamState {
         self.runtimes.check_store(stream)?;
         Ok(task)
     }
-
-    fn deliver(&mut self, data: StreamFlushMarkerData) -> StreamJob {
-        let progress = self
-            .streams
-            .entry((data.store.clone(), data.stream_id.clone()))
-            .or_default();
-        // A refusal up to the flush is reported, or it comes after a reported one in the window.
-        progress
-            .refusals
-            .retain(|(appended, _)| *appended > data.appended_through);
-        // A marker of a refusal holds no offset. The completion then records the mark in a marker
-        // with `seq` 0, which has the offset for a `FlushStream` of a later Worker.
-        if matches!(
-            data.result,
-            Some(stream_flush_marker_data::Result::Flushed(_))
-        ) {
-            progress.recorded = progress.recorded.max(data.appended_through);
-        }
-        let job = flush_job(&data);
-        let sub_index = data.activation_sub_index;
-        self.markers.push(data);
-        StreamJob {
-            sub_index,
-            job: job.into(),
-        }
-    }
 }
 
 /// Returns the Stream of a command, which needs one with a valid id.
@@ -882,7 +861,7 @@ pub(super) struct RunStreams {
     /// The run's queues, by Store name and Stream id. A queue stays open until a completion is
     /// reported with every flush of that queue answered. So an append can be written after its
     /// Workflow Task completed at the heartbeat.
-    appenders: HashMap<(String, String), RunAppender>,
+    appenders: HashMap<StreamKey, RunAppender>,
 }
 
 impl RunStreams {
@@ -945,11 +924,10 @@ impl RunStreams {
     }
 
     fn appender(&mut self, stream: &StreamRef) -> &RunAppender {
-        let key = (stream.store.clone(), stream.id.clone());
         let manager = &self.manager;
         let run_id = &self.run_id;
         self.appenders
-            .entry(key)
+            .entry(key(stream))
             .or_insert_with(|| manager.open(run_id, stream))
     }
 
@@ -999,11 +977,21 @@ fn is_outage<R: Copy + Into<StreamErrorReason>>(error: &StreamError<R>) -> bool 
     error.reason.into() == StreamErrorReason::StoreUnavailable
 }
 
-/// Converts `error` to the reason and message that a marker records.
+/// Converts `error` to the reason and message that a marker records. A message over
+/// [`MAX_FAILURE_MESSAGE_BYTES`] is cut on a character boundary and ends in `...`.
 fn recorded<R: Copy + Into<StreamErrorReason>>(error: &StreamError<R>) -> StreamFailure {
+    let mut message = error.message.clone();
+    if message.len() > MAX_FAILURE_MESSAGE_BYTES {
+        let mut end = MAX_FAILURE_MESSAGE_BYTES - "...".len();
+        while !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.truncate(end);
+        message.push_str("...");
+    }
     StreamFailure {
         reason: error.reason.into().as_str_name().to_string(),
-        message: cut(error.message.clone()),
+        message,
     }
 }
 
@@ -1041,19 +1029,6 @@ fn failure_of(recorded: &StreamFailure) -> Failure {
         )),
         ..Default::default()
     }
-}
-
-/// Truncates `text` on a character boundary to at most [`MAX_FAILURE_MESSAGE_BYTES`], ending in
-/// `...`.
-fn cut(text: String) -> String {
-    if text.len() <= MAX_FAILURE_MESSAGE_BYTES {
-        return text;
-    }
-    let mut end = MAX_FAILURE_MESSAGE_BYTES - "...".len();
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &text[..end])
 }
 
 #[cfg(test)]

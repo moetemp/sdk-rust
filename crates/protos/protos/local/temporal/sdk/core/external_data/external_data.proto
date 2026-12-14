@@ -59,15 +59,15 @@ message PatchedMarkerData {
 //   Workflow Task heartbeat, records one such marker for each Stream with an append above the mark
 //   that History records. Its `appended_through` is the mark of the Stream. The Store answered
 //   every append to it up to that `seq`, written or refused. Its result is `flushed`, with the
-//   offset of the last Record that the run wrote to the Stream, and `refusals` has the refusals
-//   that no `FlushStream` result has delivered. Its activation fields are 0, and lang receives no
-//   job for it. Replay drops the appends up to the mark, also when it merges the Workflow Task
-//   into the next one.
+//   last offset that the Store returned for an append of the run to the Stream, and `refusals`
+//   has the refusals that the next `FlushStream` results report. Its activation fields are 0, and
+//   lang receives no job for it. Replay drops the appends up to the mark, also when it merges the
+//   Workflow Task into the next one.
 message StreamFlushMarkerData {
   // The `seq` of the `FlushStream` command, or 0 for the flushes that Core made.
   uint32 seq = 1;
   string stream_id = 2;
-  // The Store name in the command's `stream`, empty if it named none. Replay checks it and
+  // The Store name in the command's `stream`, empty if it has none. Replay checks it and
   // `stream_id` against the command.
   string store = 3;
   // The index of the activation that delivers the result, counted from 0 within its Workflow
@@ -87,9 +87,10 @@ message StreamFlushMarkerData {
   // the flush, so every append to the Stream up to this `seq` is settled. Replay drops those
   // appends, and fails as nondeterministic if the commands have another last append.
   uint32 appended_through = 8;
-  // In a marker with `seq` 0, the refusals that no `FlushStream` result has delivered, in the
-  // order of their appends. Replay restores them, so a later `FlushStream` reports each one and
-  // no Worker sends a refused append again.
+  // In a marker with `seq` 0, the first refusal among the appends of each `FlushStream` with no
+  // delivered result, and among the appends after the last `FlushStream`, in the order of their
+  // appends. Replay restores them, so a later `FlushStream` reports each one and no Worker sends
+  // a refused append again.
   repeated StreamRefusal refusals = 9;
 }
 

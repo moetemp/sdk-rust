@@ -73,7 +73,7 @@ pub(super) struct ManagedRun {
     ///
     /// This field is `None` when `WorkerTaskTypes.enable_local_activities` is false.
     local_activity_request_sink: Option<Rc<dyn LocalActivityRequestSink>>,
-    stream_manager: RunStreams,
+    run_streams: RunStreams,
     /// Set if the run is currently waiting on Local Activities or Stream flushes.
     waiting_on_la: Option<WaitingOnLAs>,
     /// Is set to true if the machines encounter an error and the only subsequent thing we should
@@ -117,12 +117,12 @@ impl ManagedRun {
     ) -> (Self, RunUpdateAct) {
         let metrics = basics.metrics.clone();
         let config = basics.worker_config.clone();
-        let stream_manager = RunStreams::new(streams, &basics);
+        let run_streams = RunStreams::new(streams, &basics);
         let wfm = WorkflowManager::new(basics);
         let mut me = Self {
             wfm,
             local_activity_request_sink,
-            stream_manager,
+            run_streams,
             waiting_on_la: None,
             am_broken: false,
             wft: None,
@@ -286,7 +286,7 @@ impl ManagedRun {
                     lawait.hb_timeout_handle = sink_heartbeat_timeout_start(
                         self.wfm.machines.run_id.clone(),
                         self.local_activity_request_sink.as_deref(),
-                        &self.stream_manager,
+                        &self.run_streams,
                         start_time,
                         lawait.wft_timeout,
                     );
@@ -854,7 +854,7 @@ impl ManagedRun {
             // A consumer that ended never answers, and a completion at the heartbeat would send the
             // last command before its appends.
             if heartbeat_timeout_pending && streams.outstanding() > 0 {
-                if let Some(ended) = self.stream_manager.ended_consumer() {
+                if let Some(ended) = self.run_streams.ended_consumer() {
                     return Err(WFMachinesError::Stream(ended));
                 }
                 if streams.last_command_waits() {
@@ -910,13 +910,12 @@ impl ManagedRun {
                     wola.hb_timeout_handle.abort();
                 }
                 if completing_la_heartbeat || has_query_responses {
-                    // Reporting a query while a Local Activity or Stream flush is still running
-                    // must request another WFT, or its result could arrive with no WFT to deliver
-                    // it on.
+                    // A query report while a Local Activity or Stream flush runs must request
+                    // another Workflow Task, or the result could arrive with none to deliver it on.
                     let hb_timeout_handle = sink_heartbeat_timeout_start(
                         self.run_id().to_string(),
                         self.local_activity_request_sink.as_deref(),
-                        &self.stream_manager,
+                        &self.run_streams,
                         start_t,
                         wft_timeout,
                     );
@@ -940,7 +939,7 @@ impl ManagedRun {
                         hb_timeout_handle: sink_heartbeat_timeout_start(
                             self.run_id().to_string(),
                             self.local_activity_request_sink.as_deref(),
-                            &self.stream_manager,
+                            &self.run_streams,
                             start_t,
                             wft_timeout,
                         ),
@@ -1177,7 +1176,7 @@ impl ManagedRun {
                                 }
                                 // Dropping the queues stops the run's writes. The machines keep
                                 // their marks for a completion that the eviction reports.
-                                self.stream_manager.close();
+                                self.run_streams.close();
                                 if let Err(e) =
                                     self.sink_la_requests(vec![LocalActRequest::CancelAllInRun(
                                         self.run_id().to_string(),
@@ -1381,8 +1380,7 @@ impl ManagedRun {
             let committed = preview.commit();
             // An unanswered flush keeps its queue open after a completion. Each other queue ends,
             // so the next append to its Stream reaches the Store also after an outage refusal.
-            self.stream_manager
-                .close_answered(self.wfm.machines.streams());
+            self.run_streams.close_answered(self.wfm.machines.streams());
             self.wfm.hold_local_resolutions_until_next_wft();
             let mut commands = committed.commands;
             // The server already has the replayed task that lang's queued commands came from,
@@ -1495,12 +1493,12 @@ impl ManagedRun {
     /// writes the appends again as a new attempt, so the Store would write their Records twice.
     fn stop_stream_work(&mut self) {
         self.wfm.machines.streams_mut().abandon();
-        self.stream_manager.close();
+        self.run_streams.close();
     }
 
     fn dispatch_store_requests(&mut self) {
         let items = self.wfm.machines.streams_mut().take_items();
-        self.stream_manager.push(items);
+        self.run_streams.push(items);
     }
 
     fn reply_to_complete(

@@ -85,12 +85,12 @@ impl fmt::Debug for StreamAppender {
 /// The consumer's end of a queue, a [`Stream`] of [`AppendItem`]s in push order. The reads end
 /// once the caller has dropped its end and the consumer has read every item pushed before.
 ///
-/// A consumer:
+/// A consumer
 ///
 /// - writes the appends in queue order, also across its retries,
 /// - answers the flushes in queue order, each once every append before it is written or refused.
-///   An answer has the offset of the last Record written, and the first refusal, among the appends
-///   between its flush and the previous flush,
+///   An answer has the last offset that the Store returned, and the first refusal, among the
+///   appends between its flush and the previous flush,
 /// - goes on with the later appends after a refusal,
 /// - may resend an append through an outage, and when it stops, refuses that append and every
 ///   later append of the queue with the same [`StoreUnavailable`](AnyReason::StoreUnavailable)
@@ -192,15 +192,28 @@ pub enum AppendItem {
 pub struct FlushAnswer(oneshot::Sender<Flushed>);
 
 impl FlushAnswer {
-    /// Answers the flush with the offset of the last Record written, and the first refusal, among
-    /// the appends between this flush and the previous one.
+    /// Answers the flush with the last offset that the Store returned, and the first refusal,
+    /// among the appends between this flush and the previous one.
     ///
     /// An empty offset, or one over [`MAX_OFFSET_BYTES`](crate::ids::MAX_OFFSET_BYTES), breaks
     /// the contract. The caller then receives no offset and, unless the answer has a refusal
     /// already, a [`StoreCorrupt`](AnyReason::StoreCorrupt) refusal.
     pub fn answer(self, flushed: Flushed) {
+        let corrupt = match flushed.last_offset.as_deref() {
+            None => None,
+            Some([]) => Some(AnyError::store_corrupt(
+                "The Store answered a flush with an empty offset",
+            )),
+            Some(offset) => {
+                validate_offset(offset, "An offset from the Store", AnyReason::StoreCorrupt).err()
+            }
+        };
+        let flushed = match corrupt {
+            None => flushed,
+            Some(corrupt) => Flushed::new(None, flushed.refusal.or(Some(corrupt.into()))),
+        };
         // The caller may have dropped its end, and then nobody waits for the answer.
-        let _ = self.0.send(checked(flushed));
+        let _ = self.0.send(flushed);
     }
 }
 
@@ -210,25 +223,11 @@ impl fmt::Debug for FlushAnswer {
     }
 }
 
-fn checked(flushed: Flushed) -> Flushed {
-    let corrupt = match flushed.last_offset.as_deref() {
-        None => return flushed,
-        Some([]) => AnyError::store_corrupt("The Store answered a flush with an empty offset"),
-        Some(offset) => {
-            match validate_offset(offset, "An offset from the Store", AnyReason::StoreCorrupt) {
-                Ok(()) => return flushed,
-                Err(corrupt) => corrupt,
-            }
-        }
-    };
-    Flushed::new(None, flushed.refusal.or(Some(corrupt.into())))
-}
-
 /// The result of the appends between one flush and the previous flush of the same queue.
 #[derive(Clone, Debug, Default, PartialEq)]
 #[non_exhaustive]
 pub struct Flushed {
-    /// The offset of the last Record written, or none if no Record was written.
+    /// The last offset that the Store returned, or none if it returned none.
     pub last_offset: Option<Vec<u8>>,
     /// The first refusal, or none if no append was refused. A refused append doesn't stop the
     /// later ones, so both fields can be set.
@@ -236,8 +235,8 @@ pub struct Flushed {
 }
 
 impl Flushed {
-    /// Takes the offset of the last Record written and the first refusal, either of which can be
-    /// none.
+    /// Takes the last offset that the Store returned and the first refusal, either of which can
+    /// be none.
     pub fn new(last_offset: Option<Vec<u8>>, refusal: Option<AppendError>) -> Self {
         Self {
             last_offset,

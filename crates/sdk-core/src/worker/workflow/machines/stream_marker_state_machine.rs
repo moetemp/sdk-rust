@@ -5,8 +5,8 @@
 //! `core_stream_flush` marker with `seq` 0 for each Stream with an append that no marker of the
 //! Workflow Task covers.
 //!
-//! Each command sent to the server has one machine. This one owns a marker command and checks that
-//! History has the marker that the run sent. Replay sends the same marker commands for the results
+//! Each command sent to the server has one machine. This one owns a marker command and checks
+//! that the marker in History has its `seq`. Replay sends the same marker commands for the results
 //! of `FlushStream` as the first run, built from the results that lookahead found. It sends no
 //! marker with `seq` 0, so `WorkflowMachines` applies such an event with no command.
 
@@ -28,11 +28,10 @@ fsm! {
     pub(super) name StreamMarkerMachine;
     command StreamMarkerCommand;
     error WFMachinesError;
-    shared_state StreamFlushMarkerData;
+    shared_state u32;
 
     Created --(CommandRecordMarker) --> CommandIssued;
-    CommandIssued --(MarkerRecorded(StreamFlushMarkerData), shared on_marker_recorded)
-      --> MarkerCommandRecorded;
+    CommandIssued --(MarkerRecorded(u32), shared on_marker_recorded) --> MarkerCommandRecorded;
 }
 
 /// The machine and command for a marker recording `data`.
@@ -44,7 +43,7 @@ pub(super) fn stream_marker(data: StreamFlushMarkerData) -> NewMachineWithComman
     };
     NewMachineWithCommand {
         command: attrs.into(),
-        machine: StreamMarkerMachine::from_parts(Created.into(), data).into(),
+        machine: StreamMarkerMachine::from_parts(Created.into(), data.seq).into(),
     }
 }
 
@@ -69,17 +68,17 @@ impl From<Created> for CommandIssued {
 impl CommandIssued {
     fn on_marker_recorded(
         self,
-        sent: &mut StreamFlushMarkerData,
-        recorded: StreamFlushMarkerData,
+        sent: &mut u32,
+        recorded: u32,
     ) -> StreamMarkerMachineTransition<MarkerCommandRecorded> {
         if recorded == *sent {
             return TransitionResult::default();
         }
-        let message =
-            format!("History has the Stream marker {recorded:?}, and this run sent {sent:?}");
-        // Replay sends the marker data that it read from History, so only a cached run that
-        // another attempt or Worker overtook can differ. Fail the Workflow Task, not the Workflow.
-        TransitionResult::Err(WFMachinesError::Fatal(message))
+        // Changed Workflow code issued a `FlushStream` in another activation than History has.
+        TransitionResult::Err(WFMachinesError::Nondeterminism(format!(
+            "History has the marker of Stream flush {recorded}, and this run sent the marker of \
+             Stream flush {sent}"
+        )))
     }
 }
 
@@ -98,7 +97,7 @@ impl TryFrom<HistEventData> for StreamMarkerMachineEvents {
 
     fn try_from(e: HistEventData) -> Result<Self, Self::Error> {
         match peeked_marker(&e.event) {
-            Some(data) => Ok(Self::MarkerRecorded(data?)),
+            Some(data) => Ok(Self::MarkerRecorded(data?.seq)),
             None => Err(WFMachinesError::Nondeterminism(format!(
                 "StreamMarkerMachine does not handle {}",
                 e.event

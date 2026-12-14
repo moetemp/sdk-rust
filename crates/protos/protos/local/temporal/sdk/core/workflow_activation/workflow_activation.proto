@@ -447,14 +447,15 @@ message ResolveStreamFlush {
         StreamFlushed flushed = 2;
         // An append of the Stream that no earlier `FlushStream` result reported was refused. The
         // failure is the first such refusal. It has an `ApplicationFailureInfo` with type
-        // `stream_<reason>` (such as `stream_fenced`) and `non_retryable` set. Its details are one
-        // `binary/protobuf` payload holding a `temporal.api.stream.v1.StreamErrorDetails`.
+        // `stream_<reason>` (such as `stream_fenced`), and `non_retryable` is set unless the reason
+        // is `STORE_UNAVAILABLE`. Its details are one `binary/protobuf` payload holding a
+        // `temporal.api.stream.v1.StreamErrorDetails`.
         temporal.api.failure.v1.Failure failed = 3;
     }
 }
 
 message StreamFlushed {
-    // The offset of the last Record that the run wrote to the Stream before the flush, empty if
-    // it wrote none.
+    // The last offset that the Store returned for an append of the run to the Stream before the
+    // flush, empty if it returned none.
     bytes last_offset = 1;
 }

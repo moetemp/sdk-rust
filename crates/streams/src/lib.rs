@@ -13,8 +13,9 @@
 //! started event id and time. Activity attempts use the time the server scheduled the attempt.
 //!
 //! A **batch** contains the Records of one append. A Store remembers batches by Producer, attempt
-//! and request id: every batch of the latest attempt of a Workflow Producer, and recent batches of
-//! other Producers. **Retention** starts at create and restarts when an append writes a batch.
+//! and request id. It keeps every batch of the latest attempt of a Workflow Producer, and recent
+//! batches of other Producers. **Retention** starts at create and restarts when an append writes a
+//! batch.
 //!
 //! An SDK pushes the appends to a Stream into a [`StreamAppender`], with flushes between them,
 //! and a consumer writes them from the [`AppendQueue`] in push order. A Store can take the queue

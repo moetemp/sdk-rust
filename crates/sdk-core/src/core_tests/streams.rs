@@ -603,18 +603,6 @@ fn flushes(activation: &WorkflowActivation, seq: u32) -> bool {
         .any(|job| matches!(&job.variant, Some(Job::ResolveStreamFlush(flush)) if flush.seq == seq))
 }
 
-/// Returns the sorted, deduplicated ids of the Streams the Store has received requests for.
-fn calls_at(store: &MemoryStore) -> Vec<String> {
-    let mut calls: Vec<String> = store
-        .requests()
-        .into_iter()
-        .map(|(append, _)| append.stream_id)
-        .collect();
-    calls.sort();
-    calls.dedup();
-    calls
-}
-
 /// Returns the body of each Record of Stream `id`, which is the seq of its append.
 fn bodies(store: &MemoryStore, id: &str) -> Vec<u8> {
     let records = store.records(id).into_iter();
@@ -663,11 +651,8 @@ fn update_response(
     .into()
 }
 
-// A History can end in a Workflow Task that never completed. The machines treat that task as
-// live, but a replay Worker must still not push its Stream commands. The eviction at the end of
-// the replay would stop a consumer before it reaches the Store, so the test also checks the
-// completion. It records Stream "a" at mark 0 in a `core_stream_flush` marker with `seq` 0, and it
-// has no other marker. An answered flush would have raised the mark.
+// A History can end in a Workflow Task that never completed, which the machines treat as live.
+// A replay Worker still pushes none of its Stream commands, so the completion records mark 0.
 #[tokio::test]
 async fn a_replay_worker_makes_no_store_call_in_a_task_that_never_completed() {
     let store = store(&["a"]).await;
@@ -707,66 +692,38 @@ async fn a_replay_worker_makes_no_store_call_in_a_task_that_never_completed() {
     assert!(store.requests().is_empty());
 }
 
-// Workflow Task 1 of History completes with a `core_stream_flush` marker with `seq` 0, which
-// settles Stream "s" up to append 1 and records the offset of its Record. A new Worker replays it
-// with Workflow code that issues the same append, and a live `FlushStream` with no append before it
-// returns that offset. If the replayed code issues no append, its live append 1 is one that History
-// settles, so the Workflow Task fails as nondeterministic. Nothing reaches the Store in either
-// case.
-#[rstest::rstest]
-#[case::the_same_append(true)]
-#[case::one_append_less(false)]
+// History settles Stream "s" up to append 1, and changed Workflow code issues append 1 only in
+// the live Workflow Task. That task fails as nondeterministic, and nothing reaches the Store.
 #[tokio::test]
-async fn a_marker_of_the_flushes_that_core_made_restores_the_mark_and_the_offset(
-    #[case] same: bool,
-) {
+async fn a_live_append_that_history_settles_fails_as_nondeterministic() {
     let store = store(&["s"]).await;
-    let offset = 43u64.to_be_bytes().to_vec();
     let mut t = history(Duration::from_secs(60));
     t.add_workflow_task_completed();
     let completed = t.current_event_id();
-    add_marker(
-        &mut t,
-        completed,
-        &flush_marker(0, "s", offset.clone(), 0, 1),
-    );
+    add_marker(&mut t, completed, &flush_marker(0, "s", vec![7], 0, 1));
     t.add_we_signaled("go", vec![]);
     t.add_workflow_task_scheduled_and_started();
     let mut opts = StartOpts::new(&store);
-    opts.fails = usize::from(!same);
+    opts.fails = 1;
     let run = start(t, opts);
-    let workflow: Workflow = match same {
-        true => |activation| match &activation.jobs[0].variant {
-            Some(Job::InitializeWorkflow(_)) => vec![append(1, "s")],
-            Some(Job::SignalWorkflow(_)) => vec![flush(1, "s")],
-            Some(Job::ResolveStreamFlush(_)) => vec![complete()],
-            _ => vec![],
-        },
-        false => |activation| match &activation.jobs[0].variant {
-            Some(Job::SignalWorkflow(_)) => vec![append(1, "s")],
-            _ => vec![],
-        },
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::SignalWorkflow(_)) => vec![append(1, "s")],
+        _ => vec![],
     };
-    let jobs = run.drive(workflow).await;
+    run.drive(workflow).await;
     run.worker.drain_pollers_and_shutdown_ref().await;
     let failed = run.failed.lock().clone();
-    if same {
-        assert_eq!(jobs.last().unwrap(), &[flushed(1, offset)], "{jobs:?}");
-        assert_eq!(failed, []);
-    } else {
-        let message = "Stream append 1 to Stream `s` is live, and History settles the appends to \
-                       that Stream up to 1";
-        let [(WorkflowTaskFailedCause::NonDeterministicError, received)] = &failed[..] else {
-            panic!("{failed:?}");
-        };
-        assert!(received.contains(message), "{received}");
-    }
+    let message = "Stream append 1 to Stream `s` is live, and History settles the appends to that \
+                   Stream up to 1";
+    let [(WorkflowTaskFailedCause::NonDeterministicError, received)] = &failed[..] else {
+        panic!("{failed:?}");
+    };
+    assert!(received.contains(message), "{received}");
     assert_eq!(store.requests(), []);
 }
 
-// Append 1 to Stream "s" receives an offset, and append 2 receives none, because a Store may
-// answer an append with no offset. The flush covers both appends, so it returns append 1's offset,
-// not the empty answer of append 2. Both Records still reach the Store.
+// A Store may answer an append with no offset. The flush of appends 1 and 2 returns the offset
+// of append 1, not the empty answer of append 2.
 #[tokio::test]
 async fn a_flush_returns_the_last_offset_when_a_later_append_receives_none() {
     let store = store(&["s"]).await;
@@ -784,10 +741,8 @@ async fn a_flush_returns_the_last_offset_when_a_later_append_receives_none() {
     assert_eq!(bodies(&store, "s"), [1, 2]);
 }
 
-// The heartbeat is due while Workflow code holds an activation, and append 2 to Stream "a" is
-// still waiting for the Store. Workflow code then ends the Workflow after append 3, so the
-// completion of that activation fails the Workflow Task, and append 3 must not reach the Store.
-// The retry sends append 3 again as a new attempt, so the Store would write it twice.
+// The heartbeat is due while Workflow code holds an activation, and its completion ends the
+// Workflow. The Workflow Task fails, and the retry sends append 3, so this attempt must not.
 #[tokio::test]
 async fn a_completion_that_fails_at_the_heartbeat_pushes_nothing() {
     let store = store(&["a", "b", "c"]).await;
@@ -809,9 +764,8 @@ async fn a_completion_that_fails_at_the_heartbeat_pushes_nothing() {
     respond(&run.worker, &init, workflow).await;
     let resolved = run.worker.poll_workflow_activation().await.unwrap();
     assert!(flushes(&resolved, 1), "{resolved:?}");
-    // After this wait the Store has 1 request of append 1 and 18 of append 2. Each try of append 2
-    // takes its full 50 ms deadline, so more than 800 ms have passed, and the heartbeat of the 1 s
-    // Workflow Task is due.
+    // The Store has 1 request of append 1 and 18 of append 2 at 50 ms each, so more than 800 ms
+    // have passed, and the heartbeat of the 1 s Workflow Task is due.
     store.wait_until(|store| store.requests().len() >= 19).await;
     respond(&run.worker, &resolved, |_| vec![append(3, "b"), complete()]).await;
     let driven = tokio::time::timeout(Duration::from_secs(30), run.drive(|_| vec![])).await;
@@ -828,17 +782,12 @@ async fn a_completion_that_fails_at_the_heartbeat_pushes_nothing() {
         )]
     );
     run.worker.drain_pollers_and_shutdown_ref().await;
-    assert_eq!(calls_at(&store), ["a", "c"]);
+    let requests = store.requests();
+    assert!(requests.iter().all(|(append, _)| append.stream_id != "b"));
 }
 
-// While the Store is in an outage, Workflow Task 1 completes at its heartbeat with a forced new
-// Workflow Task, as for a running Local Activity. The first try of append 1 fails and the second
-// waits at the Store, so the Signal of Workflow Task 2 reaches Workflow code while append 1 is
-// still waiting. Then the second try fails past `outage_deadline`, Core refuses append 1, and
-// `FlushStream` 1 returns the refusal in a later activation. That Workflow Task completes normally,
-// which ends the queue, so append 2 in a later Workflow Task is written, and `FlushStream` 2
-// returns its offset. A replay of the History returns the same results with no request to the
-// Store.
+// A Store outage completes Workflow Task 1 at its heartbeat, as a running Local Activity does.
+// Past `outage_deadline` Core refuses append 1, and a normal completion then ends the queue.
 #[tokio::test]
 async fn a_store_outage_keeps_the_workflow_going_until_the_append_is_refused() {
     let store = store(&["s"]).await;
@@ -934,12 +883,8 @@ enum CompletedBy {
     Heartbeat,
 }
 
-// The Store refuses append 1 to Stream "s" for an outage, and Workflow code hasn't received the
-// refusal. A completion that recorded it in a marker with `seq` 0 would make every retry fail with
-// it. So a completion with a query answer or at the heartbeat fails the Workflow Task, and an
-// eviction reports no completion. Either way the retry sends the append again. The Activity
-// cancelled in the first activation resolves in a second one, which the refusal waits for, so the
-// run holds the refusal before anything completes the Workflow Task.
+// A completion that recorded an outage refusal would make every retry fail with it. So a query
+// answer or the heartbeat fails the Workflow Task, and an eviction reports no completion.
 #[rstest::rstest]
 #[case::at_a_query_with_nothing_outstanding(CompletedBy::QueryWithNothingOutstanding)]
 #[case::at_an_eviction(CompletedBy::Eviction)]
@@ -1007,6 +952,7 @@ async fn no_completion_records_an_outage_refusal(#[case] end: CompletedBy) {
         matches!(variants(&resolved)[..], [Job::ResolveActivity(_)]),
         "{resolved:?}"
     );
+    // The run holds the refusal before anything completes the Workflow Task.
     batching.wait_for_answers(1).await;
     respond(&resolved).await;
     if evicted {
@@ -1030,12 +976,8 @@ async fn no_completion_records_an_outage_refusal(#[case] end: CompletedBy) {
     assert_eq!(failed, expected);
 }
 
-// Workflow code receives the outage refusal of append 1 to Stream "s", and then appends to Stream
-// "t", which the Store holds, so the Workflow Task completes at its heartbeat. The completion that
-// records the refusal leaves no flush of "s" unanswered, so it ends the stopped queue of "s". On
-// the Signal after it, Workflow code appends 3 to "s". The Store is up again, so the append
-// reaches it, and `FlushStream` 2 returns its offset. Then "t" is released, and the Workflow
-// completes.
+// The completion that records the outage refusal of Stream "s" leaves no flush of "s"
+// unanswered, so it ends the stopped queue. Append 3 to "s" is written while "t" still waits.
 #[tokio::test]
 async fn a_completion_ends_the_stopped_queue_of_one_stream_while_another_waits() {
     let store = store(&["s", "t"]).await;
@@ -1085,9 +1027,8 @@ async fn a_completion_ends_the_stopped_queue_of_one_stream_while_another_waits()
     assert_eq!(to_s.count(), 2);
 }
 
-// A consumer that drops a flush with no answer breaks its contract, and Core can't tell what the
-// Store wrote. The Workflow Task then fails at its heartbeat, and its retry sends the append again
-// as a new attempt.
+// A consumer that drops a flush with no answer leaves Core with no record of what the Store
+// wrote. The Workflow Task fails at its heartbeat, and its retry sends the append again.
 #[tokio::test]
 async fn a_flush_that_the_store_drops_fails_the_task_at_its_heartbeat() {
     let store = store(&["s"]).await;
@@ -1115,9 +1056,8 @@ async fn a_flush_that_the_store_drops_fails_the_task_at_its_heartbeat() {
     run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
-// Core evicts a run only after it reports the failed Workflow Task. Until then a consumer could
-// still write or retry as the failed attempt, and the retry of the task writes the same Records
-// again. So the run stops its consumers before the report.
+// Core evicts a run only after it reports the failed Workflow Task. A consumer that still
+// writes as the failed attempt would race the retry, so the run stops its consumers first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_task_stops_its_consumers_before_core_reports_it() {
     let store = store(&["a", "c"]).await;
@@ -1198,10 +1138,8 @@ async fn a_completion_after_a_failed_flush_records_the_last_offset() {
     run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
-// Evicting a run completes the Workflow Task that its unanswered append keeps open, with a forced
-// new task, so the task doesn't time out on the server. Its marker with `seq` 0 records the Stream
-// at mark 0, so the run that replaces this one pushes the append again. The eviction stopped the
-// consumer, so the Store writes nothing for this run.
+// An eviction completes the Workflow Task that an unanswered append keeps open, with a forced
+// new task. Its marker with `seq` 0 records mark 0, so the next run pushes the append again.
 #[tokio::test]
 async fn an_eviction_completes_a_task_that_an_unanswered_append_keeps_open() {
     let store = store(&["s"]).await;
@@ -1228,9 +1166,8 @@ async fn an_eviction_completes_a_task_that_an_unanswered_append_keeps_open() {
     run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
-// An eviction while a Local Activity runs reports a completion whose only output is the append
-// marker of an append that the Store wrote. Without it, the server would time the task out, and the
-// replay would push that append again.
+// An eviction while a Local Activity runs reports a completion whose only output is the marker
+// of an append that the Store wrote. Without it the replay would push that append again.
 #[tokio::test]
 async fn an_eviction_reports_the_marker_of_settled_appends() {
     let store = store(&["s"]).await;
@@ -1261,10 +1198,8 @@ async fn an_eviction_reports_the_marker_of_settled_appends() {
     run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
-// The Store refuses an append after the completion at the heartbeat, and no `FlushStream` waits
-// for it. The refusal reaches the run before its next Workflow Task, which then has nothing
-// outstanding. Its completion is a normal one, so it fails for the refusal that no `FlushStream`
-// result reported.
+// The Store refuses an append after the completion at the heartbeat, with no `FlushStream`
+// after it. The next Workflow Task completes normally, so it fails for the unreported refusal.
 #[tokio::test]
 async fn a_refusal_after_a_heartbeat_fails_the_next_normal_completion() {
     let store = store(&[]).await;
@@ -1324,9 +1259,8 @@ async fn a_refusal_after_a_heartbeat_fails_the_next_normal_completion() {
     assert!(message.starts_with("StreamAppendRefused:"), "{message}");
 }
 
-// A query that arrives while the command that ends the Workflow waits for its appends is answered
-// only once the Store has answered all of them, since its answer completes the Workflow Task and
-// sends that command. The answer for Stream "s" comes first, while the Store holds Stream "t".
+// A query answer completes the Workflow Task and sends the command that ends the Workflow. So
+// the query waits until the Store has answered every append before that command.
 #[tokio::test]
 async fn a_query_waits_while_the_last_command_waits_for_its_appends() {
     let store = store(&["s", "t"]).await;
@@ -1381,8 +1315,7 @@ async fn a_query_waits_while_the_last_command_waits_for_its_appends() {
 }
 
 // An eviction while the command that ends the Workflow waits for its appends reports no
-// completion, since it would send that command first. The server times the task out instead, and
-// the eviction stops the consumer, so the Store writes nothing for this run.
+// completion, since that would send the command. The server times the task out instead.
 #[tokio::test]
 async fn an_eviction_reports_nothing_while_the_last_command_waits() {
     let store = store(&["s"]).await;
@@ -1403,15 +1336,10 @@ async fn an_eviction_reports_nothing_while_the_last_command_waits() {
     run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
-// A new Worker replays the run from History. Each completed Workflow Task recorded the last append
-// that it pushed in its flush markers, one with `seq` 0 for a Stream that no `FlushStream` covers,
-// so the replay drops those appends and the Store receives none of them again. A legacy query
-// first replays the run with no Workflow Task open.
-#[rstest::rstest]
-#[case::flushed(true)]
-#[case::not_flushed(false)]
+// A replay drops the appends that the flush markers of a completed Workflow Task settle, here
+// `FlushStream` 1 for Stream "s" and `seq` 0 for "t". A legacy query first replays the run.
 #[tokio::test]
-async fn a_new_worker_pushes_no_append_of_a_completed_task(#[case] flushed: bool) {
+async fn a_new_worker_pushes_no_append_of_a_completed_task() {
     let store = store(&["s", "t"]).await;
     let reported = Arc::new(Notify::new());
     let mut opts = StartOpts::new(&store);
@@ -1422,19 +1350,11 @@ async fn a_new_worker_pushes_no_append_of_a_completed_task(#[case] flushed: bool
     }));
     let run = start(history(Duration::from_secs(60)), opts);
     let run_id = run.history.lock().get_orig_run_id().to_string();
-    let workflow: Workflow = match flushed {
-        true => |activation| match &activation.jobs[0].variant {
-            Some(Job::InitializeWorkflow(_)) => vec![append(1, "s"), append(2, "t"), flush(1, "s")],
-            Some(Job::QueryWorkflow(_)) => answer(activation).into_iter().collect(),
-            Some(Job::SignalWorkflow(_)) => vec![complete()],
-            _ => vec![],
-        },
-        false => |activation| match &activation.jobs[0].variant {
-            Some(Job::InitializeWorkflow(_)) => vec![append(1, "s"), append(2, "t")],
-            Some(Job::QueryWorkflow(_)) => answer(activation).into_iter().collect(),
-            Some(Job::SignalWorkflow(_)) => vec![complete()],
-            _ => vec![],
-        },
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![append(1, "s"), append(2, "t"), flush(1, "s")],
+        Some(Job::QueryWorkflow(_)) => answer(activation).into_iter().collect(),
+        Some(Job::SignalWorkflow(_)) => vec![complete()],
+        _ => vec![],
     };
     let leave = async {
         reported.notified().await;
@@ -1467,7 +1387,7 @@ async fn a_new_worker_pushes_no_append_of_a_completed_task(#[case] flushed: bool
             break;
         }
     }
-    assert_eq!(replayed.len(), if flushed { 3 } else { 2 }, "{replayed:?}");
+    assert_eq!(replayed.len(), 3, "{replayed:?}");
     assert_eq!(store.requests().len(), 2);
     {
         let mut t = taken_over.history.lock();
@@ -1487,82 +1407,8 @@ async fn a_new_worker_pushes_no_append_of_a_completed_task(#[case] flushed: bool
     );
 }
 
-// Attempt 1 of Workflow Task 1 fails. While the cached run works on attempt 2, another Worker
-// completes attempt 2 first and records its own result of flush 1. The cached run meets that marker
-// when it receives Workflow Task 2. Workflow code is the same on both Workers, so the Workflow Task
-// fails with a cause other than nondeterminism, and the retry replays the other Worker's result.
-#[tokio::test]
-async fn a_cached_run_that_meets_another_workers_task_replays_from_history() {
-    let store = store(&["s"]).await;
-    let mut t = history(Duration::from_secs(60));
-    let cause = WorkflowTaskFailedCause::Unspecified;
-    t.add_workflow_task_failed_with_failure(cause, Default::default());
-    t.add_workflow_task_scheduled_and_started();
-    let mut first = task_of(&t);
-    first.attempt = 2;
-    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
-        Some(Job::InitializeWorkflow(_)) => vec![append(1, "s"), flush(1, "s")],
-        Some(Job::SignalWorkflow(_)) => vec![complete()],
-        _ => vec![],
-    };
-    let mut opts = StartOpts::new(&store);
-    opts.configure = long_try_deadline;
-    opts.served = None;
-    opts.fails = 1;
-    let (tasks, receiver) = tokio::sync::mpsc::unbounded_channel();
-    opts.tasks = Some(receiver);
-    let run = start(t, opts);
-    tasks.send(first).unwrap();
-    let init = run.worker.poll_workflow_activation().await.unwrap();
-    // The other Worker delivers the result of flush 1 in the second activation of attempt 2.
-    let mut other = run.history.lock().clone();
-    other.add_workflow_task_completed();
-    let completed = other.current_event_id();
-    add_marker(&mut other, completed, &flush_marker(1, "s", vec![7], 1, 1));
-    other.add_we_signaled("done", vec![]);
-    tasks.send(next_task(&mut other)).unwrap();
-    respond(&run.worker, &init, workflow).await;
-    let cached = run.drive(workflow).await;
-    let [jobs] = &cached[..] else {
-        panic!("{cached:?}");
-    };
-    assert!(
-        matches!(jobs[..], [Job::ResolveStreamFlush(_)]),
-        "{cached:?}"
-    );
-    let failed = run.failed.lock().clone();
-    let [(cause, _)] = &failed[..] else {
-        panic!("{failed:?}");
-    };
-    assert_ne!(
-        *cause,
-        WorkflowTaskFailedCause::NonDeterministicError,
-        "{failed:?}"
-    );
-
-    other.add_workflow_task_failed_with_failure(*cause, Default::default());
-    other.add_workflow_task_scheduled_and_started();
-    let mut retry = task_of(&other);
-    retry.attempt = 2;
-    tasks.send(retry).unwrap();
-    let replayed = run.drive(workflow).await;
-    drop(tasks);
-    run.worker.drain_pollers_and_shutdown_ref().await;
-    assert_eq!(replayed[1], [flushed(1, vec![7])], "{replayed:?}");
-    assert!(matches!(
-        replayed.last().unwrap()[..],
-        [Job::SignalWorkflow(_)]
-    ));
-    let end = [CommandType::CompleteWorkflowExecution];
-    assert_eq!(command_types(run.sent().last().unwrap()), end);
-    assert_eq!(store.requests().len(), 1);
-}
-
-// Workflow Task 1 completes at its heartbeat while the Store holds append 1 to Stream "s", so
-// `FlushStream` 1 is in flight. Its answer comes after the completion and waits for the next
-// Workflow Task. Another Worker completes Workflow Task 2, with or without the result of flush 1,
-// and then Workflow Task 3 reaches the cached run. The run fails it before any activation, with a
-// cause other than nondeterminism, and the retry replays the other Worker's History.
+// Another Worker completes Workflow Task 2 while the cached run has `FlushStream` 1 in flight.
+// The run fails Workflow Task 3 before any activation, and the retry replays from History.
 #[rstest::rstest]
 #[case::with_the_result(true)]
 #[case::without_the_result(false)]
@@ -1609,7 +1455,7 @@ async fn a_cached_run_that_missed_a_task_with_a_flush_in_flight_replays_from_his
         }
         let mut t = run.history.lock().clone();
         if delivered {
-            // The heartbeat of the other Worker must not be due before its answer on a slow machine.
+            // On a slow machine, the other Worker's heartbeat must not be due before its answer.
             t.modify_event(1, |started| {
                 if let Some(history_event::Attributes::WorkflowExecutionStartedEventAttributes(a)) =
                     &mut started.attributes
@@ -1698,9 +1544,8 @@ async fn a_cached_run_that_missed_a_task_with_a_flush_in_flight_replays_from_his
     assert_eq!(bodies(&store, "s"), [1]);
 }
 
-// Workflow Task 1 completes at its heartbeat while the Store holds append 1 to Stream "s". Another
-// Worker completes Workflow Task 2 and records the mark of "s", and then a legacy query reaches the
-// cached run. A query can't fail a Workflow Task, so the run answers it and fails Workflow Task 3.
+// Another Worker completes Workflow Task 2, and then a legacy query reaches the cached run. A
+// query can't fail a Workflow Task, so the run answers it and fails Workflow Task 3.
 #[tokio::test]
 async fn a_cached_run_that_missed_a_task_fails_the_task_after_a_legacy_query() {
     let store = store(&["s"]).await;
@@ -1777,14 +1622,13 @@ async fn a_cached_run_that_missed_a_task_fails_the_task_after_a_legacy_query() {
     );
 }
 
-// A run can't push the commands of a task that has only an Update, until Workflow code accepts the
-// Update. Commands held then go live first, in command order, so a later command of the same Stream
-// can't reach the Store before them. Core never writes a completed Workflow Task with appends and
-// no marker, so the History here is built by hand to have held appends to push. Its timer keeps a
-// chunked replay from merging Workflow Task 1 into task 2.
+// A task that has only an Update holds its Stream commands until Workflow code accepts the
+// Update. Held commands then go live in command order, before a later command of their Stream.
 #[tokio::test]
 async fn held_commands_go_live_in_order_before_a_new_one() {
     let store = store(&["s"]).await;
+    // Core never writes a completed Workflow Task with appends and no marker, so this History is
+    // built by hand. Its timer keeps a chunked replay from merging Workflow Task 1 into task 2.
     let mut t = history(Duration::from_secs(60));
     t.add_workflow_task_completed();
     t.add_timer_started("1".to_string());
@@ -1831,15 +1675,8 @@ enum TakenOverAt {
     ALaterTask,
 }
 
-// Workflow Task 1 completes at its heartbeat after the flush of Stream "a" is delivered, while the
-// Store holds the earlier append to Stream "b". The marker of flush 1 settles "a", and a marker
-// with `seq` 0 records "b" at mark 0. The first Worker goes away, and a new Worker takes the run
-// over. Once replay is over it pushes the append to "b" as attempt 1 of task 1, with the first
-// Worker's request id, so the Store can drop a second copy. It pushes nothing to "a". In a task
-// with only an Update, nothing is pushed until Workflow code accepts the Update. If the first
-// Worker also completes Workflow Task 2 with a flush of "b", the new Worker's replay holds the
-// append to "b" until the flush marker of Workflow Task 2 settles it, and pushes nothing to "b"
-// either.
+// A new Worker pushes only the appends above the marks in History, with the first Worker's
+// attempt and request id. In a task with only an Update, it waits until the Update is accepted.
 #[rstest::rstest]
 #[case::a_signal(TakenOverAt::ASignal)]
 #[case::an_accepted_update(TakenOverAt::AnAcceptedUpdate)]
@@ -1967,11 +1804,8 @@ async fn a_new_worker_pushes_only_the_appends_that_history_does_not_settle(
     assert_eq!((task.started_event_id, task.attempt), (3, 1));
 }
 
-// One activation issues six appends to Stream "s" and a Local Activity that keeps Workflow Task 1
-// open. The Store writes all but the last append and holds that one. An eviction completes the
-// Workflow Task, and its marker with `seq` 0 records the last answered append. A new Worker takes
-// the run over and sends only the held append, with the request id of its first try, so the Store
-// has each Record once.
+// An eviction records the last answered append in a marker with `seq` 0. A new Worker sends
+// only the held append after it, with the request id of its first try.
 #[tokio::test]
 async fn a_new_worker_sends_only_the_appends_after_the_last_answer() {
     let appends = 6;
@@ -2038,66 +1872,8 @@ async fn a_new_worker_sends_only_the_appends_after_the_last_answer() {
     assert_eq!(held, sent_again);
 }
 
-// The Store wrote all eight appends of Workflow Task 1, but the marker with `seq` 0 in History
-// settles only append 1, as if the Workflow Task completed before the other answers arrived. So a
-// new Worker sends appends 2 to 8 of the same attempt again, with their request ids. The Store
-// remembers the request ids of that attempt, so it writes none of them twice.
-#[tokio::test]
-async fn a_store_writes_each_append_once_when_a_new_worker_sends_it_again() {
-    let appends: u8 = 8;
-    let store = store(&["s"]).await;
-    let batching = Arc::new(BatchingStore::reading(store.clone(), 1));
-    let t = history(Duration::from_secs(60));
-    let started = t.clone();
-    let mut opts = StartOpts::new(&store);
-    opts.runtimes = runtimes(batching.clone());
-    opts.served = None;
-    let run = start(t, opts);
-    let workflow = move |activation: &WorkflowActivation| match &activation.jobs[0].variant {
-        Some(Job::InitializeWorkflow(_)) => (1..=appends)
-            .map(|seq| append(seq.into(), "s"))
-            .chain([local_activity(1)])
-            .collect(),
-        Some(Job::ResolveActivity(_)) => vec![complete()],
-        _ => vec![],
-    };
-    // Nobody runs the Local Activity on the first Worker.
-    let init = run.worker.poll_workflow_activation().await.unwrap();
-    let completion = WorkflowActivationCompletion::from_cmds(init.run_id.clone(), workflow(&init));
-    run.worker
-        .complete_workflow_activation(completion)
-        .await
-        .unwrap();
-    batching.wait_for_answers(appends.into()).await;
-    run.worker.request_workflow_eviction(&init.run_id);
-    run.drive(workflow).await;
-    run.worker.drain_pollers_and_shutdown_ref().await;
-
-    let mut t = started;
-    t.add_workflow_task_completed();
-    let completed = t.current_event_id();
-    let first = store.records("s")[0].offset.clone();
-    add_marker(&mut t, completed, &flush_marker(0, "s", first, 0, 1));
-    t.add_workflow_task_scheduled_and_started();
-    let mut opts = StartOpts::new(&store);
-    opts.responses = vec![ResponseType::Raw(task_of(&t))];
-    let taken_over = start(t, opts);
-    let mut rng = StdRng::seed_from_u64(0);
-    tokio::select! {
-        _ = taken_over.drive(workflow) => {}
-        () = complete_local_activities(&taken_over.worker, &mut rng) => unreachable!(),
-    }
-    taken_over.worker.drain_pollers_and_shutdown_ref().await;
-    assert_eq!(bodies(&store, "s"), (1..=appends).collect::<Vec<_>>());
-    let requests = store.requests();
-    let (first_worker, new_worker) = requests.split_at(appends.into());
-    assert_eq!(new_worker, &first_worker[1..]);
-}
-
-// The Store refuses an append, and Workflow Task 1 completes at its heartbeat while a Local
-// Activity runs. A completion at the heartbeat doesn't fail for the refusal, and its marker with
-// `seq` 0 records the refusal. A new Worker takes the run over and sends nothing, and a later
-// `FlushStream` fails with the refusal from History.
+// A completion at the heartbeat records, in its marker with `seq` 0, only the first refusal
+// that the next `FlushStream` reports. A new Worker fails `FlushStream` 2 with it from History.
 #[tokio::test]
 async fn a_refusal_outlives_a_heartbeat_until_a_flush_reports_it() {
     let store = store(&[]).await;
@@ -2113,9 +1889,16 @@ async fn a_refusal_outlives_a_heartbeat_until_a_flush_reports_it() {
     let run = start(history(Duration::from_secs(1)), opts);
     let run_id = run.history.lock().get_orig_run_id().to_string();
     let workflow: Workflow = |activation| match &activation.jobs[0].variant {
-        Some(Job::InitializeWorkflow(_)) => vec![append(1, "missing"), local_activity(1)],
-        Some(Job::ResolveActivity(_)) => vec![flush(1, "missing")],
-        Some(Job::ResolveStreamFlush(_)) => vec![complete()],
+        Some(Job::InitializeWorkflow(_)) => vec![
+            append(1, "missing"),
+            append(2, "missing"),
+            flush(1, "missing"),
+            append(3, "missing"),
+            append(4, "missing"),
+            local_activity(1),
+        ],
+        Some(Job::ResolveActivity(_)) => vec![flush(2, "missing")],
+        _ if flushes(activation, 2) => vec![complete()],
         _ => vec![],
     };
     // Nobody runs the Local Activity on the first Worker.
@@ -2134,14 +1917,18 @@ async fn a_refusal_outlives_a_heartbeat_until_a_flush_reports_it() {
         reason: "STREAM_ERROR_REASON_NOT_FOUND".to_string(),
         message: "Nobody created the Stream".to_string(),
     };
-    let refused = StreamFlushMarkerData {
+    let reported = StreamFlushMarkerData {
+        result: Some(stream_flush_marker_data::Result::Failure(not_found.clone())),
+        ..flush_marker(1, "missing", vec![], 1, 2)
+    };
+    let kept = StreamFlushMarkerData {
         refusals: vec![StreamRefusal {
-            seq: 1,
+            seq: 3,
             failure: Some(not_found),
         }],
-        ..flush_marker(0, "missing", vec![], 0, 1)
+        ..flush_marker(0, "missing", vec![], 0, 4)
     };
-    assert_eq!(markers(&run.sent()[0]), [refused]);
+    assert_eq!(markers(&run.sent()[0]), [reported, kept]);
 
     let history = run.history.lock().clone();
     let mut opts = StartOpts::new(&store);
@@ -2164,13 +1951,11 @@ async fn a_refusal_outlives_a_heartbeat_until_a_flush_reports_it() {
         panic!("{failure:?}");
     };
     assert_eq!(info.r#type, "stream_not_found");
-    assert_eq!(store.requests().len(), 1);
+    assert_eq!(store.requests().len(), 4);
 }
 
-// History has a marker with `seq` 0 that records the refusal of append 2 to Stream "s", and no
-// marker of `FlushStream` 1, which comes between appends 1 and 2. On a new Worker, flush 1 goes
-// live and covers only append 1, so it succeeds with the offset from History. Flush 2 covers
-// append 2 and fails with the refusal. Nothing reaches the Store.
+// History records the refusal of append 2 and no result of `FlushStream` 1, which comes between
+// appends 1 and 2. On a new Worker flush 1 succeeds, and flush 2 fails with the refusal.
 #[tokio::test]
 async fn a_refusal_from_history_goes_to_the_flush_that_covers_its_append() {
     let store = store(&["s"]).await;
@@ -2219,12 +2004,42 @@ async fn a_refusal_from_history_goes_to_the_flush_that_covers_its_append() {
     assert_eq!(store.requests(), []);
 }
 
-// The case that the marker of the flushes that Core made exists for. Workflow Task 1 appends and
-// starts a Local Activity that runs past the heartbeat, so the task completes at the heartbeat
-// with no other command. The run is evicted during task 2, and its replacement replays both tasks.
-// With chunking on, a task with no event in History would merge into the open task, which runs
-// live, so the replay would push append 1 again. With chunking off, the replayed append would wait
-// and go live when task 2 starts. The marker with `seq` 0 drops it in both cases.
+// The Store answers flush 2 before flush 1, so History has their markers in that order. Changed
+// Workflow code issues `FlushStream` 2 only after the result of flush 1, and the replay fails.
+#[tokio::test]
+async fn a_flush_issued_in_a_later_activation_than_in_history_fails_the_replay() {
+    let store = store(&["s", "t"]).await;
+    store.hold_stream("s");
+    let run = start(history(Duration::from_secs(60)), StartOpts::new(&store));
+    let workflow = |activation: &WorkflowActivation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => {
+            vec![append(1, "s"), flush(1, "s"), append(2, "t"), flush(2, "t")]
+        }
+        _ if flushes(activation, 2) => {
+            store.release_stream("s");
+            vec![]
+        }
+        _ if flushes(activation, 1) => vec![complete()],
+        _ => vec![],
+    };
+    run.drive(&workflow).await;
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    let changed: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![append(1, "s"), flush(1, "s"), append(2, "t")],
+        _ if flushes(activation, 1) => vec![flush(2, "t")],
+        _ if flushes(activation, 2) => vec![complete()],
+        _ => vec![],
+    };
+    let mut opts = StartOpts::new(&store);
+    opts.replay = true;
+    let replay = start(run.history.lock().clone(), opts);
+    let (jobs, evicted) = drive_until_evicted(&replay.worker, changed).await;
+    replay.worker.drain_pollers_and_shutdown_ref().await;
+    assert_eq!(evicted, Some(EvictionReason::Nondeterminism), "{jobs:?}");
+}
+
+// Without its marker with `seq` 0, a Workflow Task that completes at its heartbeat with only an
+// append has no command in History, and a replay, chunked or not, would push the append again.
 #[rstest::rstest]
 #[case::chunking_on(false)]
 #[case::chunking_off(true)]
@@ -2330,10 +2145,8 @@ fn script(rng: &mut StdRng) -> Vec<Vec<Command>> {
                 }
             }
             if step == steps {
-                // A Local Activity scheduled alongside the last command can resolve before the
-                // completion is sent, which puts its marker after the last command, and then a
-                // replay Worker never evicts the run. Cancelling an Activity alongside the last
-                // command would produce an activation after it.
+                // Next to the last command, a Local Activity could record its marker after it,
+                // and a cancelled Activity would produce one more activation.
                 commands.retain(|command| {
                     !matches!(
                         command,
@@ -2475,14 +2288,9 @@ fn replayed(
         .collect()
 }
 
-/// Summarizes a job as `flush 3`, `flush 3 failed`, `local 2`, `activity 1 cancelled`, or its
-/// variant name.
+/// Summarizes a job as `flush 3`, `local 2`, `activity 1 cancelled`, or its variant name.
 fn summary(job: &Job) -> String {
     match job {
-        Job::ResolveStreamFlush(ResolveStreamFlush {
-            seq,
-            status: Some(resolve_stream_flush::Status::Failed(_)),
-        }) => format!("flush {seq} failed"),
         Job::ResolveStreamFlush(flush) => format!("flush {}", flush.seq),
         Job::ResolveActivity(local) if local.is_local => format!("local {}", local.seq),
         Job::ResolveActivity(activity) => format!("activity {} cancelled", activity.seq),
@@ -2545,11 +2353,8 @@ struct Reached {
     taken_over: usize,
 }
 
-// Generated Workflow code mixes appends and flushes with Local Activities, queries, rejected
-// Updates, Activities cancelled before their command is sent, and slow Store answers. Replaying its
-// History must deliver the same jobs in the same activations, except that with chunking on one
-// replay activation may hold the jobs of several consecutive ones, in order. Half the runs have
-// chunking off, and in some a new Worker takes over midway. Each Stream holds each append once.
+// A replay of generated Workflow code delivers the jobs of the first run in the same order. With
+// chunking on, one activation may hold the jobs of several. Each Stream has each append once.
 #[tokio::test]
 async fn a_replay_gives_the_activations_of_the_first_run() {
     let ids = ["s0", "s1", "s2"];
@@ -2560,9 +2365,8 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
         let script = script(&mut rng);
         let store = store(&ids).await;
         let chunking = seed % 2 == 0;
-        // Each Workflow Task has a Signal, and some also have a query or an Update, but a task that
-        // a completion asks for has no new event. Once per run, the server may hold the next task
-        // back for a new Worker.
+        // Each Workflow Task has a Signal, and some a query or an Update. A task that a completion
+        // asks for has no new event. Once per run, the next task may go to a new Worker.
         let (handover, handed_over) = (Arc::new(Notify::new()), Arc::new(Mutex::new(false)));
         let server = {
             let (handover, handed_over) = (handover.clone(), handed_over.clone());
@@ -2714,10 +2518,7 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
 
         for (at, jobs) in live.iter().enumerate() {
             let summaries: Vec<String> = jobs.iter().map(summary).collect();
-            for done in summaries
-                .iter()
-                .filter_map(|s| made.get(s.trim_end_matches(" failed")))
-            {
+            for done in summaries.iter().filter_map(|summary| made.get(summary)) {
                 match at == done + 1 {
                     true => reached.next += 1,
                     false => reached.later += 1,

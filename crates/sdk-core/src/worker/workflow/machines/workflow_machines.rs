@@ -44,7 +44,7 @@ use crate::{
                 upsert_search_attributes_state_machine::upsert_search_attrs_internal,
             },
             nondeterminism,
-            streams::{StreamJob, WorkflowStreamState, WorkflowTask, peeked_marker},
+            streams::{WorkflowStreamState, WorkflowTask, flush_job, peeked_marker},
         },
     },
 };
@@ -659,14 +659,11 @@ impl WorkflowMachines {
     /// The job list may be empty, in which case it is expected the caller handles what to do in a
     /// "no work" situation. Possibly, it may know about some work the machines don't, like queries.
     pub(crate) fn get_wf_activation(&mut self) -> WorkflowActivation {
-        for StreamJob { sub_index, job } in self.streams.take_jobs(self.result_activation()) {
-            self.drive_me
-                .send_job(OutgoingJob::at(Some(sub_index), job));
-        }
-        // Like a Local Activity marker, each flush marker command goes before the commands
-        // Workflow code issues in this activation, because a command that ends the Workflow must
-        // be the last one.
-        for data in self.streams.take_markers() {
+        for data in self.streams.take_results(self.result_activation()) {
+            let job = OutgoingJob::at(Some(data.activation_sub_index), flush_job(&data));
+            self.drive_me.send_job(job);
+            // As a Local Activity marker does, a flush marker command goes before the commands
+            // of this activation, because a command that ends the Workflow must be the last one.
             self.add_cmd_to_wf_task(
                 stream_marker(data),
                 Default::default(),
@@ -829,9 +826,8 @@ impl WorkflowMachines {
             });
             if accepts_update {
                 self.update_only_task = false;
-                // Stream commands held back while the Workflow Task had only an Update go live
-                // first, so a later command of the same Stream in this completion can't reach the
-                // Store before them.
+                // Held Stream commands go live first, so a later command of the same Stream in
+                // this completion can't reach the Store before them.
                 if self.can_execute_local_work() {
                     self.streams.start_unrecorded_operations()?;
                 }
@@ -1171,9 +1167,8 @@ impl WorkflowMachines {
         if !self.replaying && !pending_jobs.is_empty() {
             self.update_only_task = !Self::has_non_update_jobs(pending_jobs);
         }
-        // Wait until marker lookahead is applied before starting LAs and pushing Stream commands
-        // that History doesn't have. This also covers a live Workflow Task whose started event was
-        // already consumed by a legacy query.
+        // Wait for marker lookahead before starting LAs and Stream commands that History doesn't
+        // have. This also covers a live task whose started event a legacy query already consumed.
         if self.can_execute_local_work() {
             self.streams.start_unrecorded_operations()?;
             let mut resps = vec![];
@@ -1666,7 +1661,7 @@ impl WorkflowMachines {
     /// Called when a workflow task started event has triggered. Ensures we are tracking the ID
     /// of the current started event as well as workflow time properly.
     fn task_started(&mut self, task_started_event_id: i64, time: SystemTime) {
-        // A task's started event can trigger this twice: as the last task in History, and again
+        // A task's started event can trigger this twice, as the last task in History and again
         // at its completed event.
         if task_started_event_id != self.current_started_event_id {
             self.streams

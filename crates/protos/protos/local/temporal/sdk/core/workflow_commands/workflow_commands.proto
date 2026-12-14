@@ -441,8 +441,8 @@ message RequestCancelNexusOperation {
 //   after the outage deadline of the Worker's Stream settings, and the later appends to its Stream
 //   with the same refusal, until a Workflow Task completes with every append to that Stream
 //   answered. History never records such a refusal. The Workflow Task fails instead in three
-//   cases, and the server retries it:
-//   * At the heartbeat or at a query answer, Workflow code hasn't received the refusal of an
+//   cases, and the server retries it.
+//   * At the heartbeat or at a query answer, the completion would record the refusal of an
 //     append for an outage.
 //   * At the heartbeat, the command that ends the Workflow still waits for an append.
 //   * At a normal completion, the Store refused an append, and no `FlushStream` result has
@@ -459,7 +459,7 @@ message RequestCancelNexusOperation {
 //   append is settled, and a replayed append up to that `seq` is dropped. A replayed append above
 //   it is pushed once replay ends, as the attempt of the Workflow Task that issued it and with
 //   the same request id, so the Store can drop what an earlier Worker wrote. History also records
-//   each refusal that no `FlushStream` result has delivered, so no Worker sends a refused append
+//   the refusals that the next `FlushStream` results report, so no Worker sends a refused append
 //   again. An added or removed append is detected at the next `FlushStream` of its Stream. A live
 //   append with a `seq` that History already settles is a nondeterminism error.
 // * End of Workflow: The command that ends the Workflow waits for the appends before it, as the
@@ -482,9 +482,9 @@ message AppendToStream {
 //
 // * Result: It fails with the first refusal among the appends to the Stream between the previous
 //   `FlushStream` of that Stream and this one. Otherwise it succeeds, also when it covers no
-//   append, with the offset of the last Record that the run wrote to the Stream, empty if it wrote
-//   none. A `StoreUnavailable` refusal doesn't say that the Records are absent, since the Store can
-//   still write a try that it didn't answer in time.
+//   append, with the last offset that the Store returned for an append of the run to the Stream,
+//   empty if it returned none. A `StoreUnavailable` refusal doesn't say that the Records are
+//   absent, since the Store can still write a try that it didn't answer in time.
 // * Replay: The result is delivered in the same activation, at the same position, as in the
 //   original run. A `FlushStream` for another Stream or Store than History records, or with
 //   another last append to its Stream before it, is a nondeterminism error.

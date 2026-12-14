@@ -38,9 +38,9 @@ relevant information.
 
 ### Added
 * [lang-internal] `AppendToStream` has no result, and Core pushes it into one ordered append queue
-  per Stream of `WorkerConfig::stream_runtimes`. The new `FlushStream` command returns the offset
-  of the last Record, or the first refusal, in a `ResolveStreamFlush` job that lang must handle. A
-  Workflow Task can fail with `StreamStoreUnavailable:` or `StreamAppendRefused:`.
+  per Stream of `WorkerConfig::stream_runtimes`. The new `FlushStream` command returns the last
+  offset that the Store returned, or the first refusal, in a `ResolveStreamFlush` job that lang
+  must handle. A Workflow Task can fail with `StreamStoreUnavailable:` or `StreamAppendRefused:`.
 * [lang-internal] `StreamRuntimes::with_settings` sets the retry settings, try deadline, outage
   deadline and request limit of Core's append consumer for every Store that has no settings of
   its own, and `StreamRuntimes::with_store_settings` sets them for one Store. Each Store has its
