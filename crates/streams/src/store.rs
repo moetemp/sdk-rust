@@ -76,23 +76,23 @@ pub trait StreamStore: Send + Sync + 'static {
         request_id: &'a str,
     ) -> BoxFuture<'a, Result<CreateStreamResponse, CreateError>>;
 
-    /// Append one batch from one Producer. Return the offsets of its first and last Records.
+    /// Append one batch from one Producer. Return its last Record's offset, or leave it empty.
     ///
     /// 1. Return [`AppendReason::NotFound`](crate::AppendReason::NotFound) or
     ///    [`AppendReason::Expired`](crate::AppendReason::Expired) for a missing or expired Stream.
     /// 2. If the Producer, attempt and nonempty `request_id` match a batch that the Store
-    ///    remembers, return its original offsets. Do not compare the Records or extend Retention.
+    ///    remembers, return its original response. Do not compare the Records or extend Retention.
     /// 3. A Store that fences must reject an older attempt after a newer one wrote. Return
     ///    [`AppendReason::Fenced`](crate::AppendReason::Fenced).
     /// 4. Otherwise write the batch and restart Retention.
     ///
     /// For a Workflow Producer, remember the request ids of its latest attempt on each Stream,
-    /// with their offsets, until a later attempt of that Producer writes or the Store's retention
-    /// of an idle Producer ends. After one Worker replaced another, Core sends the appends of an
-    /// attempt again with their request ids, and it can be any of them. For any other Producer,
-    /// keep a configurable window of recent batches per Stream, which should hold more than one
-    /// batch. A retry outside that window can write again. An empty request id always bypasses
-    /// resend detection.
+    /// with their last offsets, until a later attempt of that Producer writes or the Store's
+    /// retention of an idle Producer ends. After one Worker replaced another, Core sends the
+    /// appends of an attempt again with their request ids, and it can be any of them. For any
+    /// other Producer, keep a configurable window of recent batches per Stream, which should
+    /// hold more than one batch. A retry outside that window can write again. An empty request
+    /// id always bypasses resend detection.
     fn append_records<'a>(
         &'a self,
         request: &'a AppendRecordsRequest,

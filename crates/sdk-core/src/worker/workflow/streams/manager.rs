@@ -211,7 +211,12 @@ async fn write_appends(
                     answer
                 };
                 match answer {
-                    Ok(appended) => last_offset = Some(appended.last_offset),
+                    // An empty offset keeps the last one, so a flush returns the offset the Store
+                    // set, not the empty answer of a later append.
+                    Ok(appended) if !appended.last_offset.is_empty() => {
+                        last_offset = Some(appended.last_offset)
+                    }
+                    Ok(_) => {}
                     Err(refused) => {
                         // A later Worker sends a refused append again, so a later append written
                         // now would come before it in the Stream.

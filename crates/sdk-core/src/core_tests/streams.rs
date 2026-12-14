@@ -764,6 +764,26 @@ async fn a_marker_of_the_flushes_that_core_made_restores_the_mark_and_the_offset
     assert_eq!(store.requests(), []);
 }
 
+// Append 1 to Stream "s" receives an offset, and append 2 receives none, because a Store may
+// answer an append with no offset. The flush covers both appends, so it returns append 1's offset,
+// not the empty answer of append 2. Both Records still reach the Store.
+#[tokio::test]
+async fn a_flush_returns_the_last_offset_when_a_later_append_receives_none() {
+    let store = store(&["s"]).await;
+    store.omit_offset_from(2);
+    let run = start(history(Duration::from_secs(60)), StartOpts::new(&store));
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![append(1, "s"), append(2, "s"), flush(1, "s")],
+        Some(Job::ResolveStreamFlush(_)) => vec![complete()],
+        _ => vec![],
+    };
+    let jobs = run.drive(workflow).await;
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    let offset = store.records("s")[0].offset.clone();
+    assert_eq!(jobs.last().unwrap(), &[flushed(1, offset)], "{jobs:?}");
+    assert_eq!(bodies(&store, "s"), [1, 2]);
+}
+
 // The heartbeat is due while Workflow code holds an activation, and append 2 to Stream "a" is
 // still waiting for the Store. Workflow code then ends the Workflow after append 3, so the
 // completion of that activation fails the Workflow Task, and append 3 must not reach the Store.

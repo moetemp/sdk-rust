@@ -25,11 +25,11 @@ use temporalio_streams::{
 use tokio::sync::watch;
 
 /// The batches that the latest attempt of a Producer wrote to a Stream. A resend with the same
-/// attempt key and request id receives the offsets of its batch instead of writing it again.
+/// attempt key and request id receives the response of its batch instead of writing it again.
 struct Latest {
     key: [u8; ATTEMPT_KEY_LEN],
-    /// Maps each request id to the first and last offset of its batch.
-    batches: HashMap<String, (Vec<u8>, Vec<u8>)>,
+    /// Maps each request id to the last offset of its batch, empty when the Store omitted it.
+    batches: HashMap<String, Vec<u8>>,
 }
 
 struct Stream {
@@ -57,10 +57,14 @@ struct State {
     held_streams: HashSet<String>,
     failures: Option<(AnyError, usize)>,
     lost_answers: usize,
+    /// The first write whose response omits the offset, counting from 1.
+    omit_offset_from: Option<usize>,
+    /// Writes performed, to drive `omit_offset_from`.
+    writes: usize,
 }
 
 /// In-memory Store that detects resends and fences. On each Stream, it remembers every batch of the
-/// latest attempt of each Producer, so a resend of one receives the offsets of that batch, until a
+/// latest attempt of each Producer, so a resend of one receives the response of that batch, until a
 /// later attempt of the Producer writes. Any write from an earlier attempt after that is FENCED.
 #[derive(Default)]
 pub struct MemoryStore {
@@ -108,6 +112,12 @@ impl MemoryStore {
     /// offsets.
     pub fn lose_answers(&self, times: usize) {
         self.state.lock().lost_answers = times;
+    }
+
+    /// Answers the `call`-th write and later with no offset, counting writes from 1. The Store
+    /// contract allows an append response with no offset.
+    pub fn omit_offset_from(&self, call: usize) {
+        self.state.lock().omit_offset_from = Some(call);
     }
 
     /// Each append received with its request id, oldest first.
@@ -238,9 +248,8 @@ impl State {
         let key = attempt_key(producer.kind.as_ref());
         if let Some(latest) = stream.producers.get(&id) {
             let resent = latest.batches.get(request_id);
-            if let Some((first_offset, last_offset)) = resent.filter(|_| key == latest.key) {
+            if let Some(last_offset) = resent.filter(|_| key == latest.key) {
                 return Ok(AppendRecordsResponse {
-                    first_offset: first_offset.clone(),
                     last_offset: last_offset.clone(),
                 });
             }
@@ -248,7 +257,6 @@ impl State {
                 return Err(AppendError::operation(AppendReason::Fenced, FENCED));
             }
         }
-        let first = stream.records.len();
         for record in &request.records {
             let offset = stream.offset(stream.records.len());
             stream.records.push(StreamRecord {
@@ -257,10 +265,14 @@ impl State {
                 offset,
             });
         }
-        let offsets = (
-            stream.offset(first),
-            stream.offset(stream.records.len() - 1),
-        );
+        let mut last_offset = stream.offset(stream.records.len() - 1);
+        self.writes += 1;
+        if self
+            .omit_offset_from
+            .is_some_and(|first| self.writes >= first)
+        {
+            last_offset = Vec::new();
+        }
         let latest = stream.producers.entry(id).or_insert_with(|| Latest {
             key,
             batches: HashMap::new(),
@@ -274,12 +286,9 @@ impl State {
         if !request_id.is_empty() {
             latest
                 .batches
-                .insert(request_id.to_string(), offsets.clone());
+                .insert(request_id.to_string(), last_offset.clone());
         }
-        Ok(AppendRecordsResponse {
-            first_offset: offsets.0,
-            last_offset: offsets.1,
-        })
+        Ok(AppendRecordsResponse { last_offset })
     }
 }
 

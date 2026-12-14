@@ -110,8 +110,9 @@ impl fmt::Debug for StreamAppender {
 /// };
 /// # use temporalio_streams::proto::AppendRecordsRequest;
 ///
-/// /// Writes one batch and returns the offset of its last Record. It resends the batch through an
-/// /// outage up to its own bound, and then returns the `StoreUnavailable` refusal.
+/// /// Writes one batch and returns the offset of its last Record, or an empty offset when the
+/// /// Store sets none. It resends the batch through an outage up to its own bound, and then
+/// /// returns the `StoreUnavailable` refusal.
 /// async fn write(
 ///     request: &AppendRecordsRequest,
 ///     request_id: &str,
@@ -134,7 +135,8 @@ impl fmt::Debug for StreamAppender {
 ///                     None => write(&request, &request_id).await,
 ///                 };
 ///                 match written {
-///                     Ok(offset) => last_offset = Some(offset),
+///                     Ok(offset) if !offset.is_empty() => last_offset = Some(offset),
+///                     Ok(_) => {}
 ///                     Err(refused) => {
 ///                         if refused.reason == AppendReason::Other(AnyReason::StoreUnavailable) {
 ///                             outage = Some(refused.clone());
