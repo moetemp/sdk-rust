@@ -16,7 +16,7 @@ use super::{
 };
 use crate::worker::workflow::{
     WFMachinesError,
-    streams::{marker_details, peeked_marker},
+    streams::{StreamMarker, marker_details, peeked_marker},
 };
 use temporalio_common::protos::{
     constants::STREAM_FLUSH_MARKER_NAME,
@@ -36,14 +36,15 @@ fsm! {
 
 /// The machine and command for a marker recording `data`.
 pub(super) fn stream_marker(data: StreamFlushMarkerData) -> NewMachineWithCommand {
+    let seq = data.seq;
     let attrs = RecordMarkerCommandAttributes {
         marker_name: STREAM_FLUSH_MARKER_NAME.to_owned(),
-        details: marker_details(&data),
+        details: marker_details(&StreamMarker::Flush(data)),
         ..Default::default()
     };
     NewMachineWithCommand {
         command: attrs.into(),
-        machine: StreamMarkerMachine::from_parts(Created.into(), data.seq).into(),
+        machine: StreamMarkerMachine::from_parts(Created.into(), seq).into(),
     }
 }
 
@@ -96,9 +97,9 @@ impl TryFrom<HistEventData> for StreamMarkerMachineEvents {
     type Error = WFMachinesError;
 
     fn try_from(e: HistEventData) -> Result<Self, Self::Error> {
-        match peeked_marker(&e.event) {
-            Some(data) => Ok(Self::MarkerRecorded(data?.seq)),
-            None => Err(WFMachinesError::Nondeterminism(format!(
+        match peeked_marker(&e.event).transpose()? {
+            Some(StreamMarker::Flush(data)) => Ok(Self::MarkerRecorded(data.seq)),
+            _ => Err(WFMachinesError::Nondeterminism(format!(
                 "StreamMarkerMachine does not handle {}",
                 e.event
             ))),

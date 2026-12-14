@@ -330,7 +330,7 @@ impl WorkflowFuture {
                 Variant::RemoveFromCache(_) => {
                     unreachable!("Cache removal should happen higher up");
                 }
-                Variant::ResolveStreamFlush(_) => {
+                Variant::ResolveStreamFlush(_) | Variant::ResolveStreamRead(_) => {
                     bail!("This SDK doesn't send any Stream command")
                 }
             }

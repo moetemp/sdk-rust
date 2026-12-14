@@ -52,12 +52,13 @@
 //! that issued it, with the request id of the first run. A `FlushStream` result can be in a later
 //! Workflow Task than its command.
 
+mod digest;
 pub(super) mod manager;
 pub(super) mod marker;
 mod runtimes;
 
 pub(crate) use manager::{StreamManager, StreamResolution};
-pub(crate) use marker::{flush_job, marker_details, peeked_marker};
+pub(crate) use marker::{StreamMarker, flush_job, marker_details, peeked_marker};
 pub use runtimes::{StreamRuntimes, StreamRuntimesError, StreamSettings};
 
 use crate::{

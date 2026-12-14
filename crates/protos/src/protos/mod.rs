@@ -1287,6 +1287,9 @@ pub mod coresdk {
                         workflow_activation_job::Variant::ResolveStreamFlush(r) => {
                             write!(f, "ResolveStreamFlush({})", r.seq)
                         }
+                        workflow_activation_job::Variant::ResolveStreamRead(r) => {
+                            write!(f, "ResolveStreamRead({})", r.seq)
+                        }
                     }
                 }
             }

@@ -44,7 +44,7 @@ use crate::{
                 upsert_search_attributes_state_machine::upsert_search_attrs_internal,
             },
             nondeterminism,
-            streams::{WorkflowStreamState, WorkflowTask, flush_job, peeked_marker},
+            streams::{StreamMarker, WorkflowStreamState, WorkflowTask, flush_job, peeked_marker},
         },
     },
 };
@@ -1108,8 +1108,15 @@ impl WorkflowMachines {
                 } else {
                     return Err(fatal!("Local activity marker was unparsable: {e:?}"));
                 }
-            } else if let Some(data) = peeked_marker(e) {
-                let data = data?;
+            } else if let Some(marker) = peeked_marker(e) {
+                let StreamMarker::Flush(data) = marker? else {
+                    // This Worker takes no `ReadStream` command, so no read waits for a recorded
+                    // result.
+                    return Err(fatal!(
+                        "The Stream marker is a `core_stream_read` marker, which this Worker \
+                         can't replay"
+                    ));
+                };
                 self.activation_order.observe_stream_marker(&data);
                 delayed_actions.push(DelayedAction::StreamMarker(data));
             } else if let Some(
@@ -1317,8 +1324,8 @@ impl WorkflowMachines {
 
         // Replay sends no marker of the flushes that Core made. A live run that receives its own
         // completion sent one, and it is at the front of the queue.
-        if let Some(data) = peeked_marker(event)
-            && data?.seq == 0
+        if let Some(StreamMarker::Flush(data)) = peeked_marker(event).transpose()?
+            && data.seq == 0
             && !matches!(
                 self.commands.front().map(|c| self.machine(c.machine)),
                 Some(Machines::StreamMarkerMachine(_))

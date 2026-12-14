@@ -73,8 +73,8 @@ message StreamFlushMarkerData {
   // The index of the activation that delivers the result, counted from 0 within its Workflow
   // Task. Replay delivers the result in the activation with this index.
   uint64 activation_index = 4;
-  // The position of this result among the Stream flush results and Local Activity resolutions of
-  // its activation, counted from 0. Workflow code must receive the result at this position, live
+  // The position of this result among the Stream results and Local Activity resolutions of its
+  // activation, counted from 0. Workflow code must receive the result at this position, live
   // and on replay, so code that races a flush and a Local Activity sees a consistent order.
   uint32 activation_sub_index = 5;
   oneof result {
@@ -117,4 +117,70 @@ message StreamFailure {
   string reason = 1;
   // Truncated to 4096 bytes.
   string message = 2;
+}
+
+// The data of a `core_stream_read` marker. A Workflow Task that delivers read results to Workflow
+// code records one such marker, with one entry for each result. Core stores it as a
+// `binary/protobuf` payload in the marker's `data` detail, with this message's full name as its
+// `messageType`. A busy reader records many entries, and this encoding is several times smaller
+// than JSON.
+//
+// A page can be far larger than a History event may be, so an entry holds no Records. It holds
+// the offset that the page starts after, the Record count and a digest of the Records. Replay
+// reads the Records from the Store again and checks them against the digest.
+//
+// A marker with no entries is recorded when a Workflow Task completes at its heartbeat with a
+// read in flight and no other event. Without an event, a replay with chunking on would merge that
+// Workflow Task into the next one.
+//
+// A change that an older Core can't deliver goes into a new `result` variant or a new
+// `messageType`, so an older Core refuses the marker.
+message StreamReadMarkerData {
+  // Lists each Stream of the entries once, in the order of its first entry.
+  repeated StreamReadSource sources = 1;
+  repeated StreamReadResult reads = 2;
+  // True if the Worker applied this Workflow Task in one batch with earlier Workflow Tasks that
+  // have no command. See `StreamFlushMarkerData.counts_earlier_tasks`.
+  bool counts_earlier_tasks = 3;
+}
+
+// A Stream that entries of a `StreamReadMarkerData` refer to by its index in `sources`.
+message StreamReadSource {
+  string stream_id = 1;
+  // The Store name in the `stream` of the read, empty if it has none.
+  string store = 2;
+}
+
+// One read result that Workflow code received, without the Records.
+message StreamReadResult {
+  // The `seq` of the `ReadStream` command.
+  uint32 seq = 1;
+  // The index of the Stream in `sources`. Replay checks the Stream and its Store against the
+  // command, and reads the Records again from that Store.
+  uint32 source = 2;
+  // The index of the activation that delivers the result, counted from 0 within its Workflow
+  // Task. Replay delivers the result in the activation with this index.
+  uint64 activation_index = 3;
+  // The position of this result among the Stream results and Local Activity resolutions of its
+  // activation, counted from 0. See `StreamFlushMarkerData.activation_sub_index`.
+  uint32 activation_sub_index = 4;
+  // The `after_offset` of the command. Replay reads the Records of the page after it.
+  bytes after_offset = 5;
+  oneof result {
+    StreamReadPage page = 6;
+    StreamFailure failure = 7;
+  }
+}
+
+// A page that Workflow code received, without its Records.
+message StreamReadPage {
+  uint32 record_count = 1;
+  // A version byte, which is 1, then the first 16 bytes of a SHA-256 hash of the Records in an
+  // encoding that Core owns. Empty for a page with no Records.
+  bytes digest = 2;
+  // The size of the Records in bytes, counted the way a read's `max_bytes` counts them. Replay
+  // asks the Store for that many bytes.
+  uint64 record_bytes = 3;
+  // Set if the page is empty because the read time of the Workflow Task cut the read's wait short.
+  bool wait_cut = 4;
 }

@@ -17,7 +17,7 @@ use crate::{
             WorkflowTaskCompletion,
             mocks::{mock_manual_worker_client, mock_worker_client},
         },
-        streams::marker_details,
+        streams::{StreamMarker, marker_details},
     },
 };
 use futures_util::{FutureExt, StreamExt, stream};
@@ -345,7 +345,7 @@ fn answer(activation: &WorkflowActivation) -> Option<Command> {
 fn add_marker(t: &mut TestHistoryBuilder, completed: i64, marker: &StreamFlushMarkerData) {
     t.add(MarkerRecordedEventAttributes {
         marker_name: STREAM_FLUSH_MARKER_NAME.to_string(),
-        details: marker_details(marker),
+        details: marker_details(&StreamMarker::Flush(marker.clone())),
         workflow_task_completed_event_id: completed,
         ..Default::default()
     });

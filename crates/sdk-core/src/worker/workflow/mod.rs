@@ -1791,12 +1791,13 @@ impl OutgoingJob {
         }
     }
 
-    /// Local Activity resolutions and Stream flush results share one slot of the job order, where
-    /// they keep the order they arrived in.
+    /// Local Activity resolutions and Stream flush and read results share one slot of the job
+    /// order, where they keep the order they arrived in.
     fn is_local_result(&self) -> bool {
         match &self.variant {
             workflow_activation_job::Variant::ResolveActivity(result) => result.is_local,
-            workflow_activation_job::Variant::ResolveStreamFlush(_) => true,
+            workflow_activation_job::Variant::ResolveStreamFlush(_)
+            | workflow_activation_job::Variant::ResolveStreamRead(_) => true,
             _ => false,
         }
     }
@@ -1975,7 +1976,8 @@ fn prepare_to_ship_activation(wfa: &mut WorkflowActivation) {
                 workflow_activation_job::Variant::SignalWorkflow(_) => 3,
                 workflow_activation_job::Variant::DoUpdate(_) => 3,
                 workflow_activation_job::Variant::ResolveActivity(ra) if ra.is_local => 5,
-                workflow_activation_job::Variant::ResolveStreamFlush(_) => 5,
+                workflow_activation_job::Variant::ResolveStreamFlush(_)
+                | workflow_activation_job::Variant::ResolveStreamRead(_) => 5,
                 // In principle we should never actually need to sort these with the others, since
                 // queries always get their own activation, but, maintaining the semantic is
                 // reasonable.
@@ -2120,6 +2122,11 @@ mod tests {
                     )),
                 },
                 WorkflowActivationJob {
+                    variant: Some(workflow_activation_job::Variant::ResolveStreamRead(
+                        Default::default(),
+                    )),
+                },
+                WorkflowActivationJob {
                     variant: Some(workflow_activation_job::Variant::SignalWorkflow(
                         SignalWorkflow {
                             signal_name: "1".to_string(),
@@ -2180,6 +2187,7 @@ mod tests {
                 workflow_activation_job::Variant::FireTimer(_),
                 workflow_activation_job::Variant::ResolveActivity(_),
                 workflow_activation_job::Variant::ResolveStreamFlush(_),
+                workflow_activation_job::Variant::ResolveStreamRead(_),
             ] if s1.signal_name == "1" && s2.signal_name == "2"
         )
     }
