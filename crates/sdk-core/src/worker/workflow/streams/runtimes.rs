@@ -1,4 +1,5 @@
-//! A Worker's Stream runtimes by Store name, and the settings for Core's writes to each Store.
+//! A Worker's Stream runtimes by Store name, the settings for Core's writes to each Store, and the
+//! read time of a Workflow Task.
 
 use crate::worker::workflow::WFMachinesError;
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -43,6 +44,9 @@ pub enum StreamRuntimesError {
     /// `try_deadline` is zero, which would time out every try immediately.
     #[error("The Stream setting `try_deadline` must be more than 0")]
     TryDeadline,
+    /// `read_time` is zero, which would cut the wait of every read at once.
+    #[error("The Stream setting `read_time` must be more than 0")]
+    ReadTime,
     /// `max_concurrent_requests` is zero, which would stop every append, or above the most that a
     /// semaphore can count.
     #[error(
@@ -59,8 +63,9 @@ pub enum StreamRuntimesError {
 }
 
 /// A Worker's Stream runtimes keyed by Store name, plus the settings for Core's writes to each
-/// Store. A Stream command with no Store name uses the runtime registered under the empty name.
-/// Each Store uses its own settings if it has them, and the Worker's settings if not.
+/// Store and the read time. A Stream command with no Store name uses the runtime registered under
+/// the empty name. Each Store uses its own settings if it has them, and the Worker's settings if
+/// not.
 ///
 /// Core checks each value when it's set, and nothing changes one later.
 #[derive(Clone, Debug, Default)]
@@ -68,6 +73,7 @@ pub struct StreamRuntimes {
     runtimes: Arc<HashMap<String, Arc<StreamRuntime>>>,
     settings: StreamSettings,
     store_settings: Arc<HashMap<String, StreamSettings>>,
+    read_time: Option<Duration>,
 }
 
 impl StreamRuntimes {
@@ -107,6 +113,7 @@ impl StreamRuntimes {
             runtimes: Arc::new(runtimes),
             settings: StreamSettings::default(),
             store_settings: Default::default(),
+            read_time: None,
         })
     }
 
@@ -145,6 +152,29 @@ impl StreamRuntimes {
         settings.check()?;
         Arc::make_mut(&mut self.store_settings).insert(store.to_string(), settings);
         Ok(self)
+    }
+
+    /// Sets the read time, how long the reads of a Workflow Task can hold it open, counted from the
+    /// start of the Workflow Task or the end of its replay. The read time is half the Workflow Task
+    /// timeout by default, and it always ends before the heartbeat of the Workflow Task. A read
+    /// that still waits for a Record when it ends receives a page with no Records and `wait_cut`
+    /// set. The read time is a Worker setting, not a Store setting, because it bounds all the reads
+    /// of a Workflow Task, whatever their Store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StreamRuntimesError::ReadTime`] if `read_time` is zero.
+    pub fn with_read_time(mut self, read_time: Duration) -> Result<Self, StreamRuntimesError> {
+        if read_time.is_zero() {
+            return Err(StreamRuntimesError::ReadTime);
+        }
+        self.read_time = Some(read_time);
+        Ok(self)
+    }
+
+    /// The read time from [`Self::with_read_time`], or `None` for the default.
+    pub fn read_time(&self) -> Option<Duration> {
+        self.read_time
     }
 
     /// The names of the registered Stores.
@@ -286,5 +316,17 @@ mod tests {
         ];
         let runtimes = StreamRuntimes::new(repeated).unwrap();
         assert!(Arc::ptr_eq(runtimes.get("mem").unwrap(), &later));
+    }
+
+    #[test]
+    fn a_read_time_of_zero_is_refused() {
+        let runtimes = StreamRuntimes::default();
+        assert_eq!(
+            runtimes.clone().with_read_time(Duration::ZERO).map(drop),
+            Err(StreamRuntimesError::ReadTime)
+        );
+        let shortest = Duration::from_nanos(1);
+        let set = runtimes.with_read_time(shortest).unwrap();
+        assert_eq!(set.read_time(), Some(shortest));
     }
 }
