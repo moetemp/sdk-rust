@@ -55,16 +55,17 @@ use temporalio_common::protos::{
     temporal::api::{
         command::v1::command::Attributes,
         common::v1::Payload,
-        enums::v1::{CommandType, WorkflowTaskFailedCause},
+        enums::v1::{CommandType, EventType, WorkflowTaskFailedCause},
         failure::v1::{Failure, failure::FailureInfo},
         history::v1::{
-            MarkerRecordedEventAttributes, WorkflowExecutionUpdateAcceptedEventAttributes,
+            History, MarkerRecordedEventAttributes, WorkflowExecutionUpdateAcceptedEventAttributes,
             WorkflowExecutionUpdateCompletedEventAttributes, history_event,
         },
         query::v1::WorkflowQuery,
         update::v1::{Acceptance, Response as UpdateOutcome},
         workflowservice::v1::{
-            PollWorkflowTaskQueueResponse, RespondWorkflowTaskCompletedResponse,
+            GetWorkflowExecutionHistoryResponse, PollWorkflowTaskQueueResponse,
+            RespondWorkflowTaskCompletedResponse,
         },
     },
 };
@@ -3310,4 +3311,183 @@ async fn a_read_in_an_outage_fails_at_the_outage_deadline() {
         panic!("{entry:?}");
     };
     assert_eq!(recorded.message, "The Store is down");
+}
+
+// Replay re-delivers a read that resolved inside its own Workflow Task. The read's marker command is
+// emitted only when the recorded result is delivered at its activation, so if that delivery is
+// skipped the marker event has no command and the run is evicted for nondeterminism. This exercises
+// it at a page boundary: each fetch returns only its own delta, never the full History, and the read
+// marker's complete Workflow Task sits at the `+1 == len()` gate, so the catch-up must deliver the
+// same read result as the first run and reach the end with no "History is out of order".
+#[tokio::test]
+async fn a_delta_page_replay_delivers_the_read_of_a_task_at_the_page_boundary() {
+    let store = store(&["s"]).await;
+    fill(&store, "s", 1).await;
+    // First run: a read that resolves in its Workflow Task records a read marker, then a Signal
+    // arrives in the next task, which completes the Workflow. The marker sits one complete task
+    // before the end, so a page can end right after it.
+    let first = {
+        let mut opts = StartOpts::new(&store);
+        opts.eager = Some(Box::new(|completion, t| {
+            let ended = command_types(completion).contains(&CommandType::CompleteWorkflowExecution);
+            if ended {
+                return None;
+            }
+            if !read_markers(completion).is_empty() {
+                t.add_we_signaled("go", vec![]);
+                return Some(next_task(t));
+            }
+            completion
+                .force_create_new_workflow_task
+                .then(|| next_task(t))
+        }));
+        start(history(Duration::from_secs(60)), opts)
+    };
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![read(1, "s", &[], Duration::ZERO), timer(1)],
+        Some(Job::SignalWorkflow(_)) => vec![complete()],
+        _ => vec![],
+    };
+    let first_run = first.drive(workflow).await;
+    first.worker.drain_pollers_and_shutdown_ref().await;
+    let t = first.history.lock().clone();
+    let events = t.get_full_history_info().unwrap().into_events();
+    // The read marker is in the second Workflow Task's sequence, which ends at its
+    // WorkflowTaskStarted. Serving that task with a page token leaves that complete sequence as the
+    // whole buffer with more to fetch, which is the `+1 == len()` boundary.
+    let boundary = events
+        .iter()
+        .position(|e| e.event_id == 9 && e.event_type() == EventType::WorkflowTaskStarted)
+        .expect("the second Workflow Task started at id 9");
+    assert!(
+        events[..=boundary]
+            .iter()
+            .any(|e| e.event_type() == EventType::MarkerRecorded),
+        "the first page carries the read marker: {events:?}"
+    );
+
+    // Catch-up run: the poll serves the History through that task and points at a next page, and the
+    // fetch returns only the events after it. A full-History fetch would hide a dropped task.
+    let mut poll = hist_to_poll_resp(&t, "fake_wf_id", ResponseType::ToTaskNum(2)).resp;
+    poll.next_page_token = vec![1];
+    let delta = GetWorkflowExecutionHistoryResponse {
+        history: Some(History {
+            events: events[boundary + 1..].to_vec(),
+        }),
+        next_page_token: vec![],
+        ..Default::default()
+    };
+    let mut cfg = MockPollCfg::from_resp_batches(
+        "fake_wf_id",
+        t,
+        [ResponseType::Raw(poll)],
+        mock_worker_client(),
+    );
+    cfg.enforce_correct_number_of_polls = false;
+    cfg.make_poll_stream_interminable = true;
+    cfg.mock_client
+        .expect_get_workflow_execution_history()
+        .times(0..)
+        .returning(move |_, _, _| Ok(delta.clone()));
+    cfg.mock_client
+        .expect_fail_workflow_task()
+        .times(0..)
+        .returning(|_, _, _| Ok(Default::default()));
+    let mut mock = build_mock_pollers(cfg);
+    mock.worker_cfg(|wc| {
+        wc.max_cached_workflows = 1;
+        wc.stream_runtimes = runtimes(store.clone());
+    });
+    let worker = mock_worker(mock);
+
+    let mut replayed = vec![];
+    for _ in 0..8 {
+        let poll = tokio::time::timeout(Duration::from_secs(10), worker.poll_workflow_activation());
+        let activation = match poll.await {
+            Err(_) => break,
+            Ok(result) => result.expect("the catch-up polls without error"),
+        };
+        if let [job] = &activation.jobs[..]
+            && let Some(Job::RemoveFromCache(eviction)) = &job.variant
+        {
+            panic!("the catch-up evicted the run: {:?}", eviction.reason());
+        }
+        replayed.push(variants(&activation));
+        let commands = workflow(&activation);
+        let ended = commands
+            .iter()
+            .any(|command| matches!(command, Command::CompleteWorkflowExecution(_)));
+        worker
+            .complete_workflow_activation(WorkflowActivationCompletion::from_cmds(
+                activation.run_id,
+                commands,
+            ))
+            .await
+            .unwrap();
+        if ended {
+            break;
+        }
+    }
+    worker.drain_pollers_and_shutdown_ref().await;
+
+    // The catch-up delivers the first run's jobs in the same order, read result included.
+    assert_eq!(replayed, first_run, "{replayed:?}");
+    let delivered = replayed.iter().flatten().any(|job| {
+        matches!(job, Job::ResolveStreamRead(result)
+            if matches!(&result.status, Some(resolve_stream_read::Status::Page(page)) if page.records.len() == 1))
+    });
+    assert!(
+        delivered,
+        "the read of one Record is delivered: {replayed:?}"
+    );
+}
+// Replay re-delivers a read that resolved inside its own Workflow Task, even after that task's read
+// task has closed. The first run records a read marker for the task that delivered the read. A full
+// replay must re-issue the read and deliver the recorded result at its activation, so the marker
+// command is queued when the marker event is matched. Otherwise the marker event finds no command
+// and the run is evicted for nondeterminism.
+#[tokio::test]
+async fn a_replay_delivers_a_read_that_resolved_in_its_task() {
+    let store = store(&["s"]).await;
+    fill(&store, "s", 1).await;
+    let mut opts = StartOpts::new(&store);
+    opts.eager = Some(Box::new(|completion, t| {
+        let ended = command_types(completion).contains(&CommandType::CompleteWorkflowExecution);
+        if ended {
+            return None;
+        }
+        if !read_markers(completion).is_empty() {
+            t.add_we_signaled("go", vec![]);
+            return Some(next_task(t));
+        }
+        completion
+            .force_create_new_workflow_task
+            .then(|| next_task(t))
+    }));
+    let run = start(history(Duration::from_secs(60)), opts);
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![read(1, "s", &[], Duration::ZERO), timer(1)],
+        Some(Job::SignalWorkflow(_)) => vec![complete()],
+        _ => vec![],
+    };
+    let first_run = run.drive(workflow).await;
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    let delivered = |jobs: &[Vec<Job>]| {
+        jobs.iter().flatten().any(|job| {
+            matches!(job, Job::ResolveStreamRead(result)
+                if matches!(&result.status, Some(resolve_stream_read::Status::Page(page)) if page.records.len() == 1))
+        })
+    };
+    assert!(
+        delivered(&first_run),
+        "the first run delivers the read: {first_run:?}"
+    );
+    // `Run::replay` reaches the end, asserting the eviction is `LangRequested`, not a nondeterminism
+    // one. The replay gives the same activations, with the read result at its recorded activation.
+    let replayed = run.replay(workflow).await;
+    assert_eq!(replayed, first_run, "{replayed:?}");
+    assert!(
+        delivered(&replayed),
+        "the replay re-delivers the read: {replayed:?}"
+    );
 }

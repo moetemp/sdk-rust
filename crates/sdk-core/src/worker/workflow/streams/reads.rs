@@ -641,16 +641,17 @@ impl WorkflowStreamState {
     /// read by position decides, because `deliverable_reads` delivers it first and stops at the
     /// first result that doesn't fit.
     pub(super) fn delivers_a_read(&self, activation: u64) -> bool {
-        if self.read_task != ReadTask::Open {
-            return false;
-        }
-        // A replayed result delivers at its recorded activation, so the limits don't hold it.
+        // A replayed result delivers at its recorded activation, so neither the limits nor a read
+        // task that already closed hold it. This check stays above the read-task guard.
         let recorded = self.reads.values().any(|read| {
             matches!(&read.state,
                 ReadState::Recorded(entry, _) if entry.activation_index <= activation)
         });
         if recorded {
             return true;
+        }
+        if self.read_task != ReadTask::Open {
+            return false;
         }
         let answered = self.reads.values().filter_map(|read| match &read.state {
             ReadState::Answered(entry, _) => Some(entry),
@@ -663,11 +664,9 @@ impl WorkflowStreamState {
     /// Returns the `seq` of each read result that the activation with index `activation` delivers,
     /// in the order of their positions, and the limits that they use.
     pub(super) fn deliverable_reads(&self, activation: u64) -> (Vec<u32>, TaskReads) {
-        if self.read_task != ReadTask::Open {
-            return (vec![], self.task_reads.clone());
-        }
         // A replayed result delivers at its recorded activation, in sub-index order, with no limit
-        // check. The original run already fit it, and the marker is rebuilt from the entries.
+        // check and even after the read task closed. The original run already fit it, and the
+        // marker is rebuilt from the entries. This check stays above the read-task guard.
         let mut recorded: Vec<(u32, &ReadEntry)> = self
             .reads
             .iter()
@@ -682,6 +681,9 @@ impl WorkflowStreamState {
             recorded.sort_unstable_by_key(|(_, entry)| entry.activation_sub_index);
             let seqs = recorded.into_iter().map(|(seq, _)| seq).collect();
             return (seqs, self.task_reads.clone());
+        }
+        if self.read_task != ReadTask::Open {
+            return (vec![], self.task_reads.clone());
         }
         let mut answered: Vec<(u32, &ReadEntry)> = self
             .reads
