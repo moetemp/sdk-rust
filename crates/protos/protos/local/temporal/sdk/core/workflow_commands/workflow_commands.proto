@@ -553,4 +553,8 @@ message ReadStream {
     // The most Record bytes in the page, 4 MiB if zero. A page can hold one Record over this size,
     // so a large Record still reaches Workflow code.
     int64 max_bytes = 6;
+    // Set by an SDK iterator that reads on from the end of its page. Core reads the next page ahead
+    // while the activation runs, so the next read of the Stream can skip the Store. A read of a
+    // single page leaves it false.
+    bool read_ahead = 7;
 }

@@ -45,7 +45,7 @@ use temporalio_streams::{
     ReadError, StreamAppender, StreamError, StreamRuntime,
     proto::{
         AppendRecordsRequest, AppendRecordsResponse, ReadRecordsRequest, ReadRecordsResponse,
-        sdk::StreamRef,
+        StreamRecord, sdk::StreamRef,
     },
 };
 use tokio::{
@@ -84,6 +84,8 @@ pub(crate) enum StreamResolution {
         read_id: u64,
         outcome: ReadOutcome,
     },
+    /// The outcome of a read-ahead Store call, by its id.
+    ReadAhead { id: u64, outcome: ReadAheadOutcome },
 }
 
 /// What the Store call of a read gives its run.
@@ -95,6 +97,17 @@ pub(crate) enum ReadOutcome {
     FoundNothing,
     /// A try of the read is in an outage. The call goes on across Workflow Tasks.
     Outage,
+}
+
+/// What a read-ahead Store call gives its run. A read-ahead that finds Records holds them for the
+/// next read of the position. One that finds nothing, fails, or has no free request slot ends the
+/// chain.
+#[derive(Debug)]
+pub(crate) enum ReadAheadOutcome {
+    /// The Records read ahead, always at least one.
+    Page(Vec<StreamRecord>),
+    /// Nothing is held, and the chain ends.
+    Nothing,
 }
 
 /// The Store call of a read.
@@ -117,6 +130,16 @@ pub(crate) enum ReadMode {
     /// Makes one Store call with no wait and the deadline [`READ_CHECK_DEADLINE`], so the
     /// completion of the Workflow Task waits for it only briefly.
     Check,
+}
+
+/// A read-ahead Store call, which reads the next page of a Stream after a delivered one.
+#[derive(Debug)]
+pub(crate) struct ReadAheadCall {
+    /// Tells the answer of this call apart, and names it for a stop.
+    pub(crate) id: u64,
+    pub(crate) stream: StreamRef,
+    /// Reads with no wait, and the request slot of the Store only when one is free.
+    pub(crate) request: ReadRecordsRequest,
 }
 
 /// Opens the append queues of a Worker's runs, and runs their consumers on the Worker's tokio
@@ -258,6 +281,32 @@ impl StreamManager {
             let outage = || send(ReadOutcome::Outage);
             let outcome = read_call(&runtime, request, mode, settings, &slots, outage).await;
             send(outcome);
+        }))
+    }
+
+    /// Reads the next page of a Stream ahead of the read that asks for it. The call takes a request
+    /// slot only when one is free, makes one try with no wait, and is not retried, so it never
+    /// delays a read or an append and never holds or fails a Workflow Task.
+    pub(super) fn read_ahead(&self, run_id: &str, call: ReadAheadCall) -> AbortOnDropHandle<()> {
+        let store = &call.stream.store;
+        let runtime = self
+            .runtimes
+            .get(store)
+            .cloned()
+            .expect("The run reads from no Store with no runtime");
+        let settings = self.runtimes.settings(store);
+        let slots = self.slots[store].clone();
+        let local_tx = self.local_tx.clone();
+        let run_id = run_id.to_string();
+        let span = Span::current();
+        let ReadAheadCall { id, request, .. } = call;
+        AbortOnDropHandle::new(self.handle.spawn(async move {
+            let outcome = read_ahead_call(&runtime, request, settings, &slots).await;
+            let input = LocalInputs::LocalResolution(LocalResolutionMsg {
+                run_id,
+                res: LocalResolution::Stream(StreamResolution::ReadAhead { id, outcome }),
+            });
+            let _ = local_tx.send(LocalInput { input, span });
         }))
     }
 }
@@ -534,6 +583,26 @@ async fn read_call(
             }
             (None, Bound::Check) => return ReadOutcome::FoundNothing,
         }
+    }
+}
+
+/// Reads one page ahead with no wait, holding a request slot only if one is free. It gives the
+/// Records it finds, or nothing on an empty page, a failure, a timeout, or no free slot.
+async fn read_ahead_call(
+    runtime: &StreamRuntime,
+    request: ReadRecordsRequest,
+    settings: StreamSettings,
+    slots: &Semaphore,
+) -> ReadAheadOutcome {
+    let Ok(slot) = slots.try_acquire() else {
+        return ReadAheadOutcome::Nothing;
+    };
+    let read = runtime.read_records(&request);
+    let answer = tokio::time::timeout(settings.try_deadline, read).await;
+    drop(slot);
+    match answer {
+        Ok(Ok(page)) if !page.records.is_empty() => ReadAheadOutcome::Page(page.records),
+        _ => ReadAheadOutcome::Nothing,
     }
 }
 

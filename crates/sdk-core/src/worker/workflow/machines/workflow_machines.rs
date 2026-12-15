@@ -2108,7 +2108,9 @@ impl WorkflowMachines {
                     self.streams.flush(attrs, !self.can_execute_local_work())?;
                 }
                 WFCommandVariant::ReadStream(attrs) => {
-                    self.streams.read(attrs, !self.can_execute_local_work())?;
+                    let held = !self.can_execute_local_work();
+                    let result_position = self.next_result_position();
+                    self.streams.read(attrs, held, result_position)?;
                 }
             }
         }

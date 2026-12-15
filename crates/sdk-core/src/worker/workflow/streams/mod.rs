@@ -91,8 +91,8 @@ use crate::{
     },
 };
 use futures_util::future::{AbortRegistration, Abortable};
-use manager::{ReadCall, RunAppender};
-use reads::{Read, ReadTask, TaskReads};
+use manager::{ReadAheadCall, ReadCall, RunAppender};
+use reads::{Read, ReadAhead, ReadTask, TaskReads};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     mem,
@@ -151,7 +151,9 @@ pub(crate) enum StreamItem {
     Flush { stream: StreamRef, flush_id: u64 },
     /// The Store call of a read.
     Read(ReadCall),
-    /// Stops the Store call of a read, by its read id.
+    /// A read-ahead Store call, after a delivered page.
+    ReadAhead(ReadAheadCall),
+    /// Stops the Store call of a read or a read-ahead, by its id.
     StopRead(u64),
 }
 
@@ -313,6 +315,9 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     /// What the read results of the current Workflow Task used of its limits.
     task_reads: TaskReads,
     read_task: ReadTask,
+    /// A read-ahead call in flight or a page held for the next read, keyed by its position, the
+    /// Stream and the offset after which its Records start. At most [`READ_AHEAD_LIMIT`] of them.
+    read_aheads: HashMap<(StreamKey, Vec<u8>), ReadAhead>,
 }
 
 impl WorkflowStreamState {
@@ -346,6 +351,7 @@ impl WorkflowStreamState {
             unmatched_reads: HashMap::new(),
             task_reads: TaskReads::default(),
             read_task: ReadTask::NoTask,
+            read_aheads: HashMap::new(),
         }
     }
 
@@ -470,6 +476,10 @@ impl WorkflowStreamState {
                 outcome,
             } => {
                 self.read_answered(seq, read_id, outcome, sub_index);
+                return Ok(());
+            }
+            StreamResolution::ReadAhead { id, outcome } => {
+                self.read_ahead_answered(id, outcome);
                 return Ok(());
             }
         };
@@ -691,6 +701,7 @@ impl WorkflowStreamState {
         self.unmatched.clear();
         self.unmatched_reads.clear();
         self.reads.clear();
+        self.read_aheads.clear();
         self.task_reads = TaskReads::default();
     }
 
@@ -979,6 +990,11 @@ impl RunStreams {
                     let read_id = call.read_id;
                     let started = self.manager.read(&self.run_id, call, &mut read_time);
                     self.reads.insert(read_id, started);
+                }
+                StreamItem::ReadAhead(call) => {
+                    let id = call.id;
+                    let started = self.manager.read_ahead(&self.run_id, call);
+                    self.reads.insert(id, started);
                 }
                 StreamItem::StopRead(read_id) => {
                     self.reads.remove(&read_id);

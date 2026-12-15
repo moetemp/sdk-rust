@@ -46,8 +46,9 @@
 
 use super::{
     StreamItem, StreamKey, Work, WorkflowStreamState, checked, key,
-    manager::{ReadCall, ReadMode, ReadOutcome},
+    manager::{ReadAheadCall, ReadAheadOutcome, ReadCall, ReadMode, ReadOutcome},
     marker::{ReadEntry, ReadMarker, ReadResult},
+    read::{ReadAnswer, record_bytes},
     replay::MarkerReads,
 };
 use crate::worker::workflow::{WFMachinesError, WFT_HEARTBEAT_TIMEOUT_FRACTION};
@@ -125,6 +126,10 @@ impl ReadLimit {
     }
 }
 
+/// The most read-ahead calls in flight and pages held for a run. It bounds the entries one
+/// activation can make and the memory of a cached run.
+const READ_AHEAD_LIMIT: usize = 8;
+
 /// One `ReadStream` command until Workflow code receives its result.
 pub(super) struct Read {
     stream: StreamRef,
@@ -132,7 +137,26 @@ pub(super) struct Read {
     request: ReadRecordsRequest,
     /// How long the command asks the read to wait for a Record.
     wait: Duration,
+    /// Set when Workflow code reads on from the end of the page, so Core reads the next one ahead.
+    read_ahead: bool,
     state: ReadState,
+}
+
+/// A read-ahead of a position, which reads the next page of a Stream after a delivered one.
+pub(super) enum ReadAhead {
+    /// A read-ahead Store call runs under this id.
+    InFlight(u64),
+    /// A non-empty page is held for the next read of the position, its Records in order.
+    Held(Vec<StreamRecord>),
+}
+
+/// Whether a held page of these Records fits a read's `max_records` and `max_bytes`, so the read
+/// receives it whole. A larger page stays held, and the read makes its own Store call.
+fn fits_read(records: &[StreamRecord], request: &ReadRecordsRequest) -> bool {
+    let records_ok = i32::try_from(records.len()).is_ok_and(|count| count <= request.max_records);
+    let bytes_ok =
+        i64::try_from(record_bytes(records)).is_ok_and(|bytes| bytes <= request.max_bytes);
+    records_ok && bytes_ok
 }
 
 enum ReadState {
@@ -238,8 +262,14 @@ impl TaskReads {
 
 impl WorkflowStreamState {
     /// Handles a new `ReadStream` command. A `held` read can't start yet, and it waits for replay
-    /// to end.
-    pub(crate) fn read(&mut self, command: ReadStream, held: bool) -> Result<(), WFMachinesError> {
+    /// to end. `result_position` is where a read served from a held page takes its place among the
+    /// results of the activation that delivers it.
+    pub(crate) fn read(
+        &mut self,
+        command: ReadStream,
+        held: bool,
+        result_position: u32,
+    ) -> Result<(), WFMachinesError> {
         if self.work != Work::Running {
             return Ok(());
         }
@@ -250,6 +280,7 @@ impl WorkflowStreamState {
             wait,
             max_records,
             max_bytes,
+            read_ahead,
         } = command;
         if seq <= self.last_read {
             return Err(WFMachinesError::Fatal(format!(
@@ -301,17 +332,126 @@ impl WorkflowStreamState {
             ReadState::WaitsForReplay
         } else {
             self.runtimes.check_store(&stream)?;
-            ReadState::Waiting
+            self.read_from_buffer(&stream, &request, seq, result_position)
         };
         let read = Read {
             stream,
             request,
             wait: wait.unwrap_or(Duration::ZERO),
+            read_ahead,
             state,
         };
         self.reads.insert(seq, read);
         self.start_read(seq);
         Ok(())
+    }
+
+    /// The state of a new read that may read from the read-ahead buffer. A held page that fits the
+    /// read's limits becomes its result with no Store call, recorded as a normal read entry so
+    /// replay reads it again from the Store. A read at a position whose read-ahead call is still
+    /// running stops that call and reads fresh, so one position never has two Store calls.
+    fn read_from_buffer(
+        &mut self,
+        stream: &StreamRef,
+        request: &ReadRecordsRequest,
+        seq: u32,
+        result_position: u32,
+    ) -> ReadState {
+        let position = (key(stream), request.after_offset.clone());
+        let fits = matches!(
+            self.read_aheads.get(&position),
+            Some(ReadAhead::Held(records)) if fits_read(records, request)
+        );
+        if fits {
+            let Some(ReadAhead::Held(records)) = self.read_aheads.remove(&position) else {
+                unreachable!("The held page was just matched");
+            };
+            let answer = ReadAnswer::new(Ok(records));
+            let entry = ReadEntry {
+                seq,
+                stream: stream.clone(),
+                activation_index: 0,
+                activation_sub_index: result_position,
+                after_offset: request.after_offset.clone(),
+                result: answer.result,
+            };
+            return ReadState::Answered(entry, answer.records);
+        }
+        if let Some(ReadAhead::InFlight(id)) = self.read_aheads.get(&position) {
+            let id = *id;
+            self.read_aheads.remove(&position);
+            self.items.push(StreamItem::StopRead(id));
+        }
+        ReadState::Waiting
+    }
+
+    /// Starts a read-ahead after the last Record of a delivered live page, if the run has room and
+    /// holds no page or call for the next position yet. None starts after the heartbeat, since the
+    /// delivery that calls this happens only while the Workflow Task is open.
+    fn start_read_ahead(
+        &mut self,
+        stream: &StreamRef,
+        after_offset: Vec<u8>,
+        max_records: i32,
+        max_bytes: i64,
+    ) {
+        let position = (key(stream), after_offset.clone());
+        if self.read_task != ReadTask::Open
+            || self.read_aheads.len() >= READ_AHEAD_LIMIT
+            || self.read_aheads.contains_key(&position)
+        {
+            return;
+        }
+        let id = READ_IDS.fetch_add(1, Ordering::Relaxed);
+        self.read_aheads.insert(position, ReadAhead::InFlight(id));
+        self.items.push(StreamItem::ReadAhead(ReadAheadCall {
+            id,
+            stream: stream.clone(),
+            request: ReadRecordsRequest {
+                stream_id: stream.id.clone(),
+                after_offset,
+                max_records,
+                max_bytes,
+                wait: None,
+            },
+        }));
+    }
+
+    /// Takes the outcome of a read-ahead call. A non-empty page is held for the next read of its
+    /// position. Nothing held ends the chain. An outcome for a call the run stopped does nothing.
+    pub(super) fn read_ahead_answered(&mut self, id: u64, outcome: ReadAheadOutcome) {
+        let position = self.read_aheads.iter().find_map(|(position, ahead)| {
+            matches!(ahead, ReadAhead::InFlight(call) if *call == id).then(|| position.clone())
+        });
+        let Some(position) = position else {
+            return;
+        };
+        match outcome {
+            ReadAheadOutcome::Page(records) => {
+                self.read_aheads.insert(position, ReadAhead::Held(records));
+            }
+            ReadAheadOutcome::Nothing => {
+                self.read_aheads.remove(&position);
+            }
+        }
+    }
+
+    /// Stops the read-ahead calls in flight. A page that already arrived stays held for a later
+    /// read.
+    fn stop_read_ahead_calls(&mut self) {
+        let stopping: Vec<u64> = self
+            .read_aheads
+            .values()
+            .filter_map(|ahead| match ahead {
+                ReadAhead::InFlight(id) => Some(*id),
+                ReadAhead::Held(_) => None,
+            })
+            .collect();
+        for id in stopping {
+            self.items.push(StreamItem::StopRead(id));
+        }
+        self.read_aheads
+            .retain(|_, ahead| matches!(ahead, ReadAhead::Held(_)));
     }
 
     /// Takes the outcome of the Store call of read `seq`, at position `sub_index` among the
@@ -577,12 +717,16 @@ impl WorkflowStreamState {
         let (deliverable, used) = self.deliverable_reads(activation);
         self.task_reads = used;
         let mut results = vec![];
+        let mut read_aheads = vec![];
         for seq in deliverable {
             let read = self
                 .reads
                 .remove(&seq)
                 .expect("A deliverable read is present");
-            let (entry, records) = match read.state {
+            let read_ahead = read.read_ahead;
+            let stream = read.stream.clone();
+            let (max_records, max_bytes) = (read.request.max_records, read.request.max_bytes);
+            let (entry, records, live) = match read.state {
                 // A live result takes the index of the activation that delivers it.
                 ReadState::Answered(entry, records) => (
                     ReadEntry {
@@ -590,12 +734,24 @@ impl WorkflowStreamState {
                         ..entry
                     },
                     records,
+                    true,
                 ),
                 // A replayed result keeps its recorded activation index and sub index.
-                ReadState::Recorded(entry, records) => (entry, records),
+                ReadState::Recorded(entry, records) => (entry, records, false),
                 _ => unreachable!("A deliverable read is answered or recorded"),
             };
+            // A live page with read-ahead starts the next read after its last Record. A replayed
+            // page never does, so read-ahead stays live only.
+            if live
+                && read_ahead
+                && let Some(last) = records.last()
+            {
+                read_aheads.push((stream, last.offset.clone(), max_records, max_bytes));
+            }
             results.push((entry, records));
+        }
+        for (stream, after_offset, max_records, max_bytes) in read_aheads {
+            self.start_read_ahead(&stream, after_offset, max_records, max_bytes);
         }
         // A result that waits for the next Workflow Task goes before any result that arrives
         // after it, so its position is renumbered from 0.
@@ -633,6 +789,7 @@ impl WorkflowStreamState {
     pub(crate) fn read_task_completed(&mut self) {
         self.task_reads = TaskReads::default();
         self.read_task = ReadTask::NoTask;
+        self.stop_read_ahead_calls();
     }
 
     /// Starts each read that waited for replay, and each read that waits when a Workflow Task
@@ -661,7 +818,8 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// Drops each read whose result Workflow code hasn't received, and stops its Store call.
+    /// Drops each read whose result Workflow code hasn't received, and stops its Store call. Drops
+    /// the read-ahead buffer too, since the command ends the Workflow or the run is broken.
     pub(super) fn drop_reads(&mut self) {
         for read in mem::take(&mut self.reads).into_values() {
             if let ReadState::Running(read_id)
@@ -669,6 +827,11 @@ impl WorkflowStreamState {
             | ReadState::Outage(read_id) = read.state
             {
                 self.items.push(StreamItem::StopRead(read_id));
+            }
+        }
+        for ahead in mem::take(&mut self.read_aheads).into_values() {
+            if let ReadAhead::InFlight(id) = ahead {
+                self.items.push(StreamItem::StopRead(id));
             }
         }
     }
@@ -789,7 +952,7 @@ mod tests {
             let count: u32 = rng.random_range(1..600);
             for seq in 1..=count {
                 let id = format!("s{}", rng.random_range(0..4));
-                state.read(command(seq, &id), false).unwrap();
+                state.read(command(seq, &id), false, 0).unwrap();
             }
             let mut running: Vec<(u32, u64)> = calls(&mut state);
             // The model holds the results in the order of arrival, and the entries of the task.
@@ -905,7 +1068,7 @@ mod tests {
                 );
                 if task.len() == MAX_TASK_READ_RESULTS {
                     let seq = state.last_read + 1;
-                    state.read(command(seq, "late"), false).unwrap();
+                    state.read(command(seq, "late"), false, 0).unwrap();
                     assert_eq!(calls(&mut state), [], "seed {seed}");
                     assert!(state.needs_next_task(), "seed {seed}");
                     reached[0] += 1;
@@ -930,7 +1093,7 @@ mod tests {
     #[test]
     fn only_the_running_call_of_a_read_delivers_its_result() {
         let mut state = state();
-        state.read(command(1, "s"), false).unwrap();
+        state.read(command(1, "s"), false, 0).unwrap();
         let [(1, stopped)] = calls(&mut state)[..] else {
             panic!("One read starts");
         };
@@ -950,7 +1113,7 @@ mod tests {
         assert_eq!(state.waiting_results(), 1);
         assert!(state.has_jobs(0) && state.needs_next_task());
 
-        state.read(command(2, "s"), false).unwrap();
+        state.read(command(2, "s"), false, 0).unwrap();
         let [(2, dropped)] = calls(&mut state)[..] else {
             panic!("A second read starts");
         };
@@ -964,8 +1127,8 @@ mod tests {
     #[test]
     fn a_forced_task_re_times_a_running_read_and_leaves_an_outage() {
         let mut state = state();
-        state.read(command(1, "s"), false).unwrap();
-        state.read(command(2, "t"), false).unwrap();
+        state.read(command(1, "s"), false, 0).unwrap();
+        state.read(command(2, "t"), false, 0).unwrap();
         let [(1, running), (2, outage)] = calls(&mut state)[..] else {
             panic!("Two reads start");
         };
@@ -992,7 +1155,7 @@ mod tests {
         for seed in 0..60 {
             let mut rng = StdRng::seed_from_u64(seed);
             let mut state = state();
-            state.read(command(1, "s"), false).unwrap();
+            state.read(command(1, "s"), false, 0).unwrap();
             state.take_items();
             let mut bad = command(2, "s");
             match rng.random_range(0..5) {
@@ -1007,7 +1170,7 @@ mod tests {
                     })
                 }
             }
-            let error = state.read(bad, false).unwrap_err();
+            let error = state.read(bad, false, 0).unwrap_err();
             assert!(
                 matches!(error, WFMachinesError::Fatal(_)),
                 "seed {seed}: {error:?}"
@@ -1038,12 +1201,12 @@ mod tests {
     #[test]
     fn after_the_heartbeat_reads_wait_for_the_next_task() {
         let mut state = state();
-        state.read(command(1, "s"), false).unwrap();
+        state.read(command(1, "s"), false, 0).unwrap();
         let [(1, running)] = calls(&mut state)[..] else {
             panic!("Read 1 starts");
         };
         state.heartbeat_due();
-        state.read(command(2, "s"), false).unwrap();
+        state.read(command(2, "s"), false, 0).unwrap();
         state.check_running_reads();
         assert_eq!(calls(&mut state), []);
         state.read_answered(1, running, ReadOutcome::Answered(page(1)), 0);
@@ -1061,8 +1224,8 @@ mod tests {
     #[test]
     fn a_check_that_finds_nothing_leaves_its_read_to_the_next_task() {
         let mut state = state();
-        state.read(command(1, "s"), false).unwrap();
-        state.read(command(2, "t"), false).unwrap();
+        state.read(command(1, "s"), false, 0).unwrap();
+        state.read(command(2, "t"), false, 0).unwrap();
         let [(1, first), (2, second)] = calls(&mut state)[..] else {
             panic!("Both reads start");
         };
@@ -1088,8 +1251,8 @@ mod tests {
         };
         state.read_answered(1, page_call, empty(), 0);
         assert_eq!(state.take_read_results(1).len(), 1);
-        state.read(command(3, "s"), false).unwrap();
-        state.read(command(4, "t"), false).unwrap();
+        state.read(command(3, "s"), false, 0).unwrap();
+        state.read(command(4, "t"), false, 0).unwrap();
         let expected = [(3, ReadMode::Check), (4, ReadMode::Page(Duration::ZERO))];
         assert_eq!(modes(&mut state), expected);
     }
@@ -1100,7 +1263,7 @@ mod tests {
     #[test]
     fn a_read_in_an_outage_fails_no_task_and_goes_on_across_tasks() {
         let mut state = state();
-        state.read(command(1, "s"), false).unwrap();
+        state.read(command(1, "s"), false, 0).unwrap();
         let [(1, running)] = calls(&mut state)[..] else {
             panic!("Read 1 starts");
         };
@@ -1163,5 +1326,211 @@ mod tests {
         limit.reset();
         let fresh = limit.left(Some(Duration::from_millis(250)), Instant::now(), timeout);
         assert!(fresh > Duration::from_millis(150) && fresh <= Duration::from_millis(250));
+    }
+
+    /// A read that reads on, so Core reads the next page ahead.
+    fn read_ahead_command(seq: u32, id: &str, after: &[u8]) -> ReadStream {
+        ReadStream {
+            after_offset: after.to_vec(),
+            read_ahead: true,
+            ..command(seq, id)
+        }
+    }
+
+    /// A single-page read at an offset.
+    fn command_at(seq: u32, id: &str, after: &[u8]) -> ReadStream {
+        ReadStream {
+            after_offset: after.to_vec(),
+            ..command(seq, id)
+        }
+    }
+
+    /// Records at the given offsets, in order.
+    fn records(offsets: &[u8]) -> Vec<StreamRecord> {
+        offsets
+            .iter()
+            .map(|&offset| StreamRecord {
+                producer: None,
+                body: None,
+                offset: vec![offset],
+            })
+            .collect()
+    }
+
+    /// A read answer whose page holds the Records at these offsets.
+    fn answer(offsets: &[u8]) -> ReadOutcome {
+        ReadOutcome::Answered(ReadAnswer::new(Ok(records(offsets))))
+    }
+
+    /// The read id of each call that `state` stopped.
+    fn stops(state: &mut WorkflowStreamState) -> Vec<u64> {
+        state
+            .take_items()
+            .into_iter()
+            .filter_map(|item| match item {
+                StreamItem::StopRead(id) => Some(id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // When Core delivers the page of a read with `read_ahead`, it reads the next page ahead. The
+    // next read at that position receives the held page with no Store call.
+    #[test]
+    fn a_held_page_serves_the_next_read_with_no_store_call() {
+        let mut state = state();
+        state
+            .read(read_ahead_command(1, "s", &[]), false, 0)
+            .unwrap();
+        let [(1, running)] = calls(&mut state)[..] else {
+            panic!("The read starts");
+        };
+        state.read_answered(1, running, answer(&[1, 2]), 0);
+        assert_eq!(state.take_read_results(0).len(), 1);
+        // Delivering the page starts a read-ahead after its last Record.
+        let items = state.take_items();
+        let [StreamItem::ReadAhead(ahead)] = &items[..] else {
+            panic!("{items:?}");
+        };
+        assert_eq!(ahead.request.after_offset, vec![2]);
+        let id = ahead.id;
+        state.read_ahead_answered(id, ReadAheadOutcome::Page(records(&[3, 4])));
+        // The next read at that position is served from the held page, with no Store call.
+        state.read(command_at(2, "s", &[2]), false, 0).unwrap();
+        assert!(state.take_items().is_empty());
+        let delivered = state.take_read_results(1);
+        let [(_, served)] = &delivered[..] else {
+            panic!("The read delivers the held page");
+        };
+        assert_eq!(*served, records(&[3, 4]));
+    }
+
+    // A run holds at most eight read-ahead calls or pages. A ninth delivered page starts none.
+    #[test]
+    fn a_run_holds_at_most_eight_read_aheads() {
+        let mut state = state();
+        for seq in 1..=9 {
+            let id = format!("s{seq}");
+            state
+                .read(read_ahead_command(seq, &id, &[]), false, 0)
+                .unwrap();
+        }
+        for (seq, read_id) in calls(&mut state) {
+            let position = u32::try_from(state.answered_reads()).unwrap();
+            state.read_answered(seq, read_id, answer(&[9]), position);
+        }
+        assert_eq!(state.take_read_results(0).len(), 9);
+        let started = state
+            .take_items()
+            .into_iter()
+            .filter(|item| matches!(item, StreamItem::ReadAhead(_)))
+            .count();
+        assert_eq!(started, READ_AHEAD_LIMIT);
+        assert_eq!(state.read_aheads.len(), READ_AHEAD_LIMIT);
+    }
+
+    // The completion of a Workflow Task stops the read-ahead calls in flight, and asks for no new
+    // Workflow Task for them. A page that arrived before the completion stays held.
+    #[test]
+    fn a_completion_stops_read_ahead_calls_and_keeps_held_pages() {
+        let mut state = state();
+        state
+            .read(read_ahead_command(1, "s", &[]), false, 0)
+            .unwrap();
+        let [(1, first)] = calls(&mut state)[..] else {
+            panic!("Read 1 starts");
+        };
+        state.read_answered(1, first, answer(&[1]), 0);
+        assert_eq!(state.take_read_results(0).len(), 1);
+        let items = state.take_items();
+        let [StreamItem::ReadAhead(held)] = &items[..] else {
+            panic!("{items:?}");
+        };
+        state.read_ahead_answered(held.id, ReadAheadOutcome::Page(records(&[2])));
+        state
+            .read(read_ahead_command(2, "t", &[]), false, 0)
+            .unwrap();
+        let [(2, second)] = calls(&mut state)[..] else {
+            panic!("Read 2 starts");
+        };
+        state.read_answered(2, second, answer(&[5]), 0);
+        assert_eq!(state.take_read_results(1).len(), 1);
+        let items = state.take_items();
+        let [StreamItem::ReadAhead(running)] = &items[..] else {
+            panic!("{items:?}");
+        };
+        let running = running.id;
+        state.read_task_completed();
+        assert_eq!(stops(&mut state), [running]);
+        assert!(!state.needs_next_task());
+        let [ReadAhead::Held(_)] = &state.read_aheads.values().collect::<Vec<_>>()[..] else {
+            panic!("The held page stays");
+        };
+    }
+
+    // Eviction drops the read-ahead buffer of the run.
+    #[test]
+    fn abandon_drops_the_read_ahead_buffer() {
+        let mut state = state();
+        state
+            .read(read_ahead_command(1, "s", &[]), false, 0)
+            .unwrap();
+        let [(1, running)] = calls(&mut state)[..] else {
+            panic!("The read starts");
+        };
+        state.read_answered(1, running, answer(&[1]), 0);
+        state.take_read_results(0);
+        state.take_items();
+        assert_eq!(state.read_aheads.len(), 1);
+        state.abandon();
+        assert!(state.read_aheads.is_empty());
+    }
+
+    // The command that ends the Workflow stops the read-ahead calls and drops the held pages.
+    #[test]
+    fn the_command_that_ends_the_workflow_stops_read_ahead() {
+        let mut state = state();
+        state
+            .read(read_ahead_command(1, "s", &[]), false, 0)
+            .unwrap();
+        let [(1, running)] = calls(&mut state)[..] else {
+            panic!("The read starts");
+        };
+        state.read_answered(1, running, answer(&[1]), 0);
+        state.take_read_results(0);
+        let items = state.take_items();
+        let [StreamItem::ReadAhead(ahead)] = &items[..] else {
+            panic!("{items:?}");
+        };
+        let id = ahead.id;
+        state.end_workflow();
+        assert_eq!(stops(&mut state), [id]);
+        assert!(state.read_aheads.is_empty());
+    }
+
+    // A read-ahead that finds nothing, fails, or has no free slot holds nothing and ends the
+    // chain. It fails no Workflow Task, and the next read at the position reads the Store itself.
+    #[test]
+    fn a_failed_read_ahead_fails_no_task_and_reads_fresh() {
+        let mut state = state();
+        state
+            .read(read_ahead_command(1, "s", &[]), false, 0)
+            .unwrap();
+        let [(1, running)] = calls(&mut state)[..] else {
+            panic!("The read starts");
+        };
+        state.read_answered(1, running, answer(&[1]), 0);
+        state.take_read_results(0);
+        let items = state.take_items();
+        let [StreamItem::ReadAhead(ahead)] = &items[..] else {
+            panic!("{items:?}");
+        };
+        state.read_ahead_answered(ahead.id, ReadAheadOutcome::Nothing);
+        assert!(state.read_aheads.is_empty());
+        assert!(!state.needs_next_task());
+        state.read(command_at(2, "s", &[1]), false, 0).unwrap();
+        let [(2, _)] = calls(&mut state)[..] else {
+            panic!("The read makes its own Store call");
+        };
     }
 }
