@@ -699,7 +699,11 @@ impl HistoryUpdate {
         // none has the complete task in the buffer and applies it before fetching, which keeps the
         // events contiguous.
         let unread_markers_in_next_page = next_wft_ix.index() + 1 == self.get_events().len()
-            && self.stream_reads.as_ref().and_then(|reads| reads.unread).is_some();
+            && self
+                .stream_reads
+                .as_ref()
+                .and_then(|reads| reads.unread)
+                .is_some();
         if !self.has_last_wft
             && (matches!(next_wft_ix, NextWFTSeqEndIndex::Incomplete(_))
                 || unread_markers_in_next_page)
