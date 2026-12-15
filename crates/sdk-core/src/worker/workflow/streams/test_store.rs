@@ -5,7 +5,6 @@ use futures_util::future::BoxFuture;
 use parking_lot::Mutex;
 use prost::Message;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use temporalio_streams::{
     AppendError, CreateError, DescribeError, ReadError, StreamStore,
     proto::{
@@ -37,20 +36,17 @@ pub(crate) enum Fault {
 pub(crate) struct ModelStore {
     pub(crate) model: Mutex<Model>,
     start: tokio::time::Instant,
-    /// The total encoded size, framing included, of the Records in all answers.
-    pub(crate) answered: AtomicUsize,
 }
+
+/// Returns the fault for each read, if any. A test also checks each request here.
+type FaultFn = Box<dyn FnMut(&mut StdRng, &ReadRecordsRequest) -> Option<Fault> + Send>;
 
 pub(crate) struct Model {
     pub(crate) rng: StdRng,
     pub(crate) entries: Vec<Entry>,
-    /// Returns the fault for each read, if any. Tests also check each request here.
-    #[allow(clippy::type_complexity)]
-    pub(crate) fault: Box<dyn FnMut(&mut StdRng, &ReadRecordsRequest) -> Option<Fault> + Send>,
+    pub(crate) fault: FaultFn,
     /// Each read answers immediately with whatever has arrived, like a Store that can't wait.
     pub(crate) ignores_wait: bool,
-    /// The number of reads running now, and the most that ran at once.
-    pub(crate) reading: (usize, usize),
     /// The offset of the last empty answer, and the time before which no read from that offset
     /// may arrive: `MIN_ASK_AGAIN` after the request, or the end of its wait if sooner.
     pub(crate) empty_until: Option<(Vec<u8>, tokio::time::Instant)>,
@@ -72,7 +68,6 @@ impl Model {
             entries,
             fault: Box::new(fault),
             ignores_wait: false,
-            reading: (0, 0),
             empty_until: None,
             answered_early: 0,
             violations: vec![],
@@ -85,7 +80,6 @@ impl ModelStore {
         Self {
             model: Mutex::new(model),
             start: tokio::time::Instant::now(),
-            answered: AtomicUsize::new(0),
         }
     }
 
@@ -202,11 +196,6 @@ impl ModelStore {
         }
         let page = &later[..take];
         let records: Vec<StreamRecord> = page.iter().map(|entry| entry.record.clone()).collect();
-        let given: usize = records
-            .iter()
-            .map(|record| field_len(record.encoded_len()))
-            .sum();
-        self.answered.fetch_add(given, Ordering::Relaxed);
         *empty_until = records.is_empty().then(|| {
             (
                 request.after_offset.clone(),
@@ -218,8 +207,7 @@ impl ModelStore {
     }
 }
 
-/// Counts a model Store read while it runs. A caller that stops waiting before an answer due
-/// within the read's wait is recorded as a violation.
+/// Records a violation if a caller stops waiting for an answer that is due within the read's wait.
 struct Reading<'a> {
     model: &'a Mutex<Model>,
     waits: bool,
@@ -229,7 +217,6 @@ struct Reading<'a> {
 impl Drop for Reading<'_> {
     fn drop(&mut self) {
         let mut model = self.model.lock();
-        model.reading.0 -= 1;
         if self.waits && !self.answered {
             let violation = "A caller stopped waiting for an answer within its wait".to_string();
             model.violations.push(violation);
@@ -259,11 +246,6 @@ impl StreamStore for ModelStore {
         request: &'a ReadRecordsRequest,
     ) -> BoxFuture<'a, Result<ReadRecordsResponse, ReadError>> {
         Box::pin(async move {
-            {
-                let mut model = self.model.lock();
-                model.reading.0 += 1;
-                model.reading.1 = model.reading.0.max(model.reading.1);
-            }
             let mut reading = Reading {
                 model: &self.model,
                 waits: true,

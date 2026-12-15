@@ -4,13 +4,13 @@
 //! keeps each marker, so later Core versions must still decode the JSON of a flush marker and the
 //! binary proto of a read marker that this one writes.
 
-use super::{
-    digest::{Digest, UnknownDigestFormat},
-    failure_of,
-};
+use super::{digest::Digest, failure_of};
 use crate::worker::workflow::WFMachinesError;
 use prost::Message;
-use std::{collections::HashMap, num::NonZeroU32};
+use std::{
+    collections::HashMap,
+    num::{NonZeroU32, NonZeroU64},
+};
 use temporalio_common::protos::{
     constants::{STREAM_FLUSH_MARKER_NAME, STREAM_READ_MARKER_NAME},
     coresdk::{
@@ -65,11 +65,12 @@ pub(crate) struct ReadEntry {
 /// The result of a read as Workflow code received it, without the Records.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ReadResult {
-    /// A page with Records. `record_bytes` is their size as a read's `max_bytes` counts it.
+    /// A page with Records. `record_bytes` is their size as a read's `max_bytes` counts it. A
+    /// Record adds its framing bytes, so a page with Records has a nonzero size.
     Page {
         record_count: NonZeroU32,
         digest: Digest,
-        record_bytes: u64,
+        record_bytes: NonZeroU64,
     },
     /// A page with no Records, because the Store had none when the wait of the read was over.
     Empty,
@@ -79,36 +80,78 @@ pub(crate) enum ReadResult {
     Failure(StreamFailure),
 }
 
+/// Why a page from a marker can't become a [`ReadResult`].
+pub(crate) enum BadPage {
+    CountDigestDisagree,
+    BytesWithoutRecords(u64),
+    RecordsAndCut,
+    RecordsWithoutBytes,
+    UnknownDigest,
+}
+
+impl From<&ReadResult> for stream_read_result::Result {
+    fn from(result: &ReadResult) -> Self {
+        let page = stream_read_result::Result::Page;
+        match result {
+            ReadResult::Page {
+                record_count,
+                digest,
+                record_bytes,
+            } => page(StreamReadPage {
+                record_count: record_count.get(),
+                digest: Vec::from(*digest),
+                record_bytes: record_bytes.get(),
+                wait_cut: false,
+            }),
+            ReadResult::Empty => page(StreamReadPage::default()),
+            ReadResult::Cut => page(StreamReadPage {
+                wait_cut: true,
+                ..Default::default()
+            }),
+            ReadResult::Failure(failure) => stream_read_result::Result::Failure(failure.clone()),
+        }
+    }
+}
+
+impl TryFrom<StreamReadPage> for ReadResult {
+    type Error = BadPage;
+    fn try_from(page: StreamReadPage) -> Result<Self, BadPage> {
+        if (page.record_count == 0) != page.digest.is_empty() {
+            return Err(BadPage::CountDigestDisagree);
+        }
+        Ok(match NonZeroU32::new(page.record_count) {
+            None if page.record_bytes > 0 => {
+                return Err(BadPage::BytesWithoutRecords(page.record_bytes));
+            }
+            None if page.wait_cut => ReadResult::Cut,
+            None => ReadResult::Empty,
+            Some(_) if page.wait_cut => return Err(BadPage::RecordsAndCut),
+            Some(record_count) => {
+                // Replay checks the Records that it reads again against the digest.
+                let digest =
+                    Digest::try_from(&page.digest[..]).map_err(|_| BadPage::UnknownDigest)?;
+                let record_bytes =
+                    NonZeroU64::new(page.record_bytes).ok_or(BadPage::RecordsWithoutBytes)?;
+                ReadResult::Page {
+                    record_count,
+                    digest,
+                    record_bytes,
+                }
+            }
+        })
+    }
+}
+
 impl ReadEntry {
     /// Returns the entry as a marker holds it, with its Stream at index `source` of `sources`.
     pub(crate) fn proto(&self, source: u32) -> StreamReadResult {
-        let page = |page| Some(stream_read_result::Result::Page(page));
         StreamReadResult {
             seq: self.seq,
             source,
             activation_index: self.activation_index,
             activation_sub_index: self.activation_sub_index,
             after_offset: self.after_offset.clone(),
-            result: match &self.result {
-                ReadResult::Page {
-                    record_count,
-                    digest,
-                    record_bytes,
-                } => page(StreamReadPage {
-                    record_count: record_count.get(),
-                    digest: Vec::from(*digest),
-                    record_bytes: *record_bytes,
-                    wait_cut: false,
-                }),
-                ReadResult::Empty => page(StreamReadPage::default()),
-                ReadResult::Cut => page(StreamReadPage {
-                    wait_cut: true,
-                    ..Default::default()
-                }),
-                ReadResult::Failure(failure) => {
-                    Some(stream_read_result::Result::Failure(failure.clone()))
-                }
-            },
+            result: Some((&self.result).into()),
         }
     }
 }
@@ -272,38 +315,29 @@ fn decode_read(marker: &MarkerRecordedEventAttributes) -> Result<ReadMarker, WFM
                     check_reasons([&failure])?;
                     ReadResult::Failure(failure)
                 }
-                Some(stream_read_result::Result::Page(page)) => {
-                    let refused = |why: &str| bad(format!("has a page of read {seq} {why}"));
-                    if (page.record_count == 0) != page.digest.is_empty() {
-                        return Err(refused("whose Record count and digest disagree"));
-                    }
-                    match NonZeroU32::new(page.record_count) {
-                        None if page.record_bytes > 0 => {
-                            let bytes = page.record_bytes;
-                            return Err(refused(&format!(
-                                "with no Records and {bytes} Record bytes"
-                            )));
-                        }
-                        None if page.wait_cut => ReadResult::Cut,
-                        None => ReadResult::Empty,
-                        Some(_) if page.wait_cut => {
-                            return Err(refused("with Records and a wait that the read time cut"));
-                        }
-                        Some(record_count) => ReadResult::Page {
-                            record_count,
-                            // Replay checks the Records that it reads again against the digest.
-                            digest: Digest::try_from(&page.digest[..]).map_err(
-                                |UnknownDigestFormat| {
-                                    bad(format!(
-                                        "has a digest of read {seq} in a format that this Worker \
-                                         doesn't know"
-                                    ))
-                                },
-                            )?,
-                            record_bytes: page.record_bytes,
-                        },
-                    }
-                }
+                Some(stream_read_result::Result::Page(page)) => ReadResult::try_from(page)
+                    .map_err(|why| {
+                        let (part, reason) = match why {
+                            BadPage::CountDigestDisagree => {
+                                ("page", "whose Record count and digest disagree".to_string())
+                            }
+                            BadPage::BytesWithoutRecords(bytes) => {
+                                ("page", format!("with no Records and {bytes} Record bytes"))
+                            }
+                            BadPage::RecordsAndCut => (
+                                "page",
+                                "with Records and a wait that the read time cut".to_string(),
+                            ),
+                            BadPage::RecordsWithoutBytes => {
+                                ("page", "with Records and no Record bytes".to_string())
+                            }
+                            BadPage::UnknownDigest => (
+                                "digest",
+                                "in a format that this Worker doesn't know".to_string(),
+                            ),
+                        };
+                        bad(format!("has a {part} of read {seq} {reason}"))
+                    })?,
             };
             Ok(ReadEntry {
                 seq,
@@ -449,7 +483,7 @@ mod tests {
         let page = ReadResult::Page {
             record_count: NonZeroU32::new(2).unwrap(),
             digest: digest([0xab; 16]),
-            record_bytes: 40,
+            record_bytes: NonZeroU64::new(40).unwrap(),
         };
         let expired = ReadResult::Failure(StreamFailure {
             reason: "STREAM_ERROR_REASON_EXPIRED".to_string(),
@@ -678,7 +712,7 @@ mod tests {
                         _ => ReadResult::Page {
                             record_count: NonZeroU32::new(rng.random_range(1..=u32::MAX)).unwrap(),
                             digest: digest(rng.random()),
-                            record_bytes: rng.random(),
+                            record_bytes: NonZeroU64::new(rng.random_range(1..=u64::MAX)).unwrap(),
                         },
                     };
                     let offset_len = rng.random_range(0..=16);
@@ -734,7 +768,7 @@ mod tests {
                 result: ReadResult::Page {
                     record_count: NonZeroU32::new(256).unwrap(),
                     digest: digest([0xab; 16]),
-                    record_bytes: 16 << 20,
+                    record_bytes: NonZeroU64::new(16 << 20).unwrap(),
                 },
             })
             .collect();

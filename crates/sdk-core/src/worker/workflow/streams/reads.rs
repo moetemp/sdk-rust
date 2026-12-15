@@ -179,7 +179,7 @@ impl TaskReads {
     /// `activation`, and whether its Stream is already in the marker.
     fn measure(&self, entry: &ReadEntry, activation: u64) -> (u64, usize, bool) {
         let page = match entry.result {
-            ReadResult::Page { record_bytes, .. } => record_bytes,
+            ReadResult::Page { record_bytes, .. } => record_bytes.get(),
             ReadResult::Empty | ReadResult::Cut | ReadResult::Failure(_) => 0,
         };
         let stream = key(&entry.stream);
@@ -627,7 +627,11 @@ mod tests {
         },
     };
     use rand::{RngExt, SeedableRng, rngs::StdRng};
-    use std::{collections::HashMap, num::NonZeroU32, sync::Arc};
+    use std::{
+        collections::HashMap,
+        num::{NonZeroU32, NonZeroU64},
+        sync::Arc,
+    };
     use temporalio_common::protos::coresdk::external_data::StreamFailure;
     use temporalio_streams::{StreamRuntime, record::StoreLimits};
 
@@ -668,7 +672,7 @@ mod tests {
             result: ReadResult::Page {
                 record_count: NonZeroU32::MIN,
                 digest: digest(&[]),
-                record_bytes,
+                record_bytes: NonZeroU64::new(record_bytes).expect("A page has nonzero bytes"),
             },
             records: vec![],
         }
@@ -742,7 +746,7 @@ mod tests {
                 for (position, seq) in (0..).zip(&arrived) {
                     let result = answers[seq].clone();
                     let (bytes, message) = match &result {
-                        ReadResult::Page { record_bytes, .. } => (*record_bytes, 0),
+                        ReadResult::Page { record_bytes, .. } => (record_bytes.get(), 0),
                         ReadResult::Failure(failure) => (0, failure.message.len()),
                         ReadResult::Empty | ReadResult::Cut => (0, 0),
                     };

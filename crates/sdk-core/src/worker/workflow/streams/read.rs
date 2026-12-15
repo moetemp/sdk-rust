@@ -6,7 +6,7 @@ use super::{
     marker::{ReadEntry, ReadResult},
 };
 use prost::Message;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroU64};
 use temporalio_common::protos::coresdk::{
     external_data::StreamFailure,
     workflow_activation::{ResolveStreamRead, StreamPage, resolve_stream_read},
@@ -36,12 +36,16 @@ impl ReadAnswer {
         let count = u32::try_from(records.len()).expect("A page has at most `i32::MAX` Records");
         let result = match NonZeroU32::new(count) {
             None => ReadResult::Empty,
-            Some(record_count) => ReadResult::Page {
-                record_count,
-                digest: digest(&records),
-                record_bytes: u64::try_from(record_bytes(&records))
-                    .expect("The size of a page fits in a `u64`"),
-            },
+            Some(record_count) => {
+                let bytes = u64::try_from(record_bytes(&records))
+                    .expect("The size of a page fits in a `u64`");
+                ReadResult::Page {
+                    record_count,
+                    digest: digest(&records),
+                    record_bytes: NonZeroU64::new(bytes)
+                        .expect("A page with Records has a nonzero size"),
+                }
+            }
         };
         Self { result, records }
     }
