@@ -694,10 +694,15 @@ impl HistoryUpdate {
             self.has_last_wft || self.ends_at_known_boundary(),
             self.chunking_disabled,
         );
-        // The markers of the last started Workflow Task's results can be in the next History page.
+        // A read's markers for the last started Workflow Task can be in the next History page, so a
+        // run with unread Records fetches that page before the machines peek the task. A run with
+        // none has the complete task in the buffer and applies it before fetching, which keeps the
+        // events contiguous.
+        let unread_markers_in_next_page = next_wft_ix.index() + 1 == self.get_events().len()
+            && self.stream_reads.as_ref().and_then(|reads| reads.unread).is_some();
         if !self.has_last_wft
             && (matches!(next_wft_ix, NextWFTSeqEndIndex::Incomplete(_))
-                || next_wft_ix.index() + 1 == self.get_events().len())
+                || unread_markers_in_next_page)
         {
             return false;
         }
