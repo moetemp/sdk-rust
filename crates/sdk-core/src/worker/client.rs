@@ -379,6 +379,15 @@ pub trait WorkerClient: Sync + Send {
         run_id: Option<String>,
         page_token: Vec<u8>,
     ) -> Result<GetWorkflowExecutionHistoryResponse>;
+    /// Signal a workflow execution. Core uses this to wake a run that waits on a Stream, so
+    /// `request_id` is fixed per parking and the server dedupes a resend.
+    async fn signal_workflow_execution(
+        &self,
+        workflow_id: String,
+        run_id: String,
+        signal_name: String,
+        request_id: String,
+    ) -> Result<SignalWorkflowExecutionResponse>;
     /// Respond to a legacy query
     async fn respond_legacy_query(
         &self,
@@ -974,6 +983,34 @@ impl WorkerClient for WorkerClientBag {
                         run_id: run_id.unwrap_or_default(),
                     }),
                     next_page_token: page_token,
+                    ..Default::default()
+                }
+                .into_request(),
+            )
+            .await?
+            .into_inner())
+    }
+
+    async fn signal_workflow_execution(
+        &self,
+        workflow_id: String,
+        run_id: String,
+        signal_name: String,
+        request_id: String,
+    ) -> Result<SignalWorkflowExecutionResponse> {
+        Ok(self
+            .client
+            .clone()
+            .signal_workflow_execution(
+                SignalWorkflowExecutionRequest {
+                    namespace: self.namespace.clone(),
+                    workflow_execution: Some(WorkflowExecution {
+                        workflow_id,
+                        run_id,
+                    }),
+                    signal_name,
+                    identity: self.identity(),
+                    request_id,
                     ..Default::default()
                 }
                 .into_request(),

@@ -91,7 +91,7 @@ use crate::{
     },
 };
 use futures_util::future::{AbortRegistration, Abortable};
-use manager::{ReadAheadCall, ReadCall, RunAppender};
+use manager::{ReadAheadCall, ReadCall, RunAppender, RunWatch, WatchRequest};
 use reads::{Read, ReadAhead, ReadTask, TaskReads};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -946,6 +946,9 @@ pub(super) struct RunStreams {
     appenders: HashMap<StreamKey, RunAppender>,
     /// The Store calls of the run's reads, by read id. Dropping a handle stops its call.
     reads: HashMap<u64, AbortOnDropHandle<()>>,
+    /// The watch of the run's parked reads, while it waits in the cache for a Record. Dropping it
+    /// stops the watch.
+    watch: Option<RunWatch>,
 }
 
 impl RunStreams {
@@ -955,7 +958,31 @@ impl RunStreams {
             run_id: basics.run_id.clone(),
             appenders: HashMap::new(),
             reads: HashMap::new(),
+            watch: None,
         }
+    }
+
+    /// Starts a watch of the run's parked `reads`, which wakes the run with a Signal when a Record
+    /// arrives. `started_event_id` is the started event of the Workflow Task that parked them, so
+    /// the request id is fixed per parking. Replaces any watch already running.
+    pub(super) fn watch(
+        &mut self,
+        workflow_id: String,
+        started_event_id: i64,
+        reads: Vec<(StreamRef, Vec<u8>)>,
+    ) {
+        let request = WatchRequest {
+            request_id: format!("{}/wake/{started_event_id}", self.run_id),
+            workflow_id,
+            run_id: self.run_id.clone(),
+            reads,
+        };
+        self.watch = Some(self.manager.watch(request));
+    }
+
+    /// Stops the watch of the run's parked reads, as when its next Workflow Task opens.
+    pub(super) fn stop_watch(&mut self) {
+        self.watch = None;
     }
 
     /// Pushes `items` into their queues, in order, and opens a queue at the first item of its
@@ -1008,6 +1035,7 @@ impl RunStreams {
     pub(super) fn close(&mut self) {
         self.appenders.clear();
         self.reads.clear();
+        self.watch = None;
     }
 
     /// Ends each queue whose flushes are all answered. Every pushed item has its flush in

@@ -54,6 +54,12 @@ pub enum StreamRuntimesError {
          `tokio::sync::Semaphore::MAX_PERMITS`"
     )]
     MaxConcurrentRequests,
+    /// `max_concurrent_watches` is above the most that a semaphore can count.
+    #[error(
+        "The Stream setting `max_concurrent_watches` must be at most \
+         `tokio::sync::Semaphore::MAX_PERMITS`"
+    )]
+    MaxConcurrentWatches,
     /// The settings are for a Store that has no runtime.
     #[error("This Worker has no Stream runtime for {store}")]
     UnknownStore {
@@ -261,6 +267,13 @@ pub struct StreamSettings {
     /// [`Semaphore::MAX_PERMITS`](tokio::sync::Semaphore::MAX_PERMITS).
     #[builder(default = 100)]
     pub max_concurrent_requests: usize,
+    /// The most Stream watches that the Worker has in flight to one Store at once, 100 by default.
+    /// A watch is a long poll that wakes a run waiting on a Stream, in its own pool so it never
+    /// takes a slot from an append or a live read. Zero turns the wake off for the Store, and the
+    /// run's read waits for its next Workflow Task from another cause. Must be at most
+    /// [`Semaphore::MAX_PERMITS`](tokio::sync::Semaphore::MAX_PERMITS).
+    #[builder(default = 100)]
+    pub max_concurrent_watches: usize,
 }
 
 impl Default for StreamSettings {
@@ -281,6 +294,9 @@ impl StreamSettings {
         let requests = self.max_concurrent_requests;
         if requests == 0 || requests > tokio::sync::Semaphore::MAX_PERMITS {
             return Err(StreamRuntimesError::MaxConcurrentRequests);
+        }
+        if self.max_concurrent_watches > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err(StreamRuntimesError::MaxConcurrentWatches);
         }
         Ok(())
     }

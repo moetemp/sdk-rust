@@ -32,14 +32,18 @@ use super::{
     reads::MAX_TASK_RECORD_BYTES,
     recorded,
 };
-use crate::worker::workflow::{
-    LocalResolution, LocalResolutionMsg,
-    workflow_stream::{LocalInput, LocalInputs},
+use crate::worker::{
+    client::WorkerClient,
+    workflow::{
+        LocalResolution, LocalResolutionMsg,
+        workflow_stream::{LocalInput, LocalInputs},
+    },
 };
 use backon::{BackoffBuilder, ExponentialBuilder};
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use temporalio_client::jittered;
+use temporalio_common::protos::constants::STREAM_WAKE_SIGNAL_NAME;
 use temporalio_streams::{
     AnyReason, AppendConsumer, AppendError, AppendItem, AppendQueue, Flushed, PendingFlush,
     ReadError, StreamAppender, StreamError, StreamRuntime,
@@ -55,7 +59,8 @@ use tokio::{
     time::Instant,
 };
 use tokio_util::task::AbortOnDropHandle;
-use tracing::Span;
+use tonic::Code;
+use tracing::{Span, debug, warn};
 
 /// Maximum jitter of a retry wait, as a fraction of the wait. Client call retries use the same
 /// value.
@@ -72,6 +77,10 @@ pub(super) const READ_WAIT_SHARE: f64 = 0.9;
 /// How long the Store can take to answer a Store call with no wait that the read time doesn't
 /// bound. Such a call holds the Workflow Task open, so its deadline is short.
 const READ_CHECK_DEADLINE: Duration = Duration::from_secs(1);
+
+/// How long each try of a watch waits for a Record. A watch holds no Workflow Task, so it waits a
+/// long time and reads again, to cut the Store calls on a quiet Stream.
+const WATCH_WAIT: Duration = Duration::from_secs(30);
 
 /// An answer that a run receives from the manager.
 #[derive(Debug)]
@@ -142,15 +151,31 @@ pub(crate) struct ReadAheadCall {
     pub(crate) request: ReadRecordsRequest,
 }
 
+/// The parked reads of a run, watched for a Record so Core wakes the run before its read timer.
+#[derive(Debug)]
+pub(super) struct WatchRequest {
+    pub(super) workflow_id: String,
+    pub(super) run_id: String,
+    /// Fixed per parking, so the server dedupes a resend of the wake Signal.
+    pub(super) request_id: String,
+    /// One per parked read: the Stream it reads, and the offset it waits past.
+    pub(super) reads: Vec<(StreamRef, Vec<u8>)>,
+}
+
 /// Opens the append queues of a Worker's runs, and runs their consumers on the Worker's tokio
 /// runtime, so a slow Store never blocks the thread that drives the runs.
 pub(crate) struct StreamManager {
     runtimes: StreamRuntimes,
     handle: Handle,
+    /// Signals a run that waits on a Stream, from the watcher.
+    client: Arc<dyn WorkerClient>,
     /// The local inputs of the runs, which receive the flush answers and the heartbeat timeouts.
     pub(super) local_tx: UnboundedSender<LocalInput>,
     /// The free request slots of each Store, keyed by Store name.
     slots: HashMap<String, Arc<Semaphore>>,
+    /// The free watch slots of each Store, keyed by Store name. A Store with the wake off for it
+    /// has no entry.
+    watch_slots: HashMap<String, Arc<Semaphore>>,
 }
 
 impl StreamManager {
@@ -158,6 +183,7 @@ impl StreamManager {
     /// Worker's, and sends each flush answer to its run through `local_tx`.
     pub(in crate::worker::workflow) fn new(
         runtimes: StreamRuntimes,
+        client: Arc<dyn WorkerClient>,
         local_tx: UnboundedSender<LocalInput>,
     ) -> Self {
         let slots = runtimes
@@ -167,11 +193,20 @@ impl StreamManager {
                 (store.to_string(), Arc::new(Semaphore::new(limit)))
             })
             .collect();
+        let watch_slots = runtimes
+            .stores()
+            .filter_map(|store| {
+                let limit = runtimes.settings(store).max_concurrent_watches;
+                (limit > 0).then(|| (store.to_string(), Arc::new(Semaphore::new(limit))))
+            })
+            .collect();
         Self {
             runtimes,
             handle: Handle::current(),
+            client,
             local_tx,
             slots,
+            watch_slots,
         }
     }
 
@@ -309,6 +344,55 @@ impl StreamManager {
             let _ = local_tx.send(LocalInput { input, span });
         }))
     }
+
+    /// Watches each parked read of `request` for a Record, and sends the run one wake Signal when
+    /// a Record arrives on any of them. Each watch waits with a slot from its Store's watch pool,
+    /// so it never takes a slot from an append or a live read. A read on a Store with the wake off
+    /// is left for the run's next Workflow Task. Dropping the returned handle stops the watch.
+    pub(super) fn watch(&self, request: WatchRequest) -> RunWatch {
+        let WatchRequest {
+            workflow_id,
+            run_id,
+            request_id,
+            reads,
+        } = request;
+        let watchers = reads
+            .into_iter()
+            .filter_map(|(stream, after_offset)| {
+                let store = &stream.store;
+                let runtime = self.runtimes.get(store).cloned()?;
+                let slots = self.watch_slots.get(store).cloned()?;
+                let settings = self.runtimes.settings(store);
+                let request = ReadRecordsRequest {
+                    stream_id: stream.id,
+                    after_offset,
+                    max_records: 1,
+                    max_bytes: 1,
+                    wait: Some(
+                        prost_types::Duration::try_from(WATCH_WAIT)
+                            .expect("WATCH_WAIT fits a proto `Duration`"),
+                    ),
+                };
+                Some(WatchOne {
+                    runtime,
+                    slots,
+                    settings,
+                    request,
+                })
+            })
+            .collect();
+        let client = self.client.clone();
+        let task = self.handle.spawn(watch_task(
+            watchers,
+            client,
+            workflow_id,
+            run_id,
+            request_id,
+        ));
+        RunWatch {
+            task: task.abort_handle(),
+        }
+    }
 }
 
 /// A pushed flush with its id, and the refusal of the check of the append before it, if any.
@@ -350,6 +434,159 @@ impl RunAppender {
 impl Drop for RunAppender {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+/// A running watch of a run's parked reads. Dropping it stops the watch and the Store calls in
+/// flight, as when the run's next Workflow Task opens or the run leaves the cache.
+pub(super) struct RunWatch {
+    task: AbortHandle,
+}
+
+impl Drop for RunWatch {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// The watch of one parked read, on its Store's runtime and watch pool.
+struct WatchOne {
+    runtime: Arc<StreamRuntime>,
+    slots: Arc<Semaphore>,
+    settings: StreamSettings,
+    request: ReadRecordsRequest,
+}
+
+/// Watches the parked reads, and sends one wake Signal when the first of them finds a Record or
+/// fails with an error that isn't an outage. A read with no watcher (its Store has the wake off)
+/// is left out, and a run with none sends no Signal.
+async fn watch_task(
+    watchers: Vec<WatchOne>,
+    client: Arc<dyn WorkerClient>,
+    workflow_id: String,
+    run_id: String,
+    request_id: String,
+) {
+    if watchers.is_empty() {
+        return;
+    }
+    let mut tries: FuturesUnordered<_> = watchers.into_iter().map(watch_one).collect();
+    // The first read to resolve wakes the run. The rest stop with this task.
+    tries.next().await;
+    send_wake(&*client, workflow_id, run_id, request_id).await;
+}
+
+/// Reads the Stream with a long wait, over and over, until a Record arrives or the read fails with
+/// an error that isn't an outage. A read that waits out its wait with no Record reads again, and
+/// one in an outage backs off as an append does, with no deadline. The watch holds a slot only
+/// while a read is in flight.
+async fn watch_one(w: WatchOne) {
+    let WatchOne {
+        runtime,
+        slots,
+        settings,
+        request,
+    } = w;
+    let backoff = || {
+        ExponentialBuilder::new()
+            .with_min_delay(settings.retry_initial_interval)
+            .with_factor(2.0)
+            .with_max_delay(settings.retry_max_interval)
+            .without_max_times()
+            .build()
+    };
+    let mut outage = None;
+    loop {
+        let slot = slots
+            .acquire()
+            .await
+            .expect("Nothing closes the watch slots of a Store");
+        let read = runtime.read_records(&request);
+        let answer = tokio::time::timeout(settings.try_deadline + WATCH_WAIT, read).await;
+        drop(slot);
+        let outage_now = match answer {
+            // A Record arrived, so wake the run. Its read reads the page again in the next task.
+            Ok(Ok(page)) if !page.records.is_empty() => return,
+            // The wait ended with no Record, so read again with a fresh backoff.
+            Ok(Ok(_)) => false,
+            // An outage, or no answer in time, backs off and reads again.
+            Ok(Err(error)) if is_outage(&error) => true,
+            Err(_) => true,
+            // Any other Store error wakes the run, so its read receives the error in the next task.
+            Ok(Err(_)) => return,
+        };
+        if outage_now {
+            let waits = outage.get_or_insert_with(backoff);
+            let wait = jittered(waits.next().unwrap_or_default(), RETRY_RANDOMIZATION);
+            tokio::time::sleep(wait).await;
+        } else {
+            outage = None;
+        }
+    }
+}
+
+/// Sends one wake Signal to the run, and resends it with the same request id while the server
+/// returns a retryable error, so the server dedupes a resend. Stops on a closed run, the Signal
+/// limit, a permission error, or an error it doesn't expect.
+async fn send_wake(
+    client: &dyn WorkerClient,
+    workflow_id: String,
+    run_id: String,
+    request_id: String,
+) {
+    let mut waits = ExponentialBuilder::new()
+        .with_min_delay(Duration::from_millis(100))
+        .with_factor(2.0)
+        .with_max_delay(Duration::from_secs(2))
+        .without_max_times()
+        .build();
+    loop {
+        let sent = client
+            .signal_workflow_execution(
+                workflow_id.clone(),
+                run_id.clone(),
+                STREAM_WAKE_SIGNAL_NAME.to_string(),
+                request_id.clone(),
+            )
+            .await;
+        let status = match sent {
+            Ok(_) => return,
+            Err(status) => status,
+        };
+        match status.code() {
+            Code::NotFound => {
+                debug!(run_id, "The run is closed, so its Stream wake Signal stops");
+                return;
+            }
+            Code::InvalidArgument => {
+                warn!(
+                    run_id,
+                    "The run reached its Signal limit, so its Stream wake Signal stops"
+                );
+                return;
+            }
+            Code::PermissionDenied | Code::Unauthenticated => {
+                warn!(
+                    run_id,
+                    "The Worker may not Signal the run, so its Stream wake Signal stops"
+                );
+                return;
+            }
+            Code::DataLoss
+            | Code::Internal
+            | Code::Unknown
+            | Code::ResourceExhausted
+            | Code::Aborted
+            | Code::OutOfRange
+            | Code::Unavailable => {
+                let wait = jittered(waits.next().unwrap_or_default(), RETRY_RANDOMIZATION);
+                tokio::time::sleep(wait).await;
+            }
+            other => {
+                warn!(run_id, ?other, "A Stream wake Signal failed and stops");
+                return;
+            }
+        }
     }
 }
 
@@ -636,7 +873,7 @@ mod tests {
         },
         *,
     };
-    use crate::test_help::stream_store::MemoryStore;
+    use crate::{test_help::stream_store::MemoryStore, worker::client::mocks::mock_worker_client};
     use parking_lot::Mutex;
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     use std::time::Duration;
@@ -660,6 +897,11 @@ mod tests {
             store.create_stream(&create, id).await.unwrap();
         }
         store
+    }
+
+    /// A mock Worker client with no expectations, for tests that never watch a Stream.
+    fn worker_client() -> Arc<dyn WorkerClient> {
+        Arc::new(mock_worker_client())
     }
 
     /// An append of one empty Record to Stream `id`, from a Workflow Producer.
@@ -703,7 +945,7 @@ mod tests {
             .with_settings(settings)
             .unwrap();
         let (local_tx, mut local_rx) = mpsc::unbounded_channel();
-        let manager = StreamManager::new(runtimes, local_tx);
+        let manager = StreamManager::new(runtimes, worker_client(), local_tx);
         let open = |id: &str, flush_id| {
             let stream = StreamRef {
                 id: id.to_string(),
@@ -961,7 +1203,7 @@ mod tests {
         let runtime = Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()));
         let runtimes = StreamRuntimes::new([(String::new(), runtime)]).unwrap();
         let (local_tx, mut local_rx) = mpsc::unbounded_channel();
-        let manager = StreamManager::new(runtimes, local_tx);
+        let manager = StreamManager::new(runtimes, worker_client(), local_tx);
         let call = ReadCall {
             seq: 1,
             read_id: 1,
@@ -993,7 +1235,7 @@ mod tests {
             .with_settings(settings)
             .unwrap();
         let (local_tx, mut local_rx) = mpsc::unbounded_channel();
-        let manager = StreamManager::new(runtimes, local_tx);
+        let manager = StreamManager::new(runtimes, worker_client(), local_tx);
         let call = ReadCall {
             seq: 1,
             read_id: 1,
@@ -1031,7 +1273,7 @@ mod tests {
         let runtime = Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()));
         let runtimes = StreamRuntimes::new([(String::new(), runtime)]).unwrap();
         let (local_tx, mut local_rx) = mpsc::unbounded_channel();
-        let manager = StreamManager::new(runtimes, local_tx);
+        let manager = StreamManager::new(runtimes, worker_client(), local_tx);
         let call = ReadCall {
             seq: 1,
             read_id: 1,
@@ -1249,5 +1491,217 @@ mod tests {
             ends.iter().chain(&reached).all(|count| *count > 0),
             "{ends:?} {reached:?}"
         );
+    }
+
+    /// A Stream on the empty-named Store.
+    fn on_store(id: &str) -> StreamRef {
+        StreamRef {
+            id: id.to_string(),
+            store: String::new(),
+        }
+    }
+
+    /// A watch of the given `(stream id, after offset)` parked reads, on the empty-named Store.
+    fn watch_request(reads: &[(&str, &[u8])]) -> WatchRequest {
+        WatchRequest {
+            workflow_id: "w".to_string(),
+            run_id: "r".to_string(),
+            request_id: "r/wake/3".to_string(),
+            reads: reads
+                .iter()
+                .map(|(id, offset)| (on_store(id), offset.to_vec()))
+                .collect(),
+        }
+    }
+
+    /// A manager over `store`, with `client` for the wake Signal and `watches` watch slots. The
+    /// watch tests don't read the local inputs, so the receiver is dropped.
+    fn watch_manager(
+        store: Arc<MemoryStore>,
+        client: impl WorkerClient + 'static,
+        watches: usize,
+    ) -> StreamManager {
+        let runtime = Arc::new(StreamRuntime::new(store, StoreLimits::default()));
+        let settings = StreamSettings::builder()
+            .retry_initial_interval(Duration::from_millis(100))
+            .retry_max_interval(Duration::from_millis(100))
+            .max_concurrent_watches(watches)
+            .build();
+        let runtimes = StreamRuntimes::new([(String::new(), runtime)])
+            .unwrap()
+            .with_settings(settings)
+            .unwrap();
+        let (local_tx, _) = mpsc::unbounded_channel();
+        StreamManager::new(runtimes, Arc::new(client), local_tx)
+    }
+
+    /// The channel that a test mock sends each wake Signal on, as `(run id, name, request id)`.
+    type Signals = mpsc::UnboundedReceiver<(String, String, String)>;
+
+    /// Awaits the next wake Signal, or fails after a bounded wait so a stuck test doesn't hang.
+    async fn woke(signals: &mut Signals) -> (String, String, String) {
+        tokio::time::timeout(Duration::from_secs(60), signals.recv())
+            .await
+            .expect("A wake Signal arrives")
+            .expect("The Signal channel stays open")
+    }
+
+    /// Appends one Record to Stream `id` with request id `id-seq`, and waits for it to land.
+    async fn append_record(manager: &StreamManager, store: &MemoryStore, id: &str, seq: u64) {
+        let before = store.records(id).len();
+        let appender = manager.open(id, &on_store(id));
+        appender.append(request(id), format!("{id}-{seq}")).unwrap();
+        appender.flush(seq, None);
+        store.wait_until(|s| s.records(id).len() > before).await;
+    }
+
+    // A Record on a parked read wakes the run with one Signal, named for the wake, and the request
+    // id of the parking.
+    #[tokio::test(start_paused = true)]
+    async fn a_record_wakes_the_run_with_the_parking_request_id() {
+        let store = store(&["a"]).await;
+        let (tx, mut signals) = mpsc::unbounded_channel();
+        let mut client = mock_worker_client();
+        client
+            .expect_signal_workflow_execution()
+            .times(1)
+            .returning(move |_wf, run, name, request_id| {
+                let _ = tx.send((run, name, request_id));
+                Ok(Default::default())
+            });
+        let manager = watch_manager(store.clone(), client, 100);
+        let _watch = manager.watch(watch_request(&[("a", &[])]));
+        append_record(&manager, &store, "a", 1).await;
+        let (run, name, request_id) = woke(&mut signals).await;
+        assert_eq!(run, "r");
+        assert_eq!(name, STREAM_WAKE_SIGNAL_NAME);
+        assert_eq!(request_id, "r/wake/3");
+    }
+
+    // More than one Record wakes the run the same one time, not once per Record.
+    #[tokio::test(start_paused = true)]
+    async fn the_run_wakes_once_however_many_records_arrive() {
+        let store = store(&["a"]).await;
+        let (tx, mut signals) = mpsc::unbounded_channel();
+        let mut client = mock_worker_client();
+        client
+            .expect_signal_workflow_execution()
+            .times(1)
+            .returning(move |_wf, run, name, request_id| {
+                let _ = tx.send((run, name, request_id));
+                Ok(Default::default())
+            });
+        let manager = watch_manager(store.clone(), client, 100);
+        let _watch = manager.watch(watch_request(&[("a", &[])]));
+        append_record(&manager, &store, "a", 1).await;
+        append_record(&manager, &store, "a", 2).await;
+        assert_eq!(woke(&mut signals).await.0, "r");
+    }
+
+    // A watch dropped before a Record sends no Signal.
+    #[tokio::test(start_paused = true)]
+    async fn a_watch_dropped_before_a_record_sends_no_signal() {
+        let store = store(&["a"]).await;
+        let mut client = mock_worker_client();
+        client.expect_signal_workflow_execution().times(0);
+        let manager = watch_manager(store.clone(), client, 100);
+        let watch = manager.watch(watch_request(&[("a", &[])]));
+        // Let the watcher start its waiting read, then stop it before any Record.
+        tokio::task::yield_now().await;
+        drop(watch);
+        tokio::task::yield_now().await;
+        append_record(&manager, &store, "a", 1).await;
+        tokio::task::yield_now().await;
+    }
+
+    // A read in an outage backs off and reads again, so a Record after it still wakes the run.
+    #[tokio::test(start_paused = true)]
+    async fn an_outage_then_a_record_wakes_the_run() {
+        let store = store(&["a"]).await;
+        store.fail_reads(AnyError::store_unavailable("down"), 1);
+        let (tx, mut signals) = mpsc::unbounded_channel();
+        let mut client = mock_worker_client();
+        client
+            .expect_signal_workflow_execution()
+            .times(1)
+            .returning(move |_wf, run, name, request_id| {
+                let _ = tx.send((run, name, request_id));
+                Ok(Default::default())
+            });
+        let manager = watch_manager(store.clone(), client, 100);
+        let _watch = manager.watch(watch_request(&[("a", &[])]));
+        append_record(&manager, &store, "a", 1).await;
+        let (run, name, request_id) = woke(&mut signals).await;
+        assert_eq!(run, "r");
+        assert_eq!(name, STREAM_WAKE_SIGNAL_NAME);
+        assert_eq!(request_id, "r/wake/3");
+    }
+
+    // With more parked reads than watch slots, a Record on any of them still wakes the run, and an
+    // append runs on its own request pool meanwhile.
+    #[tokio::test(start_paused = true)]
+    async fn a_record_over_the_watch_slots_still_wakes_the_run() {
+        let store = store(&["a", "b"]).await;
+        let (tx, mut signals) = mpsc::unbounded_channel();
+        let mut client = mock_worker_client();
+        client
+            .expect_signal_workflow_execution()
+            .times(1)
+            .returning(move |_wf, run, name, request_id| {
+                let _ = tx.send((run, name, request_id));
+                Ok(Default::default())
+            });
+        let manager = watch_manager(store.clone(), client, 1);
+        let _watch = manager.watch(watch_request(&[("a", &[]), ("b", &[])]));
+        append_record(&manager, &store, "b", 1).await;
+        assert_eq!(woke(&mut signals).await.0, "r");
+        assert_eq!(store.records("b").len(), 1);
+    }
+
+    // A retryable Signal error is sent again with the same request id, which the server dedupes.
+    #[tokio::test(start_paused = true)]
+    async fn a_retryable_signal_is_sent_again_with_the_same_request_id() {
+        let store = store(&["a"]).await;
+        let (tx, mut signals) = mpsc::unbounded_channel();
+        let calls = Arc::new(Mutex::new(0usize));
+        let mut client = mock_worker_client();
+        client
+            .expect_signal_workflow_execution()
+            .times(2)
+            .returning(move |_wf, run, name, request_id| {
+                let mut calls = calls.lock();
+                let first = *calls == 0;
+                *calls += 1;
+                let _ = tx.send((run, name, request_id));
+                if first {
+                    Err(tonic::Status::unavailable("down"))
+                } else {
+                    Ok(Default::default())
+                }
+            });
+        let manager = watch_manager(store.clone(), client, 100);
+        let _watch = manager.watch(watch_request(&[("a", &[])]));
+        append_record(&manager, &store, "a", 1).await;
+        assert_eq!(woke(&mut signals).await.2, "r/wake/3");
+        assert_eq!(woke(&mut signals).await.2, "r/wake/3");
+    }
+
+    // A closed run returns `NotFound`, which stops the wake Signal after one call.
+    #[tokio::test(start_paused = true)]
+    async fn a_closed_run_stops_the_wake_signal() {
+        let store = store(&["a"]).await;
+        let (tx, mut signals) = mpsc::unbounded_channel();
+        let mut client = mock_worker_client();
+        client
+            .expect_signal_workflow_execution()
+            .times(1)
+            .returning(move |_wf, run, name, request_id| {
+                let _ = tx.send((run, name, request_id));
+                Err(tonic::Status::not_found("gone"))
+            });
+        let manager = watch_manager(store.clone(), client, 100);
+        let _watch = manager.watch(watch_request(&[("a", &[])]));
+        append_record(&manager, &store, "a", 1).await;
+        assert_eq!(woke(&mut signals).await.0, "r");
     }
 }

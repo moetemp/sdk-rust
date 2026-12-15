@@ -792,6 +792,17 @@ impl WorkflowStreamState {
         self.stop_read_ahead_calls();
     }
 
+    /// The reads that a completion parks: each one waits for a Record with no Store call running.
+    /// A read with no wait never parks, since only the Store can say that the Stream has no Record.
+    /// Each entry is a Stream and the offset its read waits past, for the watcher to poll.
+    pub(crate) fn parked_reads(&self) -> Vec<(StreamRef, Vec<u8>)> {
+        self.reads
+            .values()
+            .filter(|read| matches!(read.state, ReadState::Waiting) && !read.wait.is_zero())
+            .map(|read| (read.stream.clone(), read.request.after_offset.clone()))
+            .collect()
+    }
+
     /// Starts each read that waited for replay, and each read that waits when a Workflow Task
     /// opens, in `seq` order. A read that a check left waiting starts only in the next Workflow
     /// Task. The first read with no runtime for its Store fails the Workflow Task, so it is the

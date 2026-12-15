@@ -197,6 +197,7 @@ impl Workflows {
         let (records_tx, records_rx) = unbounded_channel();
         let streams = Arc::new(StreamManager::new(
             basics.worker_config.stream_runtimes.clone(),
+            client.clone(),
             local_tx.clone(),
         ));
         let shutdown_tok = basics.shutdown_token.clone();

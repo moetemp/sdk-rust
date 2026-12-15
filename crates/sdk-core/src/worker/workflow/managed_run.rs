@@ -194,6 +194,9 @@ impl ManagedRun {
         if self.wft.is_some() {
             dbg_panic!("Trying to send a new WFT for a run which already has one!");
         }
+        // A real Workflow Task opens, so the watch of the run's parked reads stops. Its reads
+        // restart with this task.
+        self.run_streams.stop_watch();
         let start_time = Instant::now();
 
         let work = pwft.work;
@@ -1427,6 +1430,21 @@ impl ManagedRun {
             // An unanswered flush keeps its queue open after a completion. Each other queue ends,
             // so the next append to its Stream reaches the Store also after an outage refusal.
             self.run_streams.close_answered(self.wfm.machines.streams());
+            // While the run waits in the cache, watch its parked reads for a Record and wake it
+            // with a Signal before its read timer. A forced task gets a new Workflow Task anyway,
+            // and a cache of size 0 evicts the run after this task, so neither starts a watch.
+            if !force_new_wft && self.config.max_cached_workflows > 0 {
+                let parked = self.wfm.machines.streams().parked_reads();
+                if !parked.is_empty() {
+                    let started_event_id = self
+                        .wft
+                        .as_ref()
+                        .map(|t| t.info.started_event_id)
+                        .unwrap_or_default();
+                    self.run_streams
+                        .watch(workflow_id.clone(), started_event_id, parked);
+                }
+            }
             self.wfm.hold_local_resolutions_until_next_wft();
             let mut commands = committed.commands;
             // The server already has the replayed task that lang's queued commands came from,
