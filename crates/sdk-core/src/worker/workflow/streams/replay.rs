@@ -519,7 +519,11 @@ impl Deadline {
             .await
             .ok()
             .and_then(|start| start.clone());
-        let (from, bound, error) = start.expect("The deadline holds its sender");
+        let Some((from, bound, error)) = start else {
+            // The sender is gone only as the replay tears down, so let this read lose the race with
+            // a plain error instead of panicking a Worker thread.
+            return "the replay's deadline ended".to_string();
+        };
         // A zero sleep waits for the next timer tick, so a deadline that has passed must return
         // immediately, or a try that fails immediately would win every time.
         let left = bound.saturating_sub(from.elapsed());
