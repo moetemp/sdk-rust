@@ -2273,6 +2273,13 @@ pub(crate) struct WFTResponsePreview<'a> {
     pub(crate) needs_replacement_task: bool,
 }
 
+/// Whether a completion asks the server for a new Workflow Task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NextTask {
+    Forced,
+    Unforced,
+}
+
 pub(crate) struct CommittedWFTResponse {
     pub(crate) commands: Vec<ProtoCommand>,
     pub(crate) messages: Vec<ProtocolMessage>,
@@ -2299,7 +2306,7 @@ impl WFTResponsePreview<'_> {
             })
     }
 
-    pub(crate) fn commit(self) -> CommittedWFTResponse {
+    pub(crate) fn commit(self, next_task: NextTask) -> CommittedWFTResponse {
         // `prepare_commands` runs after every activation, even when the task stays open. Only a
         // completion that will be sent to the server needs these markers.
         let counts_earlier_tasks = self.me.activation_order.counts_earlier_tasks();
@@ -2312,6 +2319,29 @@ impl WFTResponsePreview<'_> {
                 stream_marker(StreamMarker::Flush(data)),
                 Default::default(),
             );
+            self.me
+                .machine_mut(marker.machine)
+                .handle_command(marker.command.command_type())
+                .expect("A new Stream marker machine takes its command");
+            self.me.commands.push_back(marker.prepared());
+        }
+        // With no event, a chunked replay merges this Workflow Task into the next, and the next
+        // one would replay with the time of this one. A read rarely forces a Workflow Task, so an
+        // unforced completion records no marker, or a parked read would add one to each.
+        let has_event = self.me.has_reportable_commands() || !self.me.message_outbox.is_empty();
+        if next_task == NextTask::Forced
+            && self.me.can_execute_local_work()
+            && !self.me.last_history_from_server.chunking_disabled
+            && self.me.streams.waits_for_reads()
+            && !has_event
+        {
+            let marker = StreamMarker::Read(ReadMarker {
+                reads: vec![],
+                counts_earlier_tasks,
+            });
+            let marker = self
+                .me
+                .add_new_command_machine(stream_marker(marker), Default::default());
             self.me
                 .machine_mut(marker.machine)
                 .handle_command(marker.command.command_type())

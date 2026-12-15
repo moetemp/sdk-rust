@@ -14,7 +14,7 @@ use crate::{
             WFCommandVariant, WFMachinesError, WFT_HEARTBEAT_TIMEOUT_FRACTION, WFTReportStatus,
             WftFailureKind, WorkflowTaskInfo,
             history_update::HistoryPaginator,
-            machines::WorkflowMachines,
+            machines::{NextTask, WorkflowMachines},
             streams::{ReadLimit, RunStreams, StreamManager},
         },
     },
@@ -1385,7 +1385,12 @@ impl ManagedRun {
                     .as_ref()
                     .is_some_and(|t| t.info.previous_started_event_id == 0)
                 && preview.only_rejects_updates();
-            let committed = preview.commit();
+            let next_task = if force_new_wft {
+                NextTask::Forced
+            } else {
+                NextTask::Unforced
+            };
+            let committed = preview.commit(next_task);
             if !force_new_wft {
                 self.wfm.machines.streams_mut().stop_idle_reads();
                 self.dispatch_store_requests();

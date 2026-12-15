@@ -2948,3 +2948,156 @@ async fn an_empty_page_ends_the_hold_of_a_read_loop(#[case] wait: Duration) {
         .collect();
     assert_eq!(waits[..2], [!wait.is_zero(), false]);
 }
+
+/// Whether History marks the run with chunking off, as the first completion does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Chunking {
+    On,
+    Off,
+}
+
+// A read in a Store outage fails no Workflow Task. Its Workflow Task has no work for the server,
+// so it completes at its heartbeat and forces the next one, and the read goes on until the Store
+// answers. With chunking on, each such completion records an empty read marker, so a chunked
+// replay doesn't merge it into the next Workflow Task.
+#[rstest::rstest]
+#[case::chunking_on(Chunking::On)]
+#[case::chunking_off(Chunking::Off)]
+#[tokio::test]
+async fn a_read_in_an_outage_goes_on_across_heartbeats_until_the_store_answers(
+    #[case] chunking: Chunking,
+) {
+    let store = store(&["s"]).await;
+    fill(&store, "s", 1).await;
+    let down = || AnyError::store_unavailable("The Store is down");
+    store.fail_reads(down(), usize::MAX);
+    let mut opts = StartOpts::new(&store);
+    opts.chunking_off = chunking == Chunking::Off;
+    opts.configure = |wc| {
+        let settings = StreamSettings {
+            retry_initial_interval: Duration::from_millis(20),
+            retry_max_interval: Duration::from_millis(20),
+            ..Default::default()
+        };
+        wc.stream_runtimes = wc.stream_runtimes.clone().with_settings(settings).unwrap();
+    };
+    // The read starts in Workflow Task 2, once History says whether chunking is off.
+    let (recovers, mut heartbeats) = (store.clone(), 0);
+    opts.eager = Some(Box::new(move |completion, t| {
+        if command_types(completion).contains(&CommandType::CompleteWorkflowExecution) {
+            return None;
+        }
+        if completion.force_create_new_workflow_task {
+            heartbeats += 1;
+            if heartbeats == 2 {
+                recovers.fail_reads(down(), 0);
+            }
+        } else {
+            t.add_we_signaled("go", vec![]);
+        }
+        Some(next_task(t))
+    }));
+    let run = start(history(Duration::from_millis(200)), opts);
+    let jobs = run
+        .drive(|activation| match &activation.jobs[0].variant {
+            Some(Job::InitializeWorkflow(_)) => vec![],
+            Some(Job::SignalWorkflow(_)) => vec![read(1, "s", &[], Duration::ZERO)],
+            _ => vec![complete()],
+        })
+        .await;
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    let [_, _, page] = &jobs[..] else {
+        panic!("{jobs:?}");
+    };
+    let [Job::ResolveStreamRead(result)] = &page[..] else {
+        panic!("{jobs:?}");
+    };
+    let Some(resolve_stream_read::Status::Page(page)) = &result.status else {
+        panic!("{result:?}");
+    };
+    assert_eq!(page.records, store.records("s"));
+    let sent = run.sent();
+    let [_, first, second, last] = &sent[..] else {
+        panic!("{sent:?}");
+    };
+    let at_heartbeat = match chunking {
+        Chunking::On => vec![CommandType::RecordMarker],
+        Chunking::Off => vec![],
+    };
+    for completion in [first, second] {
+        assert!(completion.force_create_new_workflow_task);
+        assert_eq!(command_types(completion), at_heartbeat);
+        let markers = read_markers(completion);
+        assert!(markers.iter().all(|marker| marker.reads.is_empty()));
+    }
+    let types = [
+        CommandType::RecordMarker,
+        CommandType::CompleteWorkflowExecution,
+    ];
+    assert_eq!(command_types(last), types);
+    let [(1, _, 1)] = entries(&read_markers(last)[0])[..] else {
+        panic!("{last:?}");
+    };
+}
+
+// After `outage_deadline`, a read in an outage fails with a retryable `StoreUnavailable`, in the
+// form of a flush failure. Workflow code receives it, and the read marker records it.
+#[tokio::test]
+async fn a_read_in_an_outage_fails_at_the_outage_deadline() {
+    let store = store(&["s"]).await;
+    store.fail_reads(AnyError::store_unavailable("The Store is down"), usize::MAX);
+    let mut opts = StartOpts::new(&store);
+    opts.configure = |wc| {
+        let settings = StreamSettings {
+            retry_initial_interval: Duration::from_millis(20),
+            retry_max_interval: Duration::from_millis(20),
+            outage_deadline: Duration::from_millis(250),
+            ..Default::default()
+        };
+        wc.stream_runtimes = wc.stream_runtimes.clone().with_settings(settings).unwrap();
+    };
+    let run = start(history(Duration::from_millis(200)), opts);
+    let jobs = run
+        .drive(|activation| match &activation.jobs[0].variant {
+            Some(Job::InitializeWorkflow(_)) => vec![read(1, "s", &[], Duration::ZERO)],
+            _ => vec![complete()],
+        })
+        .await;
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    let [Job::ResolveStreamRead(result)] = &jobs.last().unwrap()[..] else {
+        panic!("{jobs:?}");
+    };
+    let Some(resolve_stream_read::Status::Failed(failure)) = &result.status else {
+        panic!("{result:?}");
+    };
+    let Some(FailureInfo::ApplicationFailureInfo(info)) = &failure.failure_info else {
+        panic!("{failure:?}");
+    };
+    let received = (
+        info.r#type.as_str(),
+        info.non_retryable,
+        failure.message.as_str(),
+    );
+    assert_eq!(
+        received,
+        ("stream_store_unavailable", false, "The Store is down")
+    );
+    let sent = run.sent();
+    let (last, heartbeats) = sent.split_last().unwrap();
+    assert!(!heartbeats.is_empty());
+    assert!(
+        heartbeats
+            .iter()
+            .all(|hb| hb.force_create_new_workflow_task)
+    );
+    let [marker] = &read_markers(last)[..] else {
+        panic!("{last:?}");
+    };
+    let [entry] = &marker.reads[..] else {
+        panic!("{marker:?}");
+    };
+    let Some(stream_read_result::Result::Failure(recorded)) = &entry.result else {
+        panic!("{entry:?}");
+    };
+    assert_eq!(recorded.message, "The Store is down");
+}

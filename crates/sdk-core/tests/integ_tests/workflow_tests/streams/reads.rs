@@ -26,7 +26,7 @@ use temporalio_streams::{
 };
 
 /// Appends `count` Records to Stream `id` as a client.
-async fn fill(store: &MemoryStore, id: &str, count: usize) {
+pub(super) async fn fill(store: &MemoryStore, id: &str, count: usize) {
     let producer = Producer {
         kind: Some(Kind::Client(ClientProducer {
             namespace: "default".to_string(),
@@ -47,7 +47,7 @@ async fn fill(store: &MemoryStore, id: &str, count: usize) {
 }
 
 /// Returns the read of Stream `id` from its start that waits up to `wait` for a Record.
-fn read_of(seq: u32, id: &str, wait: Duration) -> Command {
+pub(super) fn read_of(seq: u32, id: &str, wait: Duration) -> Command {
     ReadStream {
         seq,
         stream: Some(StreamRef {

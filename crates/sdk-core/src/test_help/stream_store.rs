@@ -65,6 +65,8 @@ struct State {
     /// Each read received.
     reads: Vec<ReadRecordsRequest>,
     read_failures: Option<(AnyError, usize)>,
+    /// The number of read calls that panic next.
+    read_panics: usize,
 }
 
 /// In-memory Store that detects resends and fences. On each Stream, it remembers every batch of the
@@ -127,6 +129,11 @@ impl MemoryStore {
     /// Fails the next `times` read calls with `error`.
     pub fn fail_reads(&self, error: AnyError, times: usize) {
         self.state.lock().read_failures = Some((error, times));
+    }
+
+    /// Panics in the next `times` read calls.
+    pub fn panic_reads(&self, times: usize) {
+        self.state.lock().read_panics = times;
     }
 
     /// Each append received with its request id, oldest first.
@@ -361,6 +368,13 @@ impl StreamStore for MemoryStore {
             while self.state.lock().held_streams.contains(&request.stream_id) {
                 let _ = released.changed().await;
             }
+            let panics = {
+                let mut state = self.state.lock();
+                let panics = state.read_panics > 0;
+                state.read_panics = state.read_panics.saturating_sub(1);
+                panics
+            };
+            assert!(!panics, "The Store panics on a read");
             if let Some((error, times)) = &mut self.state.lock().read_failures
                 && *times > 0
             {

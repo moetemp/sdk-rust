@@ -21,6 +21,10 @@
 //!   starts again when the next Workflow Task opens.
 //! * After the heartbeat of a Workflow Task, no read starts and no result is delivered until the
 //!   next Workflow Task, so a read doesn't delay the completion at the heartbeat.
+//! * A read whose Store call is in an outage goes on across Workflow Tasks, as an unanswered flush
+//!   does, and the read time doesn't end it. It holds a Workflow Task with no work for the server
+//!   until its heartbeat, and each completion asks for a new Workflow Task. After the outage
+//!   deadline the read fails with `StoreUnavailable`, and the marker records the failure.
 //! * After an empty page, the next read from the same Stream and offset in the Workflow Task runs
 //!   as a check, and so does a read that starts after the read time. If the check finds nothing,
 //!   the read waits for the next Workflow Task. So a loop that reads again after each empty page
@@ -134,6 +138,10 @@ enum ReadState {
     Running(u64),
     /// The check with this read id runs. The completion of the Workflow Task waits for it.
     Checking(u64),
+    /// The Store call with this read id is in an outage. It goes on across Workflow Tasks until
+    /// the Store answers or the outage deadline passes, and each completion asks for a new
+    /// Workflow Task.
+    Outage(u64),
     /// The Store answered. The entry of the marker waits for its activation, with the Records.
     Answered(ReadEntry, Vec<StreamRecord>),
 }
@@ -295,13 +303,18 @@ impl WorkflowStreamState {
             return;
         };
         match read.state {
-            ReadState::Running(call) | ReadState::Checking(call) if call == read_id => {}
+            ReadState::Running(call) | ReadState::Checking(call) | ReadState::Outage(call)
+                if call == read_id => {}
             _ => return,
         }
         let answer = match outcome {
             ReadOutcome::Answered(answer) => answer,
             ReadOutcome::FoundNothing => {
                 read.state = ReadState::Waiting;
+                return;
+            }
+            ReadOutcome::Outage => {
+                read.state = ReadState::Outage(read_id);
                 return;
             }
         };
@@ -324,13 +337,18 @@ impl WorkflowStreamState {
             .count()
     }
 
-    /// The number of reads with a running Store call that isn't a check. They hold the Workflow
-    /// Task open while it has no work for the server.
+    /// The number of reads with a running Store call that isn't a check, also in an outage. They
+    /// hold the Workflow Task open while it has no work for the server.
     pub(crate) fn running_reads(&self) -> usize {
         let reads = self.reads.values();
         reads
-            .filter(|read| matches!(read.state, ReadState::Running(_)))
+            .filter(|read| matches!(read.state, ReadState::Running(_) | ReadState::Outage(_)))
             .count()
+    }
+
+    /// Whether Workflow code waits for the result of a read.
+    pub(crate) fn waits_for_reads(&self) -> bool {
+        !self.reads.is_empty()
     }
 
     /// The number of running checks, which hold the Workflow Task open.
@@ -341,13 +359,14 @@ impl WorkflowStreamState {
             .count()
     }
 
-    /// Whether a read needs the next Workflow Task, because its result waits for it, or because
-    /// the limits or the heartbeat of this Workflow Task hold its start back.
+    /// Whether a read needs the next Workflow Task, because its result waits for it, because its
+    /// Store call is in an outage, or because the limits or the heartbeat of this Workflow Task
+    /// hold its start back.
     pub(super) fn reads_need_next_task(&self) -> bool {
         let held_back = self.task_reads.results >= MAX_TASK_READ_RESULTS
             || self.read_task == ReadTask::Completing;
         self.reads.values().any(|read| match read.state {
-            ReadState::Answered(..) => true,
+            ReadState::Answered(..) | ReadState::Outage(_) => true,
             ReadState::Waiting => held_back,
             ReadState::WaitsForReplay | ReadState::Running(_) | ReadState::Checking(_) => false,
         })
@@ -458,7 +477,8 @@ impl WorkflowStreamState {
 
     /// Stops the Store call of each read with no result, at a completion that asks for no new
     /// Workflow Task. The read starts again when the next Workflow Task opens, so a Stream with no
-    /// new Records costs no Workflow Task.
+    /// new Records costs no Workflow Task. A read in an outage goes on, since it forces a new
+    /// Workflow Task.
     pub(crate) fn stop_idle_reads(&mut self) {
         for read in self.reads.values_mut() {
             if let ReadState::Running(read_id) | ReadState::Checking(read_id) = read.state {
@@ -504,7 +524,10 @@ impl WorkflowStreamState {
     /// Drops each read whose result Workflow code hasn't received, and stops its Store call.
     pub(super) fn drop_reads(&mut self) {
         for read in mem::take(&mut self.reads).into_values() {
-            if let ReadState::Running(read_id) | ReadState::Checking(read_id) = read.state {
+            if let ReadState::Running(read_id)
+            | ReadState::Checking(read_id)
+            | ReadState::Outage(read_id) = read.state
+            {
                 self.items.push(StreamItem::StopRead(read_id));
             }
         }
@@ -855,6 +878,41 @@ mod tests {
         state.read(command(4, "t"), false).unwrap();
         let expected = [(3, ReadMode::Check), (4, ReadMode::Page(Duration::ZERO))];
         assert_eq!(modes(&mut state), expected);
+    }
+
+    // A Store outage fails no Workflow Task. The read stays in flight across Workflow Tasks, no
+    // check or completion stops it, and each completion asks for a new Workflow Task. Workflow code
+    // receives the answer that ends the outage.
+    #[test]
+    fn a_read_in_an_outage_fails_no_task_and_goes_on_across_tasks() {
+        let mut state = state();
+        state.read(command(1, "s"), false).unwrap();
+        let [(1, running)] = calls(&mut state)[..] else {
+            panic!("Read 1 starts");
+        };
+        state.read_answered(1, running, ReadOutcome::Outage, 0);
+        assert_eq!(state.running_reads(), 1);
+        assert!(state.needs_next_task());
+        state.check_running_reads();
+        assert_eq!(calls(&mut state), []);
+        state.heartbeat_due();
+        state.read_task_completed();
+        state.start_unrecorded_operations().unwrap();
+        assert_eq!(calls(&mut state), []);
+        let failure = ReadAnswer {
+            result: ReadResult::Failure(StreamFailure {
+                reason: "STREAM_ERROR_REASON_STORE_UNAVAILABLE".to_string(),
+                message: "Down".to_string(),
+            }),
+            records: vec![],
+        };
+        state.read_answered(1, running, ReadOutcome::Answered(failure), 0);
+        let delivered = state.take_read_results(0);
+        let [(entry, _)] = &delivered[..] else {
+            panic!("The read delivers its failure");
+        };
+        assert!(matches!(entry.result, ReadResult::Failure(_)), "{entry:?}");
+        assert!(!state.needs_next_task());
     }
 
     // The read time counts from when the run sets the limit, once its replay is over, and not from

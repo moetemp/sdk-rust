@@ -159,7 +159,8 @@ impl StreamRuntimes {
     /// timeout by default, and it always ends before the heartbeat of the Workflow Task. A read
     /// that still waits for a Record when it ends receives a page with no Records and `wait_cut`
     /// set. The read time is a Worker setting, not a Store setting, because it bounds all the reads
-    /// of a Workflow Task, whatever their Store.
+    /// of a Workflow Task, whatever their Store. It doesn't bound a read in a Store outage, which
+    /// holds a Workflow Task with no work for the server until its heartbeat.
     ///
     /// # Errors
     ///
@@ -228,7 +229,9 @@ impl StreamRuntimes {
 /// first.
 ///
 /// Each try of a read waits for `try_deadline` plus the wait that it asks the Store for. A read
-/// holds a request slot while the Store holds its request, also during its wait.
+/// holds a request slot while the Store holds its request, also during its wait. A read whose try
+/// returns `StoreUnavailable` or doesn't answer in time retries as an append does, across Workflow
+/// Tasks and past the read time, for at most `outage_deadline`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, bon::Builder)]
 #[non_exhaustive]
 pub struct StreamSettings {
@@ -248,7 +251,8 @@ pub struct StreamSettings {
     /// append with `StoreUnavailable`, and the consumer then refuses the rest of the queue at once.
     /// The queue lasts until a completion leaves none of its flushes unanswered, so Workflow code
     /// that appends to the Stream again before that receives the same refusal. Zero refuses an
-    /// append at its first failed try.
+    /// append at its first failed try. A read in an outage fails with `StoreUnavailable` after the
+    /// same time, and Workflow code can read again.
     #[builder(default = Duration::from_secs(60))]
     pub outage_deadline: Duration,
     /// The most requests that the Worker has in flight to one Store at once, 100 by default. A try

@@ -18,12 +18,16 @@
 //! for a Record for at most [`READ_WAIT_SHARE`] of the time left, so a Store that answers at the
 //! end of the wait still answers in time. And the call ends when the read time does. A read that
 //! waits for a Record then receives a page with no Records and `wait_cut` set. A read with no wait
-//! makes one more Store call with a short deadline, because only the Store can say that the
-//! Stream has no Record after the offset.
+//! goes on as a check, because only the Store can say that the Stream has no Record after the
+//! offset.
+//!
+//! A try of a read is in an outage when the Store returns `StoreUnavailable`, panics, or doesn't
+//! answer within `try_deadline` plus the wait that the try asks for. From its first such try, a
+//! read retries as an append does, the read time no longer bounds it, and it ends only with an
+//! answer of the Store or, after `outage_deadline`, with the failure of its last try.
 
 use super::{
     StreamRuntimes, StreamSettings, is_outage,
-    marker::ReadResult,
     read::{ReadAnswer, record_bytes},
     reads::MAX_TASK_RECORD_BYTES,
     recorded,
@@ -33,8 +37,8 @@ use crate::worker::workflow::{
     workflow_stream::{LocalInput, LocalInputs},
 };
 use backon::{BackoffBuilder, ExponentialBuilder};
-use futures_util::StreamExt;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use futures_util::{FutureExt, StreamExt};
+use std::{collections::HashMap, panic::AssertUnwindSafe, sync::Arc, time::Duration};
 use temporalio_client::jittered;
 use temporalio_streams::{
     AnyReason, AppendConsumer, AppendError, AppendItem, AppendQueue, Flushed, PendingFlush,
@@ -89,6 +93,8 @@ pub(crate) enum ReadOutcome {
     Answered(ReadAnswer),
     /// A check found no Record, so the read waits for the next Workflow Task.
     FoundNothing,
+    /// A try of the read is in an outage. The call goes on across Workflow Tasks.
+    Outage,
 }
 
 /// The Store call of a read.
@@ -225,36 +231,33 @@ impl StreamManager {
         let ReadCall {
             seq,
             read_id,
-            mut request,
+            request,
             mode,
             ..
         } = call;
-        let page = match mode {
-            ReadMode::Page(wait) => Some((wait, read_time())).filter(|(_, time)| !time.is_zero()),
-            ReadMode::Check => None,
+        let mode = match mode {
+            ReadMode::Page(wait) => Bound::Page {
+                wait,
+                read_time: read_time(),
+            },
+            ReadMode::Check => Bound::Check,
         };
         AbortOnDropHandle::new(self.handle.spawn(async move {
-            let outcome = match page {
-                Some((wait, read_time)) => {
-                    let answer = read_page(&runtime, request, wait, read_time, settings, &slots);
-                    ReadOutcome::Answered(answer.await)
-                }
-                None => match read_once(&runtime, &mut request, &slots).await {
-                    Ok(page) if page.records.is_empty() => ReadOutcome::FoundNothing,
-                    // A Store that is down or slow has nothing for the check either.
-                    Err(error) if is_outage(&error) => ReadOutcome::FoundNothing,
-                    answer => ReadOutcome::Answered(answer_of(answer)),
-                },
+            let send = |outcome| {
+                let input = LocalInputs::LocalResolution(LocalResolutionMsg {
+                    run_id: run_id.clone(),
+                    res: LocalResolution::Stream(StreamResolution::Read {
+                        seq,
+                        read_id,
+                        outcome,
+                    }),
+                });
+                let span = span.clone();
+                let _ = local_tx.send(LocalInput { input, span });
             };
-            let input = LocalInputs::LocalResolution(LocalResolutionMsg {
-                run_id,
-                res: LocalResolution::Stream(StreamResolution::Read {
-                    seq,
-                    read_id,
-                    outcome,
-                }),
-            });
-            let _ = local_tx.send(LocalInput { input, span });
+            let outage = || send(ReadOutcome::Outage);
+            let outcome = read_call(&runtime, request, mode, settings, &slots, outage).await;
+            send(outcome);
         }))
     }
 }
@@ -388,21 +391,63 @@ async fn tries(
     }
 }
 
-/// Reads one page for a live read, within `read_time` (see the module docs). A read with a wait
-/// asks the Store again, no sooner than [`MIN_ASK_AGAIN`] after the last call, until a Record
-/// arrives or the wait is over, since a Store may answer before the wait that it was asked for.
-async fn read_page(
+/// What bounds the Store call of a read before an outage.
+#[derive(Clone, Copy, Debug)]
+enum Bound {
+    /// A read that waits up to `wait` for a Record, within `read_time`. A read time that is over
+    /// makes the read a check.
+    Page { wait: Duration, read_time: Duration },
+    /// A check, one try with no wait and the deadline [`READ_CHECK_DEADLINE`].
+    Check,
+}
+
+/// What a step of a read call leads to.
+enum Step {
+    Done(ReadOutcome),
+    Again,
+}
+
+/// Runs the Store call of a live read (see the module docs), and calls `outage` when its first try
+/// in an outage fails. A read with a wait asks the Store again, no sooner than [`MIN_ASK_AGAIN`]
+/// after the last call, until a Record arrives or the wait is over, since a Store may answer
+/// before the wait that it was asked for.
+async fn read_call(
     runtime: &StreamRuntime,
     mut request: ReadRecordsRequest,
-    asked: Duration,
-    read_time: Duration,
+    mode: Bound,
     settings: StreamSettings,
     slots: &Semaphore,
-) -> ReadAnswer {
-    let wait = asked.min(read_time.mul_f64(READ_WAIT_SHARE));
-    let wait_until = Instant::now() + wait;
-    let tries = async {
-        loop {
+    mut outage: impl FnMut(),
+) -> ReadOutcome {
+    let mut mode = match mode {
+        Bound::Page { read_time, .. } if read_time.is_zero() => Bound::Check,
+        mode => mode,
+    };
+    let start = Instant::now();
+    let (wait, limit) = match mode {
+        Bound::Page { wait, read_time } => {
+            (wait.min(read_time.mul_f64(READ_WAIT_SHARE)), read_time)
+        }
+        Bound::Check => (Duration::ZERO, READ_CHECK_DEADLINE),
+    };
+    let cut = matches!(mode, Bound::Page { wait: asked, .. } if wait < asked);
+    let wait_until = start + wait;
+    // Until the first try in an outage, the read time or the deadline of the check bounds the
+    // call.
+    let mut end = Some(start + limit);
+    let mut outage_start: Option<Instant> = None;
+    let mut retries = ExponentialBuilder::new()
+        .with_min_delay(settings.retry_initial_interval)
+        .with_factor(2.0)
+        .with_max_delay(settings.retry_max_interval)
+        .without_max_times()
+        .build();
+    let mut ask_at = None;
+    loop {
+        let step = async {
+            if let Some(at) = ask_at.take() {
+                tokio::time::sleep_until(at).await;
+            }
             // A read holds its slot while the Store holds its request, so also during its wait.
             // The slot comes first, so the Store isn't asked to wait longer than the read has
             // left.
@@ -415,51 +460,82 @@ async fn read_page(
                 .then(|| proto_wait.expect("The read time fits in a proto `Duration`"));
             // The Store can take the whole wait to answer, so the deadline of the try includes it.
             let deadline = settings.try_deadline.saturating_add(left);
-            let answer = tokio::time::timeout(deadline, runtime.read_records(&request)).await;
+            let read = AssertUnwindSafe(runtime.read_records(&request)).catch_unwind();
+            let answer = tokio::time::timeout(deadline, read).await;
             drop(slot);
-            let page = match answer {
-                Ok(Ok(page)) => page,
-                Ok(Err(error)) => return Err(error),
-                Err(_) => return Err(no_answer(deadline)),
+            let error = match answer {
+                Ok(Ok(Ok(page))) => {
+                    let wait_over = Instant::now() >= wait_until;
+                    if page.records.is_empty() && wait_over {
+                        if matches!(mode, Bound::Check) && outage_start.is_none() {
+                            return Step::Done(ReadOutcome::FoundNothing);
+                        }
+                        let answer = if cut {
+                            ReadAnswer::cut()
+                        } else {
+                            answer_of(Ok(page))
+                        };
+                        return Step::Done(ReadOutcome::Answered(answer));
+                    }
+                    if !page.records.is_empty() {
+                        return Step::Done(ReadOutcome::Answered(answer_of(Ok(page))));
+                    }
+                    let next = sent + MIN_ASK_AGAIN;
+                    if next < wait_until {
+                        ask_at = Some(next);
+                        return Step::Again;
+                    }
+                    tokio::time::sleep_until(wait_until).await;
+                    let answer = if cut {
+                        ReadAnswer::cut()
+                    } else {
+                        answer_of(Ok(page))
+                    };
+                    return Step::Done(ReadOutcome::Answered(answer));
+                }
+                Ok(Ok(Err(error))) if !is_outage(&error) => {
+                    return Step::Done(ReadOutcome::Answered(answer_of(Err(error))));
+                }
+                Ok(Ok(Err(error))) => error,
+                Ok(Err(_)) => StreamError::store_unavailable("The Store panicked on a read"),
+                Err(_) => no_answer(deadline),
             };
-            if !page.records.is_empty() || Instant::now() >= wait_until {
-                return Ok(page);
+            let first = outage_start.is_none();
+            let since = *outage_start.get_or_insert_with(Instant::now);
+            if since.elapsed() >= settings.outage_deadline {
+                return Step::Done(ReadOutcome::Answered(answer_of(Err(error))));
             }
-            let next = sent + MIN_ASK_AGAIN;
-            if next >= wait_until {
-                tokio::time::sleep_until(wait_until).await;
-                return Ok(page);
+            if first {
+                outage();
             }
-            tokio::time::sleep_until(next).await;
+            // Jitter keeps many reads from retrying in lockstep.
+            let retry = jittered(retries.next().unwrap_or_default(), RETRY_RANDOMIZATION);
+            ask_at = Some(Instant::now() + retry);
+            Step::Again
+        };
+        let step = match end {
+            Some(end) => tokio::time::timeout_at(end, step).await.ok(),
+            None => Some(step.await),
+        };
+        if outage_start.is_some() {
+            end = None;
         }
-    };
-    match tokio::time::timeout(read_time, tries).await {
-        Ok(page) => {
-            let answer = answer_of(page);
-            // The read time cut the wait that the read asked for.
-            if wait < asked && answer.result == ReadResult::Empty {
-                ReadAnswer::cut()
-            } else {
-                answer
+        match (step, mode) {
+            (Some(Step::Done(outcome)), _) => return outcome,
+            (Some(Step::Again), _) => {}
+            (None, Bound::Page { wait, .. }) if !wait.is_zero() => {
+                return ReadOutcome::Answered(ReadAnswer::cut());
             }
+            // Only the Store can say that the Stream has no Record, so a read with no wait goes on
+            // as a check.
+            (None, Bound::Page { .. }) => {
+                mode = Bound::Check;
+                end = Some(Instant::now() + READ_CHECK_DEADLINE);
+                ask_at = None;
+            }
+            (None, Bound::Check) => return ReadOutcome::FoundNothing,
         }
-        Err(_) if asked.is_zero() => answer_of(read_once(runtime, &mut request, slots).await),
-        Err(_) => ReadAnswer::cut(),
     }
-}
-
-/// Makes one Store call with no wait and the deadline [`READ_CHECK_DEADLINE`].
-async fn read_once(
-    runtime: &StreamRuntime,
-    request: &mut ReadRecordsRequest,
-    slots: &Semaphore,
-) -> Result<ReadRecordsResponse, ReadError> {
-    request.wait = None;
-    let slot = slots.acquire().await;
-    let _slot = slot.expect("Nothing closes the request slots of a Store");
-    let read = runtime.read_records(request);
-    let answer = tokio::time::timeout(READ_CHECK_DEADLINE, read).await;
-    answer.unwrap_or_else(|_| Err(no_answer(READ_CHECK_DEADLINE)))
 }
 
 /// Converts the answer of a Store call to the answer of a read.
@@ -486,7 +562,10 @@ fn no_answer(time: Duration) -> ReadError {
 #[cfg(test)]
 mod tests {
     use super::{
-        super::test_store::{Entry, Fault, Model, ModelStore, client},
+        super::{
+            marker::ReadResult,
+            test_store::{Entry, Fault, Model, ModelStore, client},
+        },
         *,
     };
     use crate::test_help::stream_store::MemoryStore;
@@ -497,8 +576,8 @@ mod tests {
     use temporalio_streams::{
         AnyError, ReadReason, StreamStore,
         proto::{
-            AppendRecord, CreateStreamRequest, Producer, StreamErrorReason, StreamRecord,
-            WorkflowProducer, WorkflowTaskAttempt, producer::Kind,
+            AppendRecord, CreateStreamRequest, Producer, StreamRecord, WorkflowProducer,
+            WorkflowTaskAttempt, producer::Kind,
         },
         record::StoreLimits,
     };
@@ -647,21 +726,45 @@ mod tests {
         }
     }
 
+    /// How a read in a test ends.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Ended {
+        Cut,
+        Empty,
+        Page,
+        Failure,
+        Nothing,
+    }
+
+    fn ended(outcome: ReadOutcome) -> Ended {
+        match outcome {
+            ReadOutcome::Answered(answer) => match answer.result {
+                ReadResult::Cut => Ended::Cut,
+                ReadResult::Empty => Ended::Empty,
+                ReadResult::Page { .. } => Ended::Page,
+                ReadResult::Failure(_) => Ended::Failure,
+            },
+            ReadOutcome::FoundNothing => Ended::Nothing,
+            ReadOutcome::Outage => panic!("A read call ends with an answer"),
+        }
+    }
+
     // The read time of the Workflow Task ends the call of a read. A read that waits for a Record
-    // receives a cut page. A read with no wait asks the Store once more, because only the Store can
-    // say that the Stream has no Record. A Record that arrives ends the wait.
+    // receives a cut page. A read with no wait goes on as a check, because only the Store can say
+    // that the Stream has no Record, and a check with no answer finds nothing. A Record that
+    // arrives ends the wait.
     #[rstest::rstest]
-    #[case::waiting_on_a_silent_store(true, 30_000, None, ReadResult::Cut, 2000, 1)]
-    #[case::waiting_on_an_empty_stream(false, 30_000, None, ReadResult::Cut, 1800, 1)]
-    #[case::a_wait_within_the_read_time(false, 1000, None, ReadResult::Empty, 1000, 1)]
-    #[case::a_record_ends_the_wait(false, 30_000, Some(500), ReadResult::Empty, 500, 1)]
-    #[case::no_wait_on_a_silent_store(true, 0, None, ReadResult::Empty, 3000, 2)]
+    #[case::waiting_on_a_silent_store(true, 30_000, None, Ended::Cut, 2000, 1)]
+    #[case::waiting_on_an_empty_stream(false, 30_000, None, Ended::Cut, 1800, 1)]
+    #[case::a_wait_within_the_read_time(false, 1000, None, Ended::Empty, 1000, 1)]
+    #[case::a_record_ends_the_wait(false, 30_000, Some(500), Ended::Page, 500, 1)]
+    #[case::no_wait_on_a_silent_store(true, 0, None, Ended::Nothing, 3000, 2)]
     #[tokio::test(start_paused = true)]
     async fn the_read_time_ends_the_call_of_a_read(
         #[case] silent: bool,
         #[case] wait_ms: u64,
         #[case] record_at_ms: Option<u64>,
-        #[case] empty: ReadResult,
+        #[case] expected: Ended,
         #[case] elapsed_ms: u64,
         #[case] calls: usize,
     ) {
@@ -676,15 +779,13 @@ mod tests {
         };
         let slots = Semaphore::new(1);
         let started = Instant::now();
-        let wait = Duration::from_millis(wait_ms);
-        let read = read_page(
-            &runtime,
-            read_request(),
-            wait,
-            Duration::from_secs(2),
-            settings,
-            &slots,
-        );
+        let mode = Bound::Page {
+            wait: Duration::from_millis(wait_ms),
+            read_time: Duration::from_secs(2),
+        };
+        let read = read_call(&runtime, read_request(), mode, settings, &slots, || {
+            panic!("A healthy Store has no outage")
+        });
         let append = async {
             let Some(at) = record_at_ms else {
                 return std::future::pending().await;
@@ -693,27 +794,81 @@ mod tests {
             store.append_records(&request("s"), "a").await.unwrap();
             std::future::pending().await
         };
-        let answer = tokio::select! {
-            answer = read => answer,
+        let outcome = tokio::select! {
+            outcome = read => outcome,
             () = append => unreachable!(),
         };
         assert_eq!(started.elapsed(), Duration::from_millis(elapsed_ms));
-        match (record_at_ms, wait_ms, answer.result) {
-            (Some(_), _, ReadResult::Page { record_count, .. }) => {
-                assert_eq!(record_count.get(), 1);
-            }
-            (None, 0, ReadResult::Failure(failure)) => {
-                let unavailable = StreamErrorReason::StoreUnavailable.as_str_name();
-                let message = "The Store gave no answer in 1s";
-                assert_eq!(
-                    (failure.reason.as_str(), failure.message.as_str()),
-                    (unavailable, message)
-                );
-            }
-            (None, _, result) => assert_eq!(result, empty),
-            (_, _, other) => panic!("{other:?}"),
-        }
+        assert_eq!(ended(outcome), expected);
         assert_eq!(store.reads().len(), calls);
+        assert_eq!(slots.available_permits(), 1);
+    }
+
+    // A healthy Store that holds a read for its whole wait is no outage, as with a 30 s Workflow
+    // Task timeout, whose read time of 15 s is longer than the try deadline of 5 s.
+    #[tokio::test(start_paused = true)]
+    async fn a_store_that_holds_a_read_for_its_wait_is_no_outage() {
+        let store = store(&["s"]).await;
+        let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
+        let slots = Semaphore::new(1);
+        let started = Instant::now();
+        let mode = Bound::Page {
+            wait: Duration::from_secs(60),
+            read_time: Duration::from_secs(15),
+        };
+        let settings = StreamSettings::default();
+        let outcome = read_call(&runtime, read_request(), mode, settings, &slots, || {
+            panic!("A healthy Store has no outage")
+        });
+        assert_eq!(ended(outcome.await), Ended::Cut);
+        assert_eq!(started.elapsed(), Duration::from_millis(13_500));
+        assert_eq!(store.reads().len(), 1);
+    }
+
+    /// How the Store fails the first tries of a read.
+    #[derive(Clone, Copy, Debug)]
+    enum Failing {
+        Down,
+        Panics,
+    }
+
+    // From the first try in an outage, the read time doesn't end a read. It retries until the
+    // Store answers, or until `outage_deadline` passes and it fails with its last try. A Store
+    // that panics on a try is in an outage too.
+    #[rstest::rstest]
+    #[case::the_store_answers(Failing::Down, 3, Ended::Page)]
+    #[case::the_store_panics(Failing::Panics, 1, Ended::Page)]
+    #[case::the_deadline_passes(Failing::Down, 100, Ended::Failure)]
+    #[tokio::test(start_paused = true)]
+    async fn a_read_in_an_outage_goes_on_until_the_store_answers_or_the_deadline(
+        #[case] failing: Failing,
+        #[case] failures: usize,
+        #[case] expected: Ended,
+    ) {
+        let store = store(&["s"]).await;
+        store.append_records(&request("s"), "a").await.unwrap();
+        match failing {
+            Failing::Down => store.fail_reads(AnyError::store_unavailable("Down"), failures),
+            Failing::Panics => store.panic_reads(failures),
+        }
+        let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
+        let slots = Semaphore::new(1);
+        let settings = StreamSettings {
+            retry_initial_interval: Duration::from_secs(1),
+            retry_max_interval: Duration::from_secs(1),
+            outage_deadline: Duration::from_secs(10),
+            ..Default::default()
+        };
+        let mut outages = 0;
+        let mode = Bound::Page {
+            wait: Duration::ZERO,
+            read_time: Duration::from_millis(500),
+        };
+        let outcome = read_call(&runtime, read_request(), mode, settings, &slots, || {
+            outages += 1;
+        });
+        assert_eq!(ended(outcome.await), expected);
+        assert_eq!(outages, 1);
         assert_eq!(slots.available_permits(), 1);
     }
 
@@ -837,11 +992,12 @@ mod tests {
 
     // A Store may return before its requested wait. Core asks again from the same offset, so
     // Workflow code doesn't schedule another read while the wait is still open. A read ends with
-    // the first page with Records, with an empty page once its wait is over, or with the failure of
-    // a try.
+    // the first page with Records, with an empty page once its wait is over, or with a refusal of
+    // the Store. A try in an outage makes the read retry.
     #[tokio::test(start_paused = true)]
     async fn a_read_gives_one_answer_of_the_store_at_once_or_none_once_its_wait_is_over() {
         let (mut ends, mut faults, mut early, mut loops, mut again) = ([0; 2], 0, 0, 0, 0);
+        let mut outage_reads = 0;
         for seed in 0..100 {
             let mut rng = StdRng::seed_from_u64(seed);
             let entries = entries(&mut rng);
@@ -881,9 +1037,9 @@ mod tests {
                     reading.violations.push(violation);
                 }
                 let fault = match rng.random_range(0..100) {
-                    0..=1 if fails => Some(Fault::Fails(StreamError::store_unavailable("Down"))),
-                    2 if fails => Some(Fault::Silent),
-                    3 if fails => {
+                    0..=7 if fails => Some(Fault::Fails(StreamError::store_unavailable("Down"))),
+                    8..=9 if fails => Some(Fault::Silent),
+                    10 if fails => {
                         let gone = ReadError::operation(ReadReason::NotFound, "Gone");
                         Some(Fault::Fails(gone))
                     }
@@ -920,10 +1076,17 @@ mod tests {
                     wait: None,
                 };
                 let read_time = Duration::from_secs(3600);
-                let answer = read_page(&runtime, request, wait, read_time, settings, &slots).await;
+                let mode = Bound::Page { wait, read_time };
+                let mut outages = 0;
+                let call = read_call(&runtime, request, mode, settings, &slots, || outages += 1);
+                let ReadOutcome::Answered(answer) = call.await else {
+                    panic!("seed {seed}: A read with a wait in the read time has an answer");
+                };
+                assert!(outages <= 1, "seed {seed}");
+                outage_reads += outages;
                 let answers = reading.lock().answers;
                 let (ReadResult::Page { .. } | ReadResult::Empty) = answer.result else {
-                    // A read ends with a failure only if its Store fails a try.
+                    // A read ends with a failure only if its Store refuses a try.
                     assert!(fails, "seed {seed}: {:?}", answer.result);
                     ends[0] += 1;
                     break;
@@ -973,7 +1136,7 @@ mod tests {
         // The scripts cover each way that a read ends. They also cover a fault, a Store that
         // answers before the wait is over, a Stream that needs several reads, and a read that
         // asks the Store again.
-        let reached = [faults, early, loops, again];
+        let reached = [faults, outage_reads, early, loops, again];
         assert!(
             ends.iter().chain(&reached).all(|count| *count > 0),
             "{ends:?} {reached:?}"

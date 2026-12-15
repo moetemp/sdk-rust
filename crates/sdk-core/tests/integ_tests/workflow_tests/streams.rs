@@ -2,6 +2,7 @@
 //! and counts the Workflow Task attempts, so these tests check Producer attempts, markers and
 //! replay against what it actually records.
 
+mod read_failures;
 mod reads;
 
 use crate::common::{CoreWfStarter, init_core_replay_preloaded};

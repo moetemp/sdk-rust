@@ -509,8 +509,7 @@ message FlushStream {
 // * Read time: The reads of a Workflow Task hold it open for its read time at most. The read time
 //   is half the Workflow Task timeout by default and starts when the replay of the Workflow Task
 //   is over. A read that still waits for a Record when the read time ends resolves with an empty
-//   page and `wait_cut` set. A read with no `wait` isn't cut, and it asks the Store once more with
-//   a 1 second deadline instead.
+//   page and `wait_cut` set. A read with no `wait` isn't cut, and it goes on as a check instead.
 // * Completion: A read holds the Workflow Task only while the Workflow Task has no command and no
 //   message for the server. Otherwise the completion waits for a check of the read, one Store
 //   call with no wait and a 1 second deadline, and the read resolves with the Records that the
@@ -522,6 +521,11 @@ message FlushStream {
 //   check finds nothing, the read waits for the next Workflow Task.
 // * Heartbeat: After the Workflow Task heartbeat, no read starts and no result is delivered until
 //   the next Workflow Task.
+// * Outage: A try is in an outage when the Store returns `StoreUnavailable` or doesn't answer
+//   within `try_deadline` plus the wait that it asks for. The read then retries across Workflow
+//   Tasks, and the read time doesn't cut it. A Workflow Task with no command and no message for
+//   the server completes at its heartbeat, and each completion asks for a new Workflow Task. After
+//   `outage_deadline` the read resolves with a retryable `stream_store_unavailable` failure.
 // * Limits: One Workflow Task delivers at most 256 read results, 16 MiB of Records and 1 MiB of
 //   marker. A result over a limit waits for the next Workflow Task, and the completion asks for
 //   one. A read of a Record over 16 MiB resolves with a `stream_unsupported` failure.
