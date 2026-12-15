@@ -27,7 +27,7 @@
 //! answer of the Store or, after `outage_deadline`, with the failure of its last try.
 
 use super::{
-    StreamRuntimes, StreamSettings, is_outage,
+    RunningRead, StreamRuntimes, StreamSettings, is_outage,
     read::{ReadAnswer, record_bytes},
     reads::MAX_TASK_RECORD_BYTES,
     recorded,
@@ -41,7 +41,14 @@ use crate::worker::{
 };
 use backon::{BackoffBuilder, ExponentialBuilder};
 use futures_util::{StreamExt, stream::FuturesUnordered};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 use temporalio_client::jittered;
 use temporalio_common::protos::constants::STREAM_WAKE_SIGNAL_NAME;
 use temporalio_streams::{
@@ -274,7 +281,7 @@ impl StreamManager {
         run_id: &str,
         call: ReadCall,
         read_time: impl FnOnce() -> Duration,
-    ) -> AbortOnDropHandle<()> {
+    ) -> RunningRead {
         let store = &call.stream.store;
         let runtime = self
             .runtimes
@@ -300,7 +307,9 @@ impl StreamManager {
             },
             ReadMode::Check => Bound::Check,
         };
-        AbortOnDropHandle::new(self.handle.spawn(async move {
+        let answered = Arc::new(AtomicBool::new(false));
+        let task_answered = answered.clone();
+        let handle = AbortOnDropHandle::new(self.handle.spawn(async move {
             let send = |outcome| {
                 let input = LocalInputs::LocalResolution(LocalResolutionMsg {
                     run_id: run_id.clone(),
@@ -313,16 +322,19 @@ impl StreamManager {
                 let span = span.clone();
                 let _ = local_tx.send(LocalInput { input, span });
             };
+            // An outage is not the final answer, so the read stays outstanding after one.
             let outage = || send(ReadOutcome::Outage);
             let outcome = read_call(&runtime, request, mode, settings, &slots, outage).await;
+            task_answered.store(true, Ordering::Release);
             send(outcome);
-        }))
+        }));
+        RunningRead { handle, answered }
     }
 
     /// Reads the next page of a Stream ahead of the read that asks for it. The call takes a request
     /// slot only when one is free, makes one try with no wait, and is not retried, so it never
     /// delays a read or an append and never holds or fails a Workflow Task.
-    pub(super) fn read_ahead(&self, run_id: &str, call: ReadAheadCall) -> AbortOnDropHandle<()> {
+    pub(super) fn read_ahead(&self, run_id: &str, call: ReadAheadCall) -> RunningRead {
         let store = &call.stream.store;
         let runtime = self
             .runtimes
@@ -335,14 +347,18 @@ impl StreamManager {
         let run_id = run_id.to_string();
         let span = Span::current();
         let ReadAheadCall { id, request, .. } = call;
-        AbortOnDropHandle::new(self.handle.spawn(async move {
+        let answered = Arc::new(AtomicBool::new(false));
+        let task_answered = answered.clone();
+        let handle = AbortOnDropHandle::new(self.handle.spawn(async move {
             let outcome = read_ahead_call(&runtime, request, settings, &slots).await;
+            task_answered.store(true, Ordering::Release);
             let input = LocalInputs::LocalResolution(LocalResolutionMsg {
                 run_id,
                 res: LocalResolution::Stream(StreamResolution::ReadAhead { id, outcome }),
             });
             let _ = local_tx.send(LocalInput { input, span });
-        }))
+        }));
+        RunningRead { handle, answered }
     }
 
     /// Watches each parked read of `request` for a Record, and sends the run one wake Signal when
@@ -868,6 +884,7 @@ fn no_answer(time: Duration) -> ReadError {
 mod tests {
     use super::{
         super::{
+            RunStreams, RunningRead,
             marker::ReadResult,
             test_store::{Entry, Fault, Model, ModelStore, client},
         },
@@ -876,7 +893,7 @@ mod tests {
     use crate::{test_help::stream_store::MemoryStore, worker::client::mocks::mock_worker_client};
     use parking_lot::Mutex;
     use rand::{RngExt, SeedableRng, rngs::StdRng};
-    use std::time::Duration;
+    use std::{collections::HashSet, time::Duration};
     use temporalio_common::protos::temporal::api::common::v1::Payload;
     use temporalio_streams::{
         AnyError, ReadReason, StreamStore,
@@ -1218,8 +1235,60 @@ mod tests {
         store
             .wait_until(|store| store.reads().len() == 1 && store.pending_calls() == 0)
             .await;
-        assert!(read.is_finished());
+        assert!(read.handle.is_finished());
+        // The task panicked before it could set `answered`, so no answer reached the run.
+        assert!(!read.answered.load(Ordering::Acquire));
         assert!(local_rx.try_recv().is_err());
+    }
+
+    // A read whose task sent its answer and then finished is waiting to be applied, not silent, so
+    // the heartbeat check does not fail the Workflow Task for it. A read that ended with no answer
+    // still does. The window is reproduced with no sleep: the run holds the sent answer unapplied.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_waiting_to_be_applied_is_not_reported_as_ended() {
+        let store = store(&["s"]).await;
+        store.append_records(&request("s"), "a").await.unwrap();
+        let runtime = Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()));
+        let runtimes = StreamRuntimes::new([(String::new(), runtime)]).unwrap();
+        let (local_tx, _local_rx) = mpsc::unbounded_channel();
+        let manager = StreamManager::new(runtimes, worker_client(), local_tx);
+        let call = ReadCall {
+            seq: 1,
+            read_id: 1,
+            stream: StreamRef {
+                id: "s".to_string(),
+                store: String::new(),
+            },
+            request: read_request(),
+            mode: ReadMode::Page(Duration::from_secs(30)),
+        };
+        // The Store serves a page, so the task sets `answered` and sends, then finishes. The run
+        // keeps the answer in `_local_rx` without applying it.
+        let answering = manager.read("r", call, || Duration::from_secs(10));
+        store
+            .wait_until(|store| store.reads().len() == 1 && store.pending_calls() == 0)
+            .await;
+        while !answering.handle.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        // A read that finished with no answer, as after a Store panic.
+        let silent = RunningRead {
+            handle: AbortOnDropHandle::new(tokio::spawn(async {})),
+            answered: Arc::new(AtomicBool::new(false)),
+        };
+        while !silent.handle.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let run = RunStreams {
+            manager: Arc::new(manager),
+            run_id: "r".to_string(),
+            appenders: HashMap::new(),
+            reads: HashMap::from([(1, answering), (2, silent)]),
+            watch: None,
+        };
+        assert!(run.ended_read(&HashSet::from([1])).is_none());
+        assert!(run.ended_read(&HashSet::from([2])).is_some());
+        assert!(run.ended_read(&HashSet::from([1, 2])).is_some());
     }
 
     // Dropping the handle of a read stops its Store call. The call gives its request slot back,

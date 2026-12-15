@@ -98,7 +98,7 @@ use std::{
     mem,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime},
 };
@@ -936,6 +936,13 @@ pub(crate) struct WorkflowTask {
     pub(super) attempt: WorkflowTaskAttempt,
 }
 
+/// The Store call of a read. `answered` is set right before the task sends its final answer, so a
+/// finished task whose answer the run hasn't applied yet is told apart from one that ended silent.
+pub(super) struct RunningRead {
+    pub(super) handle: AbortOnDropHandle<()>,
+    pub(super) answered: Arc<AtomicBool>,
+}
+
 /// A Worker's Stream manager, scoped to one run, and the run's append queues.
 pub(super) struct RunStreams {
     manager: Arc<StreamManager>,
@@ -945,7 +952,7 @@ pub(super) struct RunStreams {
     /// Workflow Task completed at the heartbeat.
     appenders: HashMap<StreamKey, RunAppender>,
     /// The Store calls of the run's reads, by read id. Dropping a handle stops its call.
-    reads: HashMap<u64, AbortOnDropHandle<()>>,
+    reads: HashMap<u64, RunningRead>,
     /// The watch of the run's parked reads, while it waits in the cache for a Record. Dropping it
     /// stops the watch.
     watch: Option<RunWatch>,
@@ -997,7 +1004,7 @@ impl RunStreams {
         // A finished call whose read still has an outstanding call ended with no answer, as after a
         // panic. Keep it so the run fails the Workflow Task at its heartbeat. The rest answered.
         self.reads
-            .retain(|read_id, call| !call.is_finished() || outstanding.contains(read_id));
+            .retain(|read_id, call| !call.handle.is_finished() || outstanding.contains(read_id));
         for item in items {
             match item {
                 StreamItem::Append {
@@ -1064,9 +1071,10 @@ impl RunStreams {
     /// answer, as after a panic. `call_ids` lists the reads with an outstanding Store call.
     pub(super) fn ended_read(&self, call_ids: &HashSet<u64>) -> Option<String> {
         let ended = call_ids.iter().any(|read_id| {
-            self.reads
-                .get(read_id)
-                .is_some_and(|call| call.is_finished())
+            self.reads.get(read_id).is_some_and(|call| {
+                // A finished task that already sent its answer is waiting to be applied, not silent.
+                call.handle.is_finished() && !call.answered.load(Ordering::Acquire)
+            })
         });
         ended
             .then(|| "StreamStoreUnavailable: The Store call of a read ended with no answer".into())
