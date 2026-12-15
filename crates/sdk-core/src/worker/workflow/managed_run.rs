@@ -1398,8 +1398,11 @@ impl ManagedRun {
                 NextTask::Unforced
             };
             let committed = preview.commit(next_task);
+            // Each running read stops and starts again in the next Workflow Task, with that task's
+            // read time. A forced task carries its reads over, and dispatches them when it opens,
+            // so it gets the new read time there, not from this task's start.
+            self.wfm.machines.streams_mut().stop_idle_reads();
             if !force_new_wft {
-                self.wfm.machines.streams_mut().stop_idle_reads();
                 self.dispatch_store_requests();
             }
             // An unanswered flush keeps its queue open after a completion. Each other queue ends,

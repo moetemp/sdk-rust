@@ -528,9 +528,10 @@ impl WorkflowStreamState {
         results
     }
 
-    /// Stops the Store call of each read with no result, at a completion that asks for no new
-    /// Workflow Task. The read starts again when the next Workflow Task opens, so a Stream with no
-    /// new Records costs no Workflow Task. A read in an outage goes on, since it forces a new
+    /// Stops the Store call of each read with no result. The read starts again when the next
+    /// Workflow Task opens, with that task's read time. So a Stream with no new Records costs no
+    /// Workflow Task, and a read that a forced task carries over gets the read time of the next
+    /// task, not what is left of the old one. A read in an outage goes on, since it forces a new
     /// Workflow Task.
     pub(crate) fn stop_idle_reads(&mut self) {
         for read in self.reads.values_mut() {
@@ -870,6 +871,32 @@ mod tests {
         state.end_workflow();
         assert_eq!(calls(&mut state), [(0, dropped)]);
         assert!(!state.has_jobs(0) && state.take_read_results(0).is_empty());
+    }
+
+    // A forced completion stops a read with a running call, so it starts again with the read time
+    // of the next Workflow Task. A read in an outage keeps its call and goes on.
+    #[test]
+    fn a_forced_task_re_times_a_running_read_and_leaves_an_outage() {
+        let mut state = state();
+        state.read(command(1, "s"), false).unwrap();
+        state.read(command(2, "t"), false).unwrap();
+        let [(1, running), (2, outage)] = calls(&mut state)[..] else {
+            panic!("Two reads start");
+        };
+        state.read_answered(2, outage, ReadOutcome::Outage, 0);
+        state.read_task_completed();
+        state.stop_idle_reads();
+        assert_eq!(calls(&mut state), [(0, running)]);
+        assert!(state.needs_next_task());
+
+        state.start_unrecorded_operations().unwrap();
+        let [(1, again)] = calls(&mut state)[..] else {
+            panic!("Only the running read starts again");
+        };
+        assert_ne!(again, running);
+        let ids = state.read_call_ids();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&again) && ids.contains(&outage) && !ids.contains(&running));
     }
 
     /// Returns the mode of each Store call that `state` started.
