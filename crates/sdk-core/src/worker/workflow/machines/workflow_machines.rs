@@ -743,10 +743,16 @@ impl WorkflowMachines {
                         let mut current = self.current_wf_task_commands.iter_mut();
                         current.find(|c| c.machine == key).map(|c| &mut c.command)
                     });
-                    if let Some(ProtoCmdAttrs::RecordMarkerCommandAttributes(attrs)) =
-                        command.and_then(|command| command.attributes.as_mut())
-                    {
-                        attrs.details = details;
+                    match command.and_then(|command| command.attributes.as_mut()) {
+                        Some(ProtoCmdAttrs::RecordMarkerCommandAttributes(attrs)) => {
+                            attrs.details = details;
+                        }
+                        // The marker key is not reported, so its command is still queued. A missing
+                        // one would drop the later entries and could read back as a false
+                        // nondeterminism.
+                        _ => dbg_panic!(
+                            "A later Stream read delivery found no open read marker command"
+                        ),
                     }
                 }
                 None => {

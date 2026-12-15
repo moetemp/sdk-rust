@@ -2839,17 +2839,25 @@ async fn a_query_between_two_deliveries_reports_the_marker_of_the_first() {
 async fn read_results_past_the_limit_of_a_task_wait_for_the_next_task() {
     let store = store(&["s"]).await;
     let run = start(history(Duration::from_secs(60)), StartOpts::new(&store));
-    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+    // A Workflow Task starts at most 256 reads, so the rest are restarted in the next Workflow
+    // Task and can answer in any order. The Workflow waits for all 300 results before it completes.
+    let mut received = 0usize;
+    let workflow = |activation: &WorkflowActivation| match &activation.jobs[0].variant {
         Some(Job::InitializeWorkflow(_)) => (1..=300)
             .map(|seq| read(seq, "s", &[], Duration::ZERO))
             .collect(),
-        _ if activation.jobs.iter().any(
-            |job| matches!(&job.variant, Some(Job::ResolveStreamRead(read)) if read.seq == 300),
-        ) =>
-        {
-            vec![complete()]
+        _ => {
+            received += activation
+                .jobs
+                .iter()
+                .filter(|job| matches!(&job.variant, Some(Job::ResolveStreamRead(_))))
+                .count();
+            if received == 300 {
+                vec![complete()]
+            } else {
+                vec![]
+            }
         }
-        _ => vec![],
     };
     let jobs = run.drive(workflow).await;
     run.worker.drain_pollers_and_shutdown_ref().await;

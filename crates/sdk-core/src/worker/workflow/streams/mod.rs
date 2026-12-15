@@ -527,7 +527,7 @@ impl WorkflowStreamState {
                 FlushState::Answered(_) => true,
                 FlushState::Recorded(data) => data.activation_index <= activation,
                 FlushState::WaitsForHistory | FlushState::Queued => false,
-            }) || !self.deliverable_reads(activation).0.is_empty())
+            }) || self.delivers_a_read(activation))
     }
 
     /// Takes the `FlushStream` results for the activation with index `activation`, in `seq`

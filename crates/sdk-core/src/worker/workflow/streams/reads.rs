@@ -174,21 +174,13 @@ pub(super) struct TaskReads {
 }
 
 impl TaskReads {
-    /// Adds `entry` to the deliveries of the Workflow Task, in the activation with index
-    /// `activation`, if it fits the limits.
-    fn add(&mut self, entry: &ReadEntry, activation: u64) -> bool {
-        if self.results >= MAX_TASK_READ_RESULTS {
-            return false;
-        }
+    /// The Record bytes and marker bytes that `entry` would add in the activation with index
+    /// `activation`, and whether its Stream is already in the marker.
+    fn measure(&self, entry: &ReadEntry, activation: u64) -> (u64, usize, bool) {
         let page = match entry.result {
             ReadResult::Page { record_bytes, .. } => record_bytes,
             ReadResult::Empty | ReadResult::Cut | ReadResult::Failure(_) => 0,
         };
-        // A Workflow Task that delivered no Records yet takes a page of any size that a read
-        // accepts.
-        if self.record_bytes > 0 && self.record_bytes.saturating_add(page) > MAX_TASK_RECORD_BYTES {
-            return false;
-        }
         let stream = key(&entry.stream);
         let known = self.streams.iter().position(|known| *known == stream);
         let source = known.unwrap_or(self.streams.len());
@@ -203,17 +195,36 @@ impl TaskReads {
             };
             bytes += field_len(source.encoded_len());
         }
-        if self.marker_bytes + bytes > MAX_READ_MARKER_BYTES {
+        (page, bytes, known.is_some())
+    }
+
+    /// Whether `entry` fits the limits left in the Workflow Task, in the activation with index
+    /// `activation`. A Workflow Task that delivered no Records yet takes a page of any size.
+    fn fits(&self, entry: &ReadEntry, activation: u64) -> bool {
+        if self.results >= MAX_TASK_READ_RESULTS {
             return false;
         }
+        let (page, bytes, _) = self.measure(entry, activation);
+        (self.record_bytes == 0 || self.record_bytes.saturating_add(page) <= MAX_TASK_RECORD_BYTES)
+            && self.marker_bytes + bytes <= MAX_READ_MARKER_BYTES
+    }
+
+    /// Adds `entry` to the deliveries of the Workflow Task, in the activation with index
+    /// `activation`, if it fits the limits.
+    fn add(&mut self, entry: &ReadEntry, activation: u64) -> bool {
+        if !self.fits(entry, activation) {
+            return false;
+        }
+        let (page, bytes, known) = self.measure(entry, activation);
         self.results += 1;
         self.record_bytes += page;
         self.marker_bytes += bytes;
+        let stream = key(&entry.stream);
         if matches!(entry.result, ReadResult::Empty | ReadResult::Cut) {
             self.empty_pages
                 .push((stream.clone(), entry.after_offset.clone()));
         }
-        if known.is_none() {
+        if !known {
             self.streams.push(stream);
         }
         true
@@ -363,12 +374,21 @@ impl WorkflowStreamState {
             .count()
     }
 
+    /// The reads that count against the result limit of the current Workflow Task, delivered or
+    /// not. A read with a Store call, an answer or a delivery is in play for this Workflow Task.
+    fn started_reads(&self) -> usize {
+        self.task_reads.results
+            + self.running_reads()
+            + self.running_checks()
+            + self.answered_reads()
+    }
+
     /// Whether a read needs the next Workflow Task, because its result waits for it, because its
     /// Store call is in an outage, or because the limits or the heartbeat of this Workflow Task
     /// hold its start back.
     pub(super) fn reads_need_next_task(&self) -> bool {
-        let held_back = self.task_reads.results >= MAX_TASK_READ_RESULTS
-            || self.read_task == ReadTask::Completing;
+        let held_back =
+            self.started_reads() >= MAX_TASK_READ_RESULTS || self.read_task == ReadTask::Completing;
         self.reads.values().any(|read| match read.state {
             ReadState::Answered(..) | ReadState::Outage(_) => true,
             ReadState::Waiting => held_back,
@@ -406,6 +426,21 @@ impl WorkflowStreamState {
         if self.read_task == ReadTask::Open {
             self.read_task = ReadTask::Completing;
         }
+    }
+
+    /// Whether the activation with index `activation` delivers a read result. The first answered
+    /// read by position decides, because `deliverable_reads` delivers it first and stops at the
+    /// first result that doesn't fit.
+    pub(super) fn delivers_a_read(&self, activation: u64) -> bool {
+        if self.read_task != ReadTask::Open {
+            return false;
+        }
+        let answered = self.reads.values().filter_map(|read| match &read.state {
+            ReadState::Answered(entry, _) => Some(entry),
+            _ => None,
+        });
+        let first = answered.min_by_key(|entry| entry.activation_sub_index);
+        first.is_some_and(|entry| self.task_reads.fits(entry, activation))
     }
 
     /// Returns the `seq` of each read result that the activation with index `activation` delivers,
@@ -539,9 +574,10 @@ impl WorkflowStreamState {
 
     /// Starts the Store call of read `seq` if it waits, and the Workflow Task is open with room for
     /// its result. A read from the Stream and offset of an empty page of the Workflow Task runs as
-    /// a check.
+    /// a check. The reads a Workflow Task starts, delivered or not, stay under the result limit, so
+    /// a backlog starts no Store call whose result the Workflow Task can't hold.
     fn start_read(&mut self, seq: u32) {
-        if self.read_task != ReadTask::Open || self.task_reads.results >= MAX_TASK_READ_RESULTS {
+        if self.read_task != ReadTask::Open || self.started_reads() >= MAX_TASK_READ_RESULTS {
             return;
         }
         let waiting = self.reads.get_mut(&seq);
@@ -657,7 +693,9 @@ mod tests {
             let (mut task_bytes, mut task_size) = (0, 0);
             let mut answers = HashMap::new();
             for activation in 0.. {
-                if running.is_empty() && arrived.is_empty() {
+                // A backlog starts at most 256 reads a Workflow Task, so the rest wait in the
+                // state until a later Workflow Task starts them.
+                if running.is_empty() && arrived.is_empty() && !state.waits_for_reads() {
                     break;
                 }
                 let batch = rng.random_range(0..=running.len().min(300));
@@ -711,13 +749,14 @@ mod tests {
                     let full = task.len() == MAX_TASK_READ_RESULTS;
                     let over = task_bytes > 0 && task_bytes + bytes > MAX_TASK_RECORD_BYTES;
                     if full || over || exact.is_some_and(|size| size > MAX_READ_MARKER_BYTES) {
-                        reached[if full {
-                            0
-                        } else if over {
-                            1
-                        } else {
-                            2
-                        }] += 1;
+                        // A Workflow Task starts at most 256 reads, so the result count never bounds
+                        // delivery before the start does. The late read below covers the start
+                        // bound.
+                        if over {
+                            reached[1] += 1;
+                        } else if !full {
+                            reached[2] += 1;
+                        }
                         break;
                     }
                     task.push(entry);
@@ -747,9 +786,16 @@ mod tests {
                 let positions: Vec<u32> = (0..).take(waiting.len()).collect();
                 let (sub_indexes, seqs): (Vec<u32>, Vec<u32>) = waiting.into_iter().unzip();
                 assert_eq!((sub_indexes, &seqs), (positions, &arrived), "seed {seed}");
+                // A result waiting to deliver, or a read a full Workflow Task held back, needs the
+                // next Workflow Task.
+                let held_back = state.started_reads() >= MAX_TASK_READ_RESULTS;
+                let waiting = state
+                    .reads
+                    .values()
+                    .any(|read| matches!(read.state, ReadState::Waiting));
                 assert_eq!(
                     state.reads_need_next_task(),
-                    !arrived.is_empty(),
+                    !arrived.is_empty() || (waiting && held_back),
                     "seed {seed}"
                 );
                 if task.len() == MAX_TASK_READ_RESULTS {
@@ -757,8 +803,11 @@ mod tests {
                     state.read(command(seq, "late"), false).unwrap();
                     assert_eq!(calls(&mut state), [], "seed {seed}");
                     assert!(state.needs_next_task(), "seed {seed}");
+                    reached[0] += 1;
                 }
-                if !arrived.is_empty() || rng.random_bool(0.3) {
+                // Completing the Workflow Task starts the reads a full one held back. With no
+                // running read left, the completion is what makes progress.
+                if !arrived.is_empty() || running.is_empty() || rng.random_bool(0.3) {
                     state.read_task_completed();
                     state.start_unrecorded_operations().unwrap();
                     running.extend(calls(&mut state));
