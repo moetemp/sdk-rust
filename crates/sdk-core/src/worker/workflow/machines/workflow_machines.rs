@@ -44,7 +44,10 @@ use crate::{
                 upsert_search_attributes_state_machine::upsert_search_attrs_internal,
             },
             nondeterminism,
-            streams::{StreamMarker, WorkflowStreamState, WorkflowTask, flush_job, peeked_marker},
+            streams::{
+                ReadMarker, StreamMarker, WorkflowStreamState, WorkflowTask, flush_job,
+                peeked_marker, read_job,
+            },
         },
     },
 };
@@ -75,7 +78,7 @@ use temporalio_common::{
         temporal::api::{
             command::v1::{Command as ProtoCommand, command::Attributes as ProtoCmdAttrs},
             common::v1::SearchAttributes,
-            enums::v1::EventType,
+            enums::v1::{CommandType, EventType},
             history::v1::{HistoryEvent, history_event},
             protocol::v1::{Message as ProtocolMessage, message::SequencingId},
             sdk::v1::WorkflowTaskCompletedMetadata,
@@ -206,6 +209,9 @@ pub(crate) struct WorkflowMachines {
     streams: WorkflowStreamState,
     /// Lets replay deliver each marker's result in the activation it was originally delivered in.
     activation_order: ActivationOrder,
+    /// The machine of the read marker of the current Workflow Task. Its command takes the entries
+    /// of each delivery until the completion reports it.
+    read_marker: Option<MachineKey>,
 
     /// The workflow that is being driven by this instance of the machines
     drive_me: DrivenWorkflow,
@@ -356,6 +362,7 @@ impl WorkflowMachines {
             replaying,
             preparing_legacy_query: false,
             missed_task_with_stream_work: None,
+            read_marker: None,
             update_only_task: false,
             metrics: basics.metrics,
             // In an ideal world one could say ..Default::default() here and it'd still work.
@@ -521,9 +528,27 @@ impl WorkflowMachines {
         self.local_activity_data.outstanding_la_count()
     }
 
-    /// Local Activities and unanswered Stream flushes, which keep the Workflow Task open.
+    /// Local Activities, unanswered Stream flushes and running reads, which keep the Workflow Task
+    /// open. A read holds it only while the Workflow Task has no work for the server.
     pub(crate) fn outstanding_local_work(&self) -> usize {
-        self.outstanding_local_activity_count() + self.streams.outstanding()
+        let reads = if self.has_work_for_server() {
+            0
+        } else {
+            self.streams.running_reads()
+        };
+        self.outstanding_local_activity_count() + self.streams.outstanding() + reads
+    }
+
+    /// Whether the Workflow Task has a command or a message for the server. A marker command
+    /// doesn't count, because the server only records it.
+    fn has_work_for_server(&self) -> bool {
+        let has_command = self.commands.iter().any(|c| {
+            c.is_reportable(&self.all_machines)
+                && c.command
+                    .as_ref()
+                    .is_some_and(|command| command.command_type() != CommandType::RecordMarker)
+        });
+        has_command || !self.message_outbox.is_empty()
     }
 
     pub(crate) fn streams(&self) -> &WorkflowStreamState {
@@ -670,10 +695,62 @@ impl WorkflowMachines {
             // As a Local Activity marker does, a flush marker command goes before the commands
             // of this activation, because a command that ends the Workflow must be the last one.
             self.add_cmd_to_wf_task(
-                stream_marker(data),
+                stream_marker(StreamMarker::Flush(data)),
                 Default::default(),
                 CommandIdKind::CoreInternal,
             );
+        }
+        let reads = due.map_or(vec![], |at| self.streams.take_read_results(at));
+        if !reads.is_empty() {
+            let mut entries = vec![];
+            for (entry, records) in reads {
+                let job =
+                    OutgoingJob::at(Some(entry.activation_sub_index), read_job(&entry, records));
+                self.drive_me.send_job(job);
+                entries.push(entry);
+            }
+            // The read marker of the Workflow Task takes the entries until the completion reports
+            // its command, which goes before the commands of its first activation.
+            let reported = |key: MachineKey| {
+                let mut prepared = self.commands.iter();
+                !prepared.any(|c| c.machine == key && c.command.is_some())
+                    && !self
+                        .current_wf_task_commands
+                        .iter()
+                        .any(|c| c.machine == key)
+            };
+            match self.read_marker.filter(|key| !reported(*key)) {
+                Some(key) => {
+                    let Machines::StreamMarkerMachine(machine) = self.machine_mut(key) else {
+                        panic!("The read marker of the Workflow Task has a Stream marker machine");
+                    };
+                    let details = machine.add_reads(entries);
+                    let prepared = self.commands.iter_mut();
+                    let command = prepared
+                        .filter(|c| c.machine == key)
+                        .find_map(|c| c.command.as_mut());
+                    let command = command.or_else(|| {
+                        let mut current = self.current_wf_task_commands.iter_mut();
+                        current.find(|c| c.machine == key).map(|c| &mut c.command)
+                    });
+                    if let Some(ProtoCmdAttrs::RecordMarkerCommandAttributes(attrs)) =
+                        command.and_then(|command| command.attributes.as_mut())
+                    {
+                        attrs.details = details;
+                    }
+                }
+                None => {
+                    let marker = ReadMarker {
+                        reads: entries,
+                        counts_earlier_tasks,
+                    };
+                    self.read_marker = Some(self.add_cmd_to_wf_task(
+                        stream_marker(StreamMarker::Read(marker)),
+                        Default::default(),
+                        CommandIdKind::CoreInternal,
+                    ));
+                }
+            }
         }
         let jobs = if self.activation_needed() {
             self.drive_me.drain_jobs()
@@ -1164,7 +1241,9 @@ impl WorkflowMachines {
         // answers. Fail the Workflow Task, so that the run replays from History.
         let last_completed = self.last_history_from_server.previous_wft_started_id;
         if last_completed > last_handled_wft_started_id
-            && (self.streams.outstanding() > 0 || self.streams.waiting_results() > 0)
+            && (self.streams.outstanding() > 0
+                || self.streams.waiting_results() > 0
+                || self.streams.running_reads() > 0)
         {
             self.missed_task_with_stream_work = Some(last_completed);
         }
@@ -1971,6 +2050,9 @@ impl WorkflowMachines {
                 WFCommandVariant::FlushStream(attrs) => {
                     self.streams.flush(attrs, !self.can_execute_local_work())?;
                 }
+                WFCommandVariant::ReadStream(attrs) => {
+                    self.streams.read(attrs, !self.can_execute_local_work())?;
+                }
             }
         }
         Ok(())
@@ -2215,15 +2297,17 @@ impl WFTResponsePreview<'_> {
             .streams
             .take_completion_markers(counts_earlier_tasks)
         {
-            let marker = self
-                .me
-                .add_new_command_machine(stream_marker(data), Default::default());
+            let marker = self.me.add_new_command_machine(
+                stream_marker(StreamMarker::Flush(data)),
+                Default::default(),
+            );
             self.me
                 .machine_mut(marker.machine)
                 .handle_command(marker.command.command_type())
                 .expect("A new Stream marker machine takes its command");
             self.me.commands.push_back(marker.prepared());
         }
+        self.me.streams.read_task_completed();
         CommittedWFTResponse {
             commands: self.me.take_commands_for_report(),
             messages: self.me.message_outbox.drain(..).collect(),

@@ -1670,6 +1670,12 @@ pub mod coresdk {
                 }
             }
 
+            impl Display for ReadStream {
+                fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+                    write!(f, "ReadStream({})", self.seq)
+                }
+            }
+
             impl QueryResult {
                 /// Helper to construct the Temporal API query result types.
                 pub fn into_components(

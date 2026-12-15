@@ -30,23 +30,23 @@ use std::{
     time::{Duration, Instant},
 };
 use temporalio_common::protos::{
-    constants::STREAM_FLUSH_MARKER_NAME,
+    constants::{STREAM_FLUSH_MARKER_NAME, STREAM_READ_MARKER_NAME},
     coresdk::{
         ActivityTaskCompletion, FromJsonPayloadExt,
         activity_result::ActivityExecutionResult,
         activity_task::activity_task,
         external_data::{
-            StreamFailure, StreamFlushMarkerData, StreamFlushOffset, StreamRefusal,
-            stream_flush_marker_data,
+            StreamFailure, StreamFlushMarkerData, StreamFlushOffset, StreamReadMarkerData,
+            StreamRefusal, stream_flush_marker_data, stream_read_result,
         },
         workflow_activation::{
             ResolveStreamFlush, StreamFlushed, WorkflowActivation,
-            remove_from_cache::EvictionReason, resolve_stream_flush,
+            remove_from_cache::EvictionReason, resolve_stream_flush, resolve_stream_read,
             workflow_activation_job::Variant as Job,
         },
         workflow_commands::{
             ActivityCancellationType, AppendToStream, CompleteWorkflowExecution, FlushStream,
-            QueryResult, QuerySuccess, RequestCancelActivity, ScheduleActivity,
+            QueryResult, QuerySuccess, ReadStream, RequestCancelActivity, ScheduleActivity,
             ScheduleLocalActivity, StartTimer, UpdateResponse, query_result, update_response,
             workflow_command::Variant as Command,
         },
@@ -71,7 +71,8 @@ use temporalio_common::protos::{
 use temporalio_streams::{
     AnyError, StreamRuntime, StreamStore,
     proto::{
-        CreateStreamRequest, WorkflowProducer, producer::Kind as ProducerKind, sdk::StreamRef,
+        AppendRecord, AppendRecordsRequest, ClientProducer, CreateStreamRequest, Producer,
+        WorkflowProducer, producer::Kind as ProducerKind, sdk::StreamRef,
     },
     record::StoreLimits,
 };
@@ -553,6 +554,82 @@ fn flush(seq: u32, id: &str) -> Command {
 
 fn complete() -> Command {
     CompleteWorkflowExecution { result: None }.into()
+}
+
+/// Returns the read of one Record of Stream `id` after `after_offset` that waits up to `wait`.
+fn read(seq: u32, id: &str, after_offset: &[u8], wait: Duration) -> Command {
+    ReadStream {
+        seq,
+        stream: stream_ref(id),
+        after_offset: after_offset.to_vec(),
+        wait: Some(wait.try_into().unwrap()),
+        max_records: 1,
+        ..Default::default()
+    }
+    .into()
+}
+
+/// Appends `count` Records to Stream `id` as a client.
+async fn fill(store: &MemoryStore, id: &str, count: usize) {
+    let producer = Producer {
+        kind: Some(ProducerKind::Client(ClientProducer {
+            namespace: "n".to_string(),
+            id: "c".to_string(),
+        })),
+    };
+    let fill = AppendRecordsRequest {
+        stream_id: id.to_string(),
+        producer: Some(producer),
+        records: vec![
+            AppendRecord {
+                body: Some(Payload::default()),
+            };
+            count
+        ],
+    };
+    store.append_records(&fill, "").await.unwrap();
+}
+
+/// Returns the offset of the last Record of the page that `activation` delivers to read `seq`.
+fn last_offset(activation: &WorkflowActivation, seq: u32) -> Vec<u8> {
+    let page = activation.jobs.iter().find_map(|job| match &job.variant {
+        Some(Job::ResolveStreamRead(read)) if read.seq == seq => match &read.status {
+            Some(resolve_stream_read::Status::Page(page)) => page.records.last(),
+            _ => None,
+        },
+        _ => None,
+    });
+    let page = page.unwrap_or_else(|| panic!("Read {seq} received no Record: {activation:?}"));
+    page.offset.clone()
+}
+
+/// Returns each read marker in `completion`, in order.
+fn read_markers(completion: &WorkflowTaskCompletion) -> Vec<StreamReadMarkerData> {
+    let commands = completion.commands.iter();
+    commands
+        .filter_map(|command| match command.attributes.as_ref() {
+            Some(Attributes::RecordMarkerCommandAttributes(marker))
+                if marker.marker_name == STREAM_READ_MARKER_NAME =>
+            {
+                let data = &marker.details.get("data")?.payloads[0];
+                Some(StreamReadMarkerData::decode(&data.data[..]).unwrap())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Returns `seq`, the activation index and the Record count of each entry of `marker`.
+fn entries(marker: &StreamReadMarkerData) -> Vec<(u32, u64, u32)> {
+    let reads = marker.reads.iter();
+    reads
+        .map(|entry| match &entry.result {
+            Some(stream_read_result::Result::Page(page)) => {
+                (entry.seq, entry.activation_index, page.record_count)
+            }
+            other => panic!("{other:?}"),
+        })
+        .collect()
 }
 
 /// Returns the job of flush `seq` that returned `offset`.
@@ -2649,4 +2726,140 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
     } = reached;
     let counts = [next, later, queries, updates, cancels, taken_over];
     assert!(counts.iter().all(|count| *count > 0), "{counts:?}");
+}
+
+// The read marker of a Workflow Task takes the entry of each delivery, and its command goes before
+// the command that ends the Workflow. A read holds the Workflow Task while it has no work for the
+// server.
+#[tokio::test]
+async fn a_task_records_one_read_marker_with_each_delivery() {
+    let store = store(&["s"]).await;
+    fill(&store, "s", 2).await;
+    let run = start(history(Duration::from_secs(60)), StartOpts::new(&store));
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![read(1, "s", &[], Duration::ZERO)],
+        Some(Job::ResolveStreamRead(result)) if result.seq == 1 => {
+            vec![read(2, "s", &last_offset(activation, 1), Duration::ZERO)]
+        }
+        _ => vec![complete()],
+    };
+    let jobs = run.drive(workflow).await;
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    assert_eq!(jobs.len(), 3, "{jobs:?}");
+    let sent = run.sent();
+    let [completion] = &sent[..] else {
+        panic!("{sent:?}");
+    };
+    let end = [
+        CommandType::RecordMarker,
+        CommandType::CompleteWorkflowExecution,
+    ];
+    assert_eq!(command_types(completion), end);
+    let markers = read_markers(completion);
+    assert_eq!(markers.len(), 1);
+    assert_eq!(entries(&markers[0]), [(1, 1, 1), (2, 2, 1)]);
+}
+
+// A query that Workflow code answers while a read holds the Workflow Task reports the completion,
+// with the read marker of the deliveries before it. A later delivery records a marker in the next
+// Workflow Task. A read in a completion with work for the server stops, and starts again in the
+// next Workflow Task.
+#[tokio::test]
+async fn a_query_between_two_deliveries_reports_the_marker_of_the_first() {
+    let store = store(&["s"]).await;
+    fill(&store, "s", 1).await;
+    store.hold_stream("s");
+    let mut opts = StartOpts::new(&store);
+    opts.eager = Some(Box::new(|completion, t| {
+        let ended = command_types(completion).contains(&CommandType::CompleteWorkflowExecution);
+        if completion.force_create_new_workflow_task || ended {
+            return (!ended).then(|| next_task(t));
+        }
+        t.add_we_signaled("go", vec![]);
+        let mut task = next_task(t);
+        task.queries.insert("q".to_string(), query());
+        Some(task)
+    }));
+    let run = start(history(Duration::from_secs(60)), opts);
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![read(1, "s", &[], Duration::ZERO), timer(1)],
+        Some(Job::QueryWorkflow(_)) => answer(activation).into_iter().collect(),
+        Some(Job::ResolveStreamRead(result)) if result.seq == 1 => {
+            let wait = Duration::from_secs(30);
+            vec![read(2, "s", &last_offset(activation, 1), wait)]
+        }
+        Some(Job::ResolveStreamRead(_)) => vec![complete()],
+        _ => vec![],
+    };
+    let init = run.worker.poll_workflow_activation().await.unwrap();
+    respond(&run.worker, &init, workflow).await;
+    let signaled = run.worker.poll_workflow_activation().await.unwrap();
+    assert!(matches!(variants(&signaled)[..], [Job::SignalWorkflow(_)]));
+    // The Store answers read 1 while Workflow code holds the activation, and Core takes a local
+    // input before a completion. The call of the first Workflow Task stopped at its completion.
+    store.wait_until(|store| store.pending_calls() == 1).await;
+    store.release_stream("s");
+    store.wait_until(|store| store.pending_calls() == 0).await;
+    respond(&run.worker, &signaled, workflow).await;
+    let delivered = run.worker.poll_workflow_activation().await.unwrap();
+    respond(&run.worker, &delivered, workflow).await;
+    let asked = run.worker.poll_workflow_activation().await.unwrap();
+    assert!(
+        matches!(variants(&asked)[..], [Job::QueryWorkflow(_)]),
+        "{asked:?}"
+    );
+    respond(&run.worker, &asked, workflow).await;
+    fill(&store, "s", 1).await;
+    run.drive(workflow).await;
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    let sent = run.sent();
+    let [first, second, last] = &sent[..] else {
+        panic!("{sent:?}");
+    };
+    assert_eq!(command_types(first), [CommandType::StartTimer]);
+    assert_eq!(second.query_responses.len(), 1);
+    let read_entries = |completion| read_markers(completion).iter().map(entries).collect();
+    let entries: [Vec<Vec<(u32, u64, u32)>>; 3] = [
+        read_entries(first),
+        read_entries(second),
+        read_entries(last),
+    ];
+    assert_eq!(
+        entries,
+        [vec![], vec![vec![(1, 1, 1)]], vec![vec![(2, 0, 1)]]]
+    );
+}
+
+// One Workflow Task delivers at most 256 read results. The rest wait for the next Workflow Task,
+// and the completion asks for it.
+#[tokio::test]
+async fn read_results_past_the_limit_of_a_task_wait_for_the_next_task() {
+    let store = store(&["s"]).await;
+    let run = start(history(Duration::from_secs(60)), StartOpts::new(&store));
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => (1..=300)
+            .map(|seq| read(seq, "s", &[], Duration::ZERO))
+            .collect(),
+        _ if activation.jobs.iter().any(
+            |job| matches!(&job.variant, Some(Job::ResolveStreamRead(read)) if read.seq == 300),
+        ) =>
+        {
+            vec![complete()]
+        }
+        _ => vec![],
+    };
+    let jobs = run.drive(workflow).await;
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    let results: Vec<usize> = jobs.iter().skip(1).map(Vec::len).collect();
+    assert_eq!(results.iter().sum::<usize>(), 300, "{results:?}");
+    let sent = run.sent();
+    let counts: Vec<Vec<usize>> = sent
+        .iter()
+        .map(|completion| {
+            let markers = read_markers(completion);
+            markers.iter().map(|marker| marker.reads.len()).collect()
+        })
+        .collect();
+    assert_eq!(counts, [vec![256], vec![44]]);
+    assert!(sent[0].force_create_new_workflow_task);
 }

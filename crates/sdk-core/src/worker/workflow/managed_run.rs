@@ -15,7 +15,7 @@ use crate::{
             WftFailureKind, WorkflowTaskInfo,
             history_update::HistoryPaginator,
             machines::WorkflowMachines,
-            streams::{RunStreams, StreamManager},
+            streams::{ReadLimit, RunStreams, StreamManager},
         },
     },
 };
@@ -74,6 +74,8 @@ pub(super) struct ManagedRun {
     /// This field is `None` when `WorkerTaskTypes.enable_local_activities` is false.
     local_activity_request_sink: Option<Rc<dyn LocalActivityRequestSink>>,
     run_streams: RunStreams,
+    /// The end of the read time of the current Workflow Task.
+    read_limit: ReadLimit,
     /// Set if the run is currently waiting on Local Activities or Stream flushes.
     waiting_on_la: Option<WaitingOnLAs>,
     /// Is set to true if the machines encounter an error and the only subsequent thing we should
@@ -123,6 +125,7 @@ impl ManagedRun {
             wfm,
             local_activity_request_sink,
             run_streams,
+            read_limit: ReadLimit::default(),
             waiting_on_la: None,
             am_broken: false,
             wft: None,
@@ -234,6 +237,9 @@ impl ManagedRun {
         }
 
         self.paginator = Some(pwft.paginator);
+        if !was_legacy_query {
+            self.read_limit.reset();
+        }
         self.wft = Some(OutstandingTask {
             info: wft_info,
             pending_queries,
@@ -1378,6 +1384,10 @@ impl ManagedRun {
                     .is_some_and(|t| t.info.previous_started_event_id == 0)
                 && preview.only_rejects_updates();
             let committed = preview.commit();
+            if !force_new_wft {
+                self.wfm.machines.streams_mut().stop_idle_reads();
+                self.dispatch_store_requests();
+            }
             // An unanswered flush keeps its queue open after a completion. Each other queue ends,
             // so the next append to its Stream reaches the Store also after an outage refusal.
             self.run_streams.close_answered(self.wfm.machines.streams());
@@ -1498,7 +1508,24 @@ impl ManagedRun {
 
     fn dispatch_store_requests(&mut self) {
         let items = self.wfm.machines.streams_mut().take_items();
-        self.run_streams.push(items);
+        let machines = &self.wfm.machines;
+        let timeout = machines
+            .get_started_info()
+            .and_then(|attrs| attrs.workflow_task_timeout);
+        let start = self.wft.as_ref().map(|wft| wft.start_time);
+        let read_limit = &mut self.read_limit;
+        let config = &self.config;
+        // Only a live run pushes a read, and it has a Workflow Task with a timeout.
+        let read_time = || match (start, timeout) {
+            (Some(start), Some(timeout)) => {
+                read_limit.left(config.stream_runtimes.read_time(), start, timeout)
+            }
+            _ => {
+                dbg_panic!("A run pushed a read with no Workflow Task or no timeout");
+                Duration::ZERO
+            }
+        };
+        self.run_streams.push(items, read_time);
     }
 
     fn reply_to_complete(

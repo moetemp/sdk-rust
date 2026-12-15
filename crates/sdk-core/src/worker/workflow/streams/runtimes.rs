@@ -226,6 +226,9 @@ impl StreamRuntimes {
 /// continue in the next one. The Workflow Task with the command that ends the Workflow fails at
 /// its heartbeat while its appends are unanswered, since its completion would send that command
 /// first.
+///
+/// Each try of a read waits for `try_deadline` plus the wait that it asks the Store for. A read
+/// holds a request slot while the Store holds its request, also during its wait.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, bon::Builder)]
 #[non_exhaustive]
 pub struct StreamSettings {

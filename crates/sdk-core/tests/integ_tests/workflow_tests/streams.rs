@@ -2,6 +2,8 @@
 //! and counts the Workflow Task attempts, so these tests check Producer attempts, markers and
 //! replay against what it actually records.
 
+mod reads;
+
 use crate::common::{CoreWfStarter, init_core_replay_preloaded};
 use futures_util::StreamExt;
 use std::{

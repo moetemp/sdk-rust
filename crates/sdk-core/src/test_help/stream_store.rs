@@ -14,7 +14,8 @@ use std::{
 };
 use temporalio_streams::{
     AnyError, AnyReason, AppendConsumer, AppendError, AppendItem, AppendQueue, AppendReason,
-    CreateError, DescribeError, FlushAnswer, Flushed, ReadError, StreamError, StreamStore,
+    CreateError, DescribeError, FlushAnswer, Flushed, ReadError, ReadReason, StreamError,
+    StreamStore,
     attempt::{ATTEMPT_KEY_LEN, attempt_key, producer_key},
     proto::{
         AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest, CreateStreamResponse,
@@ -61,6 +62,9 @@ struct State {
     omit_offset_from: Option<usize>,
     /// Writes performed, to drive `omit_offset_from`.
     writes: usize,
+    /// Each read received.
+    reads: Vec<ReadRecordsRequest>,
+    read_failures: Option<(AnyError, usize)>,
 }
 
 /// In-memory Store that detects resends and fences. On each Stream, it remembers every batch of the
@@ -91,7 +95,7 @@ impl MemoryStore {
         self.released.send_modify(|count| *count += 1);
     }
 
-    /// Blocks calls on Stream `id` until [`Self::release_stream`].
+    /// Blocks append and read calls on Stream `id` until [`Self::release_stream`].
     pub fn hold_stream(&self, id: &str) {
         self.state.lock().held_streams.insert(id.to_string());
     }
@@ -120,9 +124,19 @@ impl MemoryStore {
         self.state.lock().omit_offset_from = Some(call);
     }
 
+    /// Fails the next `times` read calls with `error`.
+    pub fn fail_reads(&self, error: AnyError, times: usize) {
+        self.state.lock().read_failures = Some((error, times));
+    }
+
     /// Each append received with its request id, oldest first.
     pub fn requests(&self) -> Vec<(AppendRecordsRequest, String)> {
         self.state.lock().requests.clone()
+    }
+
+    /// Each read received, oldest first.
+    pub fn reads(&self) -> Vec<ReadRecordsRequest> {
+        self.state.lock().reads.clone()
     }
 
     /// Waits until `done` holds for the Store, rechecking after every request, write and end of a
@@ -332,11 +346,48 @@ impl StreamStore for MemoryStore {
         })
     }
 
+    /// Answers with the Records after `after_offset` once the Stream has one, or with none once
+    /// the wait of the read is over. The runtime trims the page to the limits of the read.
     fn read_records<'a>(
         &'a self,
-        _: &'a ReadRecordsRequest,
+        request: &'a ReadRecordsRequest,
     ) -> BoxFuture<'a, Result<ReadRecordsResponse, ReadError>> {
-        unimplemented!("No test reads this Store")
+        Box::pin(async move {
+            let _leave = Leave(&self.changes);
+            let mut released = self.released.subscribe();
+            let mut changes = self.changes.subscribe();
+            self.state.lock().reads.push(request.clone());
+            self.changes.send_modify(|count| *count += 1);
+            while self.state.lock().held_streams.contains(&request.stream_id) {
+                let _ = released.changed().await;
+            }
+            if let Some((error, times)) = &mut self.state.lock().read_failures
+                && *times > 0
+            {
+                *times -= 1;
+                return Err(error.clone().into());
+            }
+            let wait = request.wait.map(Duration::try_from).transpose();
+            let wait = wait.expect("The runtime checks the wait of a read");
+            let until = tokio::time::Instant::now() + wait.unwrap_or_default();
+            loop {
+                let page = {
+                    let state = self.state.lock();
+                    let stream = state.streams.get(&request.stream_id);
+                    let stream = stream
+                        .ok_or_else(|| ReadError::operation(ReadReason::NotFound, NOT_CREATED))?;
+                    let after = stream.records.iter();
+                    let after = after.filter(|record| record.offset > request.after_offset);
+                    ReadRecordsResponse {
+                        records: after.cloned().collect(),
+                    }
+                };
+                let waited = tokio::time::timeout_at(until, changes.changed());
+                if !page.records.is_empty() || waited.await.is_err() {
+                    return Ok(page);
+                }
+            }
+        })
     }
 
     fn describe_stream<'a>(

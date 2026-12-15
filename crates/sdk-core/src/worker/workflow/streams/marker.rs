@@ -37,7 +37,7 @@ const READ_MARKER_ENCODING: &[u8] = b"binary/protobuf";
 const READ_MARKER_TYPE: &[u8] = b"coresdk.external_data.StreamReadMarkerData";
 
 /// The data of a Stream marker, decoded from a marker event or built for a marker command.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum StreamMarker {
     Flush(StreamFlushMarkerData),
     Read(ReadMarker),
@@ -45,14 +45,14 @@ pub(crate) enum StreamMarker {
 
 /// The data of a `core_stream_read` marker, with the Stream of each entry in place of its index in
 /// `sources`.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ReadMarker {
     pub(crate) reads: Vec<ReadEntry>,
     pub(crate) counts_earlier_tasks: bool,
 }
 
 /// One read result that Workflow code received, without the Records.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ReadEntry {
     pub(crate) seq: u32,
     pub(crate) stream: StreamRef,
@@ -63,7 +63,7 @@ pub(crate) struct ReadEntry {
 }
 
 /// The result of a read as Workflow code received it, without the Records.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ReadResult {
     /// A page with Records. `record_bytes` is their size as a read's `max_bytes` counts it.
     Page {
@@ -77,6 +77,40 @@ pub(crate) enum ReadResult {
     Cut,
     /// The Store refused the read.
     Failure(StreamFailure),
+}
+
+impl ReadEntry {
+    /// Returns the entry as a marker holds it, with its Stream at index `source` of `sources`.
+    pub(crate) fn proto(&self, source: u32) -> StreamReadResult {
+        let page = |page| Some(stream_read_result::Result::Page(page));
+        StreamReadResult {
+            seq: self.seq,
+            source,
+            activation_index: self.activation_index,
+            activation_sub_index: self.activation_sub_index,
+            after_offset: self.after_offset.clone(),
+            result: match &self.result {
+                ReadResult::Page {
+                    record_count,
+                    digest,
+                    record_bytes,
+                } => page(StreamReadPage {
+                    record_count: record_count.get(),
+                    digest: Vec::from(*digest),
+                    record_bytes: *record_bytes,
+                    wait_cut: false,
+                }),
+                ReadResult::Empty => page(StreamReadPage::default()),
+                ReadResult::Cut => page(StreamReadPage {
+                    wait_cut: true,
+                    ..Default::default()
+                }),
+                ReadResult::Failure(failure) => {
+                    Some(stream_read_result::Result::Failure(failure.clone()))
+                }
+            },
+        }
+    }
 }
 
 /// Builds the job that delivers the flush result of `data` to Workflow code. Live runs and replays
@@ -120,35 +154,8 @@ pub(crate) fn marker_details(marker: &StreamMarker) -> HashMap<String, Payloads>
                     });
                     sources.len() - 1
                 });
-                reads.push(StreamReadResult {
-                    seq: entry.seq,
-                    source: u32::try_from(source).expect("The Streams of a marker fit in a `u32`"),
-                    activation_index: entry.activation_index,
-                    activation_sub_index: entry.activation_sub_index,
-                    after_offset: entry.after_offset.clone(),
-                    result: Some(match &entry.result {
-                        ReadResult::Page {
-                            record_count,
-                            digest,
-                            record_bytes,
-                        } => stream_read_result::Result::Page(StreamReadPage {
-                            record_count: record_count.get(),
-                            digest: Vec::from(*digest),
-                            record_bytes: *record_bytes,
-                            wait_cut: false,
-                        }),
-                        ReadResult::Empty => {
-                            stream_read_result::Result::Page(StreamReadPage::default())
-                        }
-                        ReadResult::Cut => stream_read_result::Result::Page(StreamReadPage {
-                            wait_cut: true,
-                            ..Default::default()
-                        }),
-                        ReadResult::Failure(failure) => {
-                            stream_read_result::Result::Failure(failure.clone())
-                        }
-                    }),
-                });
+                let source = u32::try_from(source).expect("The Streams of a marker fit in a `u32`");
+                reads.push(entry.proto(source));
             }
             let data = StreamReadMarkerData {
                 sources,

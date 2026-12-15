@@ -1652,6 +1652,7 @@ enum WFCommandVariant {
     RequestCancelNexusOperation(RequestCancelNexusOperation),
     AppendToStream(AppendToStream),
     FlushStream(FlushStream),
+    ReadStream(ReadStream),
 }
 
 impl TryFrom<WorkflowCommand> for WFCommand {
@@ -1715,6 +1716,7 @@ impl TryFrom<WorkflowCommand> for WFCommand {
             }
             workflow_command::Variant::AppendToStream(s) => WFCommandVariant::AppendToStream(s),
             workflow_command::Variant::FlushStream(s) => WFCommandVariant::FlushStream(s),
+            workflow_command::Variant::ReadStream(s) => WFCommandVariant::ReadStream(s),
         };
         Ok(Self {
             variant,

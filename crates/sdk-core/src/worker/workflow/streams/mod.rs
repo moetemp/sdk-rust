@@ -5,8 +5,10 @@
 //! [`WorkflowStreamState`] turns `AppendToStream` and `FlushStream` commands into the items that
 //! [`RunStreams`] pushes into the queues, in command order. It holds the state of each
 //! `FlushStream`, takes the answers of the flushes, and decides which activation delivers each
-//! `FlushStream` result. It does no I/O. `manager` runs the consumers of the queues, `marker`
-//! encodes the History markers, and `runtimes` holds the Worker's Stream runtimes and settings.
+//! `FlushStream` result. It also holds the `ReadStream` commands, whose rules are in `reads`. It
+//! does no I/O. `manager` runs the consumers of the queues and the Store calls of the reads,
+//! `marker` encodes the History markers, and `runtimes` holds the Worker's Stream runtimes and
+//! settings.
 //!
 //! # Workflow Task
 //!
@@ -55,10 +57,18 @@
 mod digest;
 pub(super) mod manager;
 pub(super) mod marker;
+mod read;
+mod reads;
 mod runtimes;
+#[cfg(test)]
+mod test_store;
 
 pub(crate) use manager::{StreamManager, StreamResolution};
-pub(crate) use marker::{StreamMarker, flush_job, marker_details, peeked_marker};
+pub(crate) use marker::{
+    ReadEntry, ReadMarker, StreamMarker, flush_job, marker_details, peeked_marker,
+};
+pub(crate) use read::read_job;
+pub(crate) use reads::ReadLimit;
 pub use runtimes::{StreamRuntimes, StreamRuntimesError, StreamSettings};
 
 use crate::{
@@ -69,7 +79,8 @@ use crate::{
     },
 };
 use futures_util::future::{AbortRegistration, Abortable};
-use manager::RunAppender;
+use manager::{ReadCall, RunAppender};
+use reads::{Read, TaskReads};
 use std::{
     collections::{BTreeMap, HashMap},
     mem,
@@ -77,7 +88,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Instant, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use temporalio_common::protos::{
     coresdk::{
@@ -102,6 +113,7 @@ use temporalio_streams::{
         producer::Kind, sdk::StreamRef,
     },
 };
+use tokio_util::task::AbortOnDropHandle;
 use tracing::Span;
 
 /// A Stream, by Store name and Stream id.
@@ -125,6 +137,10 @@ pub(crate) enum StreamItem {
     },
     /// The flush of a `FlushStream`.
     Flush { stream: StreamRef, flush_id: u64 },
+    /// The Store call of a read.
+    Read(ReadCall),
+    /// Stops the Store call of a read, by its read id.
+    StopRead(u64),
 }
 
 /// A command that waits for replay to end.
@@ -275,6 +291,12 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     items: Vec<StreamItem>,
     /// Maps `seq` to the result in History of a `FlushStream` that Workflow code hasn't issued yet.
     unmatched: HashMap<u32, StreamFlushMarkerData>,
+    /// The `seq` of the last `ReadStream` command. A new read's `seq` must be greater.
+    last_read: u32,
+    /// Maps `seq` to its `ReadStream`, until Workflow code receives its result.
+    reads: BTreeMap<u32, Read>,
+    /// What the read results of the current Workflow Task used of its limits.
+    task_reads: TaskReads,
 }
 
 impl WorkflowStreamState {
@@ -303,6 +325,9 @@ impl WorkflowStreamState {
             unanswered: BTreeMap::new(),
             items: vec![],
             unmatched: HashMap::new(),
+            last_read: 0,
+            reads: BTreeMap::new(),
+            task_reads: TaskReads::default(),
         }
     }
 
@@ -410,15 +435,26 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// Takes the answer to a pushed flush. A `FlushStream` takes its result, at position
-    /// `sub_index` among its activation's results. An answer to a flush that the run didn't push,
-    /// as for a run that was evicted and replaced, does nothing.
+    /// Takes the answer to a pushed flush or to the Store call of a read. A `FlushStream` or a
+    /// read takes its result, at position `sub_index` among its activation's results. An answer to
+    /// a flush or a call that the run didn't push, as for a run that was evicted and replaced, does
+    /// nothing.
     pub(crate) fn answered(
         &mut self,
         resolution: StreamResolution,
         sub_index: u32,
     ) -> Result<(), WFMachinesError> {
-        let StreamResolution { flush_id, flushed } = resolution;
+        let (flush_id, flushed) = match resolution {
+            StreamResolution::Flush { flush_id, flushed } => (flush_id, flushed),
+            StreamResolution::Read {
+                seq,
+                read_id,
+                answer,
+            } => {
+                self.read_answered(seq, read_id, answer, sub_index);
+                return Ok(());
+            }
+        };
         let Some(Unanswered {
             stream,
             covers,
@@ -471,23 +507,25 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// The number of live results waiting for the next activation.
+    /// The number of live results waiting for an activation.
     pub(in crate::worker::workflow) fn waiting_results(&self) -> usize {
         let answered = self.flushes.values();
-        answered
+        let flushes = answered
             .filter(|flush| matches!(flush.state, FlushState::Answered(_)))
-            .count()
+            .count();
+        flushes + self.answered_reads()
     }
 
-    /// Whether the activation with index `activation` has a `FlushStream` result to deliver.
+    /// Whether the activation with index `activation` has a `FlushStream` or read result to
+    /// deliver.
     pub(in crate::worker::workflow) fn has_jobs(&self, activation: u64) -> bool {
         // A run that stopped its deliveries delivers no result, not even one from History.
         self.work == Work::Running
-            && self.flushes.values().any(|flush| match &flush.state {
+            && (self.flushes.values().any(|flush| match &flush.state {
                 FlushState::Answered(_) => true,
                 FlushState::Recorded(data) => data.activation_index <= activation,
                 FlushState::WaitsForHistory | FlushState::Queued => false,
-            })
+            }) || !self.deliverable_reads(activation).0.is_empty())
     }
 
     /// Takes the `FlushStream` results for the activation with index `activation`, in `seq`
@@ -572,7 +610,7 @@ impl WorkflowStreamState {
     }
 
     /// Once replay is over, pushes each held command that History doesn't settle, in command
-    /// order.
+    /// order. Then starts each read that waits, also when a new Workflow Task opens.
     pub(crate) fn start_unrecorded_operations(&mut self) -> Result<(), WFMachinesError> {
         for held in mem::take(&mut self.held) {
             match held {
@@ -605,16 +643,18 @@ impl WorkflowStreamState {
                 }
             }
         }
-        Ok(())
+        self.start_waiting_reads()
     }
 
     /// Stops the deliveries when a command ends the Workflow. A `FlushStream` result that Workflow
-    /// code hasn't received is dropped, so the refusals that it covers fail the completion.
+    /// code hasn't received is dropped, so the refusals that it covers fail the completion. A read
+    /// with no delivered result is dropped too.
     pub(crate) fn end_workflow(&mut self) {
         if self.work != Work::Running {
             return;
         }
         self.work = Work::Ended;
+        self.drop_reads();
         self.flushes.clear();
         self.unmatched.clear();
         self.held.retain(|held| matches!(held, Held::Append { .. }));
@@ -630,6 +670,8 @@ impl WorkflowStreamState {
         self.unanswered.clear();
         self.items.clear();
         self.unmatched.clear();
+        self.reads.clear();
+        self.task_reads = TaskReads::default();
     }
 
     /// The number of flushes without an answer, which keep the Workflow Task open as running
@@ -639,8 +681,8 @@ impl WorkflowStreamState {
     }
 
     /// Whether a completion must force another Workflow Task for the run's Stream work. That holds
-    /// while a flush is unanswered, Workflow code waits for a `FlushStream` result, or an append
-    /// isn't settled.
+    /// while a flush is unanswered, Workflow code waits for a `FlushStream` result, an append
+    /// isn't settled, or a read needs the next Workflow Task.
     pub(crate) fn needs_next_task(&self) -> bool {
         self.work != Work::Abandoned
             && (!self.unanswered.is_empty()
@@ -648,7 +690,8 @@ impl WorkflowStreamState {
                 || self
                     .streams
                     .values()
-                    .any(|progress| progress.issued > progress.mark()))
+                    .any(|progress| progress.issued > progress.mark())
+                || self.reads_need_next_task())
     }
 
     /// Whether the command that ends the Workflow waits for the appends before it. No completion
@@ -870,6 +913,8 @@ pub(super) struct RunStreams {
     /// reported with every flush of that queue answered. So an append can be written after its
     /// Workflow Task completed at the heartbeat.
     appenders: HashMap<StreamKey, RunAppender>,
+    /// The Store calls of the run's reads, by read id. Dropping a handle stops its call.
+    reads: HashMap<u64, AbortOnDropHandle<()>>,
 }
 
 impl RunStreams {
@@ -878,12 +923,15 @@ impl RunStreams {
             manager,
             run_id: basics.run_id.clone(),
             appenders: HashMap::new(),
+            reads: HashMap::new(),
         }
     }
 
     /// Pushes `items` into their queues, in order, and opens a queue at the first item of its
-    /// Stream.
-    pub(super) fn push(&mut self, items: Vec<StreamItem>) {
+    /// Stream. Starts and stops the Store calls of reads, and a read's call ends after the read
+    /// time that `read_time` returns.
+    pub(super) fn push(&mut self, items: Vec<StreamItem>, mut read_time: impl FnMut() -> Duration) {
+        self.reads.retain(|_, call| !call.is_finished());
         for item in items {
             match item {
                 StreamItem::Append {
@@ -899,14 +947,23 @@ impl RunStreams {
                 StreamItem::Flush { stream, flush_id } => {
                     self.appender(&stream).flush(flush_id, None);
                 }
+                StreamItem::Read(call) => {
+                    let read_id = call.read_id;
+                    let started = self.manager.read(&self.run_id, call, read_time());
+                    self.reads.insert(read_id, started);
+                }
+                StreamItem::StopRead(read_id) => {
+                    self.reads.remove(&read_id);
+                }
             }
         }
     }
 
-    /// Ends the run's queues and stops their consumers. Items still queued are never written. The
-    /// run's machines keep their state.
+    /// Ends the run's queues and stops their consumers and the Store calls of its reads. Items
+    /// still queued are never written. The run's machines keep their state.
     pub(super) fn close(&mut self) {
         self.appenders.clear();
+        self.reads.clear();
     }
 
     /// Ends each queue whose flushes are all answered. Every pushed item has its flush in

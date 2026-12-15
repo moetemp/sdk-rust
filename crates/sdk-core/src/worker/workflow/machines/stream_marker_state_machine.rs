@@ -3,10 +3,11 @@
 //! Each `FlushStream` has one `core_stream_flush` marker, in the activation that delivers its
 //! result, with the index of that activation. A Workflow Task completion also records a
 //! `core_stream_flush` marker with `seq` 0 for each Stream with an append that no marker of the
-//! Workflow Task covers.
+//! Workflow Task covers. Each Workflow Task that delivers read results has one `core_stream_read`
+//! marker, whose command gains the entries of each later delivery until the completion.
 //!
 //! Each command sent to the server has one machine. This one owns a marker command and checks
-//! that the marker in History has its `seq`. Replay sends the same marker commands for the results
+//! that the marker in History has its data. Replay sends the same marker commands for the results
 //! of `FlushStream` as the first run, built from the results that lookahead found. It sends no
 //! marker with `seq` 0, so `WorkflowMachines` applies such an event with no command.
 
@@ -16,35 +17,53 @@ use super::{
 };
 use crate::worker::workflow::{
     WFMachinesError,
-    streams::{StreamMarker, marker_details, peeked_marker},
+    streams::{ReadEntry, StreamMarker, marker_details, peeked_marker},
 };
+use std::collections::HashMap;
 use temporalio_common::protos::{
-    constants::STREAM_FLUSH_MARKER_NAME,
-    coresdk::external_data::StreamFlushMarkerData,
-    temporal::api::{command::v1::RecordMarkerCommandAttributes, enums::v1::CommandType},
+    constants::{STREAM_FLUSH_MARKER_NAME, STREAM_READ_MARKER_NAME},
+    temporal::api::{
+        command::v1::RecordMarkerCommandAttributes, common::v1::Payloads, enums::v1::CommandType,
+    },
 };
 
 fsm! {
     pub(super) name StreamMarkerMachine;
     command StreamMarkerCommand;
     error WFMachinesError;
-    shared_state u32;
+    shared_state StreamMarker;
 
     Created --(CommandRecordMarker) --> CommandIssued;
-    CommandIssued --(MarkerRecorded(u32), shared on_marker_recorded) --> MarkerCommandRecorded;
+    CommandIssued --(MarkerRecorded(StreamMarker), shared on_marker_recorded)
+      --> MarkerCommandRecorded;
 }
 
-/// The machine and command for a marker recording `data`.
-pub(super) fn stream_marker(data: StreamFlushMarkerData) -> NewMachineWithCommand {
-    let seq = data.seq;
+/// The machine and command for a marker recording `marker`.
+pub(super) fn stream_marker(marker: StreamMarker) -> NewMachineWithCommand {
+    let marker_name = match marker {
+        StreamMarker::Flush(_) => STREAM_FLUSH_MARKER_NAME,
+        StreamMarker::Read(_) => STREAM_READ_MARKER_NAME,
+    };
     let attrs = RecordMarkerCommandAttributes {
-        marker_name: STREAM_FLUSH_MARKER_NAME.to_owned(),
-        details: marker_details(&StreamMarker::Flush(data)),
+        marker_name: marker_name.to_owned(),
+        details: marker_details(&marker),
         ..Default::default()
     };
     NewMachineWithCommand {
         command: attrs.into(),
-        machine: StreamMarkerMachine::from_parts(Created.into(), seq).into(),
+        machine: StreamMarkerMachine::from_parts(Created.into(), marker).into(),
+    }
+}
+
+impl StreamMarkerMachine {
+    /// Adds `reads` to the entries of a read marker whose command the run hasn't reported yet.
+    /// Returns the details of the command with them.
+    pub(super) fn add_reads(&mut self, reads: Vec<ReadEntry>) -> HashMap<String, Payloads> {
+        let StreamMarker::Read(marker) = &mut self.shared_state else {
+            panic!("Only a read marker takes read entries");
+        };
+        marker.reads.extend(reads);
+        marker_details(&self.shared_state)
     }
 }
 
@@ -69,17 +88,35 @@ impl From<Created> for CommandIssued {
 impl CommandIssued {
     fn on_marker_recorded(
         self,
-        sent: &mut u32,
-        recorded: u32,
+        sent: &mut StreamMarker,
+        recorded: StreamMarker,
     ) -> StreamMarkerMachineTransition<MarkerCommandRecorded> {
         if recorded == *sent {
             return TransitionResult::default();
         }
-        // Changed Workflow code issued a `FlushStream` in another activation than History has.
-        TransitionResult::Err(WFMachinesError::Nondeterminism(format!(
-            "History has the marker of Stream flush {recorded}, and this run sent the marker of \
-             Stream flush {sent}"
-        )))
+        let message = match (&recorded, &*sent) {
+            // Changed Workflow code issued a `FlushStream` in another activation than History has.
+            (StreamMarker::Flush(recorded), StreamMarker::Flush(sent)) => format!(
+                "History has the marker of Stream flush {}, and this run sent the marker of \
+                 Stream flush {}",
+                recorded.seq, sent.seq
+            ),
+            // Changed Workflow code issued other reads, or received their results in other
+            // activations, than History has.
+            (StreamMarker::Read(recorded), StreamMarker::Read(sent)) => {
+                let pairs = recorded.reads.iter().zip(&sent.reads);
+                let at = pairs
+                    .take_while(|(recorded, sent)| recorded == sent)
+                    .count();
+                format!(
+                    "History has the Stream read marker entry {:?} at {at}, and this run sent {:?}",
+                    recorded.reads.get(at),
+                    sent.reads.get(at)
+                )
+            }
+            _ => "History has a Stream marker of another kind than this run sent".to_string(),
+        };
+        TransitionResult::Err(WFMachinesError::Nondeterminism(message))
     }
 }
 
@@ -98,8 +135,8 @@ impl TryFrom<HistEventData> for StreamMarkerMachineEvents {
 
     fn try_from(e: HistEventData) -> Result<Self, Self::Error> {
         match peeked_marker(&e.event).transpose()? {
-            Some(StreamMarker::Flush(data)) => Ok(Self::MarkerRecorded(data.seq)),
-            _ => Err(WFMachinesError::Nondeterminism(format!(
+            Some(marker) => Ok(Self::MarkerRecorded(marker)),
+            None => Err(WFMachinesError::Nondeterminism(format!(
                 "StreamMarkerMachine does not handle {}",
                 e.event
             ))),
