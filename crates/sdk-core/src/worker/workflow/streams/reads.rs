@@ -899,6 +899,36 @@ mod tests {
         assert!(ids.contains(&again) && ids.contains(&outage) && !ids.contains(&running));
     }
 
+    // A read command with any invalid field is refused as fatal. A valid read sets the seq first,
+    // so the seq check doesn't hide the field under test.
+    #[test]
+    fn an_invalid_read_command_is_refused() {
+        for seed in 0..60 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut state = state();
+            state.read(command(1, "s"), false).unwrap();
+            state.take_items();
+            let mut bad = command(2, "s");
+            match rng.random_range(0..5) {
+                0 => bad.seq = rng.random_range(0..=1),
+                1 => bad.stream = None,
+                2 => bad.max_records = -rng.random_range(1..=i32::MAX),
+                3 => bad.max_bytes = -rng.random_range(1..=i64::MAX),
+                _ => {
+                    bad.wait = Some(prost_types::Duration {
+                        seconds: -1,
+                        nanos: 0,
+                    })
+                }
+            }
+            let error = state.read(bad, false).unwrap_err();
+            assert!(
+                matches!(error, WFMachinesError::Fatal(_)),
+                "seed {seed}: {error:?}"
+            );
+        }
+    }
+
     /// Returns the mode of each Store call that `state` started.
     fn modes(state: &mut WorkflowStreamState) -> Vec<(u32, ReadMode)> {
         let items = state.take_items().into_iter();
@@ -1025,5 +1055,27 @@ mod tests {
             !left.is_zero() && left <= Duration::from_millis(250),
             "{left:?}"
         );
+    }
+
+    // The read time never reaches the heartbeat of a Workflow Task. One task keeps the end it set,
+    // and the next task resets it, so each task gives a read its own read time.
+    #[test]
+    fn the_read_time_stays_under_the_heartbeat_and_resets_per_task() {
+        let mut limit = ReadLimit::default();
+        let (now, timeout) = (Instant::now(), Duration::from_secs(10));
+        let bound =
+            timeout.mul_f64(f64::from(WFT_HEARTBEAT_TIMEOUT_FRACTION) * HEARTBEAT_READ_MARGIN);
+        let left = limit.left(Some(Duration::from_secs(60)), now, timeout);
+        assert!(
+            left <= bound && left + Duration::from_secs(1) >= bound,
+            "{left:?}"
+        );
+        // The same task keeps the end, so a later call returns no more read time.
+        let again = limit.left(Some(Duration::from_secs(60)), now, timeout);
+        assert!(again <= left, "{again:?} {left:?}");
+        // The next task resets the end, so a short read time applies in full.
+        limit.reset();
+        let fresh = limit.left(Some(Duration::from_millis(250)), Instant::now(), timeout);
+        assert!(fresh > Duration::from_millis(150) && fresh <= Duration::from_millis(250));
     }
 }

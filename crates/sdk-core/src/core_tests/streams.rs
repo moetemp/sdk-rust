@@ -2930,6 +2930,53 @@ async fn a_completion_with_work_for_the_server_delivers_what_its_check_finds() {
     assert_eq!(store.reads().last().unwrap().wait, None);
 }
 
+// A read that waits on an empty Stream ends at its read time. Workflow code receives an empty page
+// marked `wait_cut`, and the read marker records the cut page with no Records.
+#[tokio::test]
+async fn a_read_cut_by_its_read_time_delivers_and_records_a_wait_cut_page() {
+    let store = store(&["s"]).await;
+    let mut opts = StartOpts::new(&store);
+    opts.configure = |wc| {
+        let runtimes = wc.stream_runtimes.clone();
+        wc.stream_runtimes = runtimes.with_read_time(Duration::from_millis(200)).unwrap();
+    };
+    let run = start(history(Duration::from_secs(60)), opts);
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![read(1, "s", &[], Duration::from_secs(60))],
+        _ => vec![complete()],
+    };
+    let jobs = run.drive(workflow).await;
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    let page = jobs.iter().flatten().find_map(|job| match job {
+        Job::ResolveStreamRead(result) if result.seq == 1 => result.status.clone(),
+        _ => None,
+    });
+    let Some(resolve_stream_read::Status::Page(page)) = page else {
+        panic!("{jobs:?}");
+    };
+    assert!(page.records.is_empty() && page.wait_cut, "{page:?}");
+    let sent = run.sent();
+    let entry = sent
+        .iter()
+        .flat_map(read_markers)
+        .flat_map(|marker| marker.reads)
+        .find(|entry| entry.seq == 1)
+        .unwrap_or_else(|| panic!("{sent:?}"));
+    let Some(stream_read_result::Result::Page(recorded)) = entry.result else {
+        panic!("{entry:?}");
+    };
+    assert!(
+        recorded.record_count == 0 && recorded.wait_cut,
+        "{recorded:?}"
+    );
+    // The Store waited for a share of the read time, less than the whole.
+    let wait: Duration = store.reads()[0].wait.unwrap().try_into().unwrap();
+    assert!(
+        !wait.is_zero() && wait < Duration::from_millis(200),
+        "{wait:?}"
+    );
+}
+
 // After an empty page, the next read from the same Stream and offset runs as a check. When the
 // check finds nothing, the read waits for the next Workflow Task, so a loop that reads again after
 // each empty page records one empty entry and holds the Workflow Task for one wait at most.
