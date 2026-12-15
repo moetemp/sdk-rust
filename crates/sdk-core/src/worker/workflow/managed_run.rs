@@ -15,7 +15,8 @@ use crate::{
             WftFailureKind, WorkflowTaskInfo,
             history_update::HistoryPaginator,
             machines::{NextTask, WorkflowMachines},
-            streams::{ReadLimit, RunStreams, StreamManager},
+            streams::{ReadLimit, RunStreams, StreamManager, is_stream_replay_failure},
+            wft_extraction::FetchedPage,
         },
     },
 };
@@ -546,12 +547,11 @@ impl ManagedRun {
                 versioning_behavior,
             };
 
-            // Verify we can actually apply the next workflow task, which will happen as part of
-            // applying the completion to machines. If we can't, return early indicating we need
-            // to fetch a page.
+            // The next Workflow Task may need a History page or the Records of a replay read before
+            // the completion can apply it. The completion then waits and asks for what it needs.
             if !is_forced_failure && !self.wfm.ready_to_apply_next_wft() {
                 return if let Some(paginator) = self.paginator.take() {
-                    debug!("Need to fetch a history page before next WFT can be applied");
+                    debug!("Need to fetch more before the next Workflow Task can be applied");
                     self.completion_waiting_on_page_fetch = Some(rac);
                     Err(Box::new(NextPageReq {
                         paginator,
@@ -611,7 +611,7 @@ impl ManagedRun {
     /// attached with another fetch request if needed.
     pub(super) fn fetched_page_completion(
         &mut self,
-        update: HistoryUpdate,
+        update: FetchedPage,
         paginator: HistoryPaginator,
     ) -> RunUpdateAct {
         let res = self._fetched_page_completion(update, paginator);
@@ -619,7 +619,7 @@ impl ManagedRun {
     }
     fn _fetched_page_completion(
         &mut self,
-        update: HistoryUpdate,
+        update: FetchedPage,
         paginator: HistoryPaginator,
     ) -> Result<Option<FulfillableActivationComplete>, RunUpdateErr> {
         self.paginator = Some(paginator);
@@ -692,18 +692,33 @@ impl ManagedRun {
             WftFailureKind::LegacyQuery
         };
 
+        // Only a failure Core made is a Stream replay error, even if lang's failure has the same
+        // type.
+        let error_type = if matches!(cause, WorkflowTaskFailedCause::NonDeterministicError) {
+            Some(WorkflowErrorType::Nondeterminism)
+        } else if is_auto_fail && is_stream_replay_failure(&failure) {
+            Some(WorkflowErrorType::StreamReplay)
+        } else {
+            None
+        };
         // Check if we should fail the workflow instead of the WFT because of user's preferences.
         // Only done on the first attempt: if that attempt's completion didn't reach the server,
         // later attempts fall through to the normal task failure path, which won't re-report.
         if kind == WftFailureKind::Task
             && attempt <= 1
-            && matches!(cause, WorkflowTaskFailedCause::NonDeterministicError)
-            && self.config.should_fail_workflow(
-                &self.wfm.machines.workflow_type,
-                &WorkflowErrorType::Nondeterminism,
-            )
+            && let Some(error_type) = error_type
+            && self
+                .config
+                .should_fail_workflow(&self.wfm.machines.workflow_type, &error_type)
         {
-            warn!(failure=?failure, "Failing workflow due to nondeterminism error");
+            match error_type {
+                WorkflowErrorType::Nondeterminism => {
+                    warn!(failure=?failure, "Failing workflow due to nondeterminism error")
+                }
+                WorkflowErrorType::StreamReplay => {
+                    warn!(failure=?failure, "Failing workflow due to a Stream replay error")
+                }
+            }
             return self
                 .successful_completion(
                     vec![WFCommand::new(WFCommandVariant::FailWorkflow(
@@ -794,7 +809,7 @@ impl ManagedRun {
     fn _process_completion(
         &mut self,
         completion: RunActivationCompletion,
-        update_from_new_page: Option<HistoryUpdate>,
+        update_from_new_page: Option<FetchedPage>,
     ) -> Result<Option<FulfillableActivationComplete>, RunUpdateErr> {
         let completing_heartbeat_autocomplete =
             matches!(self.activation, Some(OutstandingActivation::Autocomplete))
@@ -831,8 +846,12 @@ impl ManagedRun {
             // Send commands from lang into the machines then check if the workflow run needs
             // another activation and mark it if so
             self.wfm.push_commands_and_iterate(completion.commands)?;
-            if let Some(update) = update_from_new_page {
-                self.wfm.feed_history_from_new_page(update)?;
+            match update_from_new_page {
+                Some(FetchedPage::History(update)) => self.wfm.machines.add_history_page(update),
+                Some(FetchedPage::StreamRecords(reads)) => {
+                    self.wfm.machines.add_stream_reads(reads)
+                }
+                None => {}
             }
             // Don't bother applying the next task if we're evicting at the end of this activation
             // or are otherwise broken. After a forced failure, lang sent none of the commands the
@@ -1766,12 +1785,6 @@ impl WorkflowManager {
             self.apply_deferred_local_resolutions()?;
         }
         self.get_next_activation()
-    }
-
-    /// Update the machines with some events from fetching another page of history. Does *not*
-    /// attempt to pull the next activation, unlike [Self::new_work_from_server].
-    fn feed_history_from_new_page(&mut self, update: HistoryUpdate) -> Result<()> {
-        self.machines.new_history_from_server(update)
     }
 
     /// Let this workflow know that something we've been waiting locally on has resolved, like a

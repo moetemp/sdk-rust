@@ -31,10 +31,7 @@
 //! so it ignores positions and queues Local Activity results in marker order. Markers from older
 //! Core versions have no position either.
 
-use temporalio_common::protos::{
-    coresdk::external_data::StreamFlushMarkerData,
-    temporal::api::{enums::v1::EventType, history::v1::HistoryEvent},
-};
+use temporalio_common::protos::temporal::api::{enums::v1::EventType, history::v1::HistoryEvent};
 
 /// Counts the activations of the current Workflow Task. See the module docs.
 #[derive(Default)]
@@ -76,11 +73,11 @@ impl ActivationOrder {
         }
     }
 
-    pub(super) fn observe_stream_marker(&mut self, marker: &StreamFlushMarkerData) {
+    pub(super) fn observe_stream_marker(&mut self, counts_earlier_tasks: bool) {
         self.has_stream_marker = true;
         // A cached run delivered the results of this Workflow Task after the jobs of the earlier
         // Workflow Tasks. A Worker that applied the same batch delivered them at their indexes.
-        self.holds_results = self.earlier_tasks && !marker.counts_earlier_tasks;
+        self.holds_results = self.earlier_tasks && !counts_earlier_tasks;
     }
 
     /// True if the indexes that this Workflow Task records count earlier Workflow Tasks too.

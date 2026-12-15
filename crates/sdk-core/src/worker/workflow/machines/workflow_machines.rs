@@ -45,8 +45,8 @@ use crate::{
             },
             nondeterminism,
             streams::{
-                ReadMarker, StreamMarker, WorkflowStreamState, WorkflowTask, flush_job,
-                peeked_marker, read_job,
+                ReadMarker, ReplayReads, StreamMarker, WorkflowStreamState, WorkflowTask,
+                flush_job, peeked_marker, read_job,
             },
         },
     },
@@ -427,14 +427,40 @@ impl WorkflowMachines {
         Ok(())
     }
 
-    pub(crate) fn new_history_from_server(&mut self, mut update: HistoryUpdate) -> Result<()> {
+    pub(crate) fn new_history_from_server(&mut self, update: HistoryUpdate) -> Result<()> {
         self.note_wft_events(update.get_events());
+        self.install_history(update);
+        self.apply_next_wft_from_history()?;
+        Ok(())
+    }
+
+    /// Adds a fetched History page. The page carries no Records, so the Records a replay has already
+    /// read are kept.
+    pub(crate) fn add_history_page(&mut self, mut page: HistoryUpdate) {
+        self.note_wft_events(page.get_events());
+        if let Some(mut reads) = self.last_history_from_server.stream_reads.take() {
+            if let Some(next) = page.stream_reads.take() {
+                reads.extend(next);
+            }
+            page.stream_reads = Some(reads);
+        }
+        self.install_history(page);
+    }
+
+    fn install_history(&mut self, mut update: HistoryUpdate) {
         update.chunking_disabled |= self.last_history_from_server.chunking_disabled;
         self.last_history_from_server = update;
         self.replaying = self.preparing_legacy_query
             || self.last_history_from_server.previous_wft_started_id > 0;
-        self.apply_next_wft_from_history()?;
-        Ok(())
+    }
+
+    /// Adds the Records that a replay read for the next read markers.
+    pub(crate) fn add_stream_reads(&mut self, reads: ReplayReads) {
+        if let Some(held) = &mut self.last_history_from_server.stream_reads {
+            held.extend(reads);
+        } else {
+            self.last_history_from_server.stream_reads = Some(reads);
+        }
     }
 
     /// Let this workflow know that something we've been waiting locally on has resolved, like a
@@ -1166,6 +1192,8 @@ impl WorkflowMachines {
             LocalActivityMarker(Box<CompleteLocalActivityData>),
             ProtocolMessage(IncomingProtocolMessage),
             StreamMarker(StreamFlushMarkerData),
+            /// A read marker and its event id, which finds the Records replay read for it.
+            StreamReadMarker(i64, ReadMarker),
         }
         let mut delayed_actions = vec![];
         // Scan through to the next WFT, searching for any patch / la markers, so that we can
@@ -1202,16 +1230,18 @@ impl WorkflowMachines {
                     return Err(fatal!("Local activity marker was unparsable: {e:?}"));
                 }
             } else if let Some(marker) = peeked_marker(e) {
-                let StreamMarker::Flush(data) = marker? else {
-                    // This Worker takes no `ReadStream` command, so no read waits for a recorded
-                    // result.
-                    return Err(fatal!(
-                        "The Stream marker is a `core_stream_read` marker, which this Worker \
-                         can't replay"
-                    ));
-                };
-                self.activation_order.observe_stream_marker(&data);
-                delayed_actions.push(DelayedAction::StreamMarker(data));
+                match marker? {
+                    StreamMarker::Flush(data) => {
+                        self.activation_order
+                            .observe_stream_marker(data.counts_earlier_tasks);
+                        delayed_actions.push(DelayedAction::StreamMarker(data));
+                    }
+                    StreamMarker::Read(data) => {
+                        self.activation_order
+                            .observe_stream_marker(data.counts_earlier_tasks);
+                        delayed_actions.push(DelayedAction::StreamReadMarker(e.event_id, data));
+                    }
+                }
             } else if let Some(
                 history_event::Attributes::WorkflowExecutionUpdateAcceptedEventAttributes(ref atts),
             ) = e.attributes
@@ -1250,6 +1280,11 @@ impl WorkflowMachines {
                 }
                 DelayedAction::StreamMarker(data) => {
                     self.streams.peeked(data)?;
+                }
+                DelayedAction::StreamReadMarker(event_id, data) => {
+                    let reads = self.last_history_from_server.stream_reads.as_mut();
+                    let records = reads.map(|reads| reads.take(event_id)).unwrap_or_default();
+                    self.streams.peeked_read(data, records)?;
                 }
             }
         }

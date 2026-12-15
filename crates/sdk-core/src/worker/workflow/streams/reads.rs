@@ -47,7 +47,8 @@
 use super::{
     StreamItem, StreamKey, Work, WorkflowStreamState, checked, key,
     manager::{ReadCall, ReadMode, ReadOutcome},
-    marker::{ReadEntry, ReadResult},
+    marker::{ReadEntry, ReadMarker, ReadResult},
+    replay::MarkerReads,
 };
 use crate::worker::workflow::{WFMachinesError, WFT_HEARTBEAT_TIMEOUT_FRACTION};
 use prost::Message;
@@ -149,6 +150,9 @@ enum ReadState {
     Outage(u64),
     /// The Store answered. The entry of the marker waits for its activation, with the Records.
     Answered(ReadEntry, Vec<StreamRecord>),
+    /// A replay read the recorded entry from History and the Records from the Store again. The
+    /// entry waits for its recorded activation, with the re-read Records.
+    Recorded(ReadEntry, Vec<StreamRecord>),
 }
 
 /// Whether the reads of the run can start and deliver results.
@@ -289,7 +293,11 @@ impl WorkflowStreamState {
             .min(room),
             wait: None,
         };
-        let state = if held {
+        let state = if let Some((entry, records)) = self.unmatched_reads.remove(&seq) {
+            // Lookahead already found the recorded result of this read, so it doesn't call the
+            // Store.
+            ReadState::Recorded(entry, records)
+        } else if held {
             ReadState::WaitsForReplay
         } else {
             self.runtimes.check_store(&stream)?;
@@ -345,6 +353,46 @@ impl WorkflowStreamState {
         read.state = ReadState::Answered(entry, answer.records);
     }
 
+    /// Takes a read marker found during History lookahead, with the Records that replay read for
+    /// its entries. Each result goes to its read, which can wait from an earlier Workflow Task, or
+    /// waits for the command if Workflow code hasn't issued it yet. A changed or missing Record
+    /// fails the Workflow Task.
+    pub(crate) fn peeked_read(
+        &mut self,
+        marker: ReadMarker,
+        mut records: MarkerReads,
+    ) -> Result<(), WFMachinesError> {
+        for (index, entry) in marker.reads.into_iter().enumerate() {
+            let records = match records.get_mut(index).and_then(Option::take) {
+                Some(result) => result?,
+                // An entry with no Records, such as an empty page, a cut page or a failure.
+                None => vec![],
+            };
+            let seq = entry.seq;
+            if let Some(read) = self.reads.get_mut(&seq) {
+                read.state = ReadState::Recorded(entry, records);
+            } else if seq <= self.last_read {
+                return Err(WFMachinesError::Fatal(format!(
+                    "History has a result of Stream read {seq}, which isn't waiting for one"
+                )));
+            } else {
+                self.unmatched_reads.insert(seq, (entry, records));
+            }
+        }
+        Ok(())
+    }
+
+    /// The recorded activation index of the first read result that a replay still has to deliver.
+    pub(super) fn next_recorded_activation(&self) -> Option<u64> {
+        self.reads
+            .values()
+            .filter_map(|read| match &read.state {
+                ReadState::Recorded(entry, _) => Some(entry.activation_index),
+                _ => None,
+            })
+            .min()
+    }
+
     /// The number of read results waiting for an activation.
     pub(super) fn answered_reads(&self) -> usize {
         let reads = self.reads.values();
@@ -383,7 +431,10 @@ impl WorkflowStreamState {
                 ReadState::Running(id) | ReadState::Checking(id) | ReadState::Outage(id) => {
                     Some(id)
                 }
-                ReadState::WaitsForReplay | ReadState::Waiting | ReadState::Answered(..) => None,
+                ReadState::WaitsForReplay
+                | ReadState::Waiting
+                | ReadState::Answered(..)
+                | ReadState::Recorded(..) => None,
             })
             .collect()
     }
@@ -406,7 +457,11 @@ impl WorkflowStreamState {
         self.reads.values().any(|read| match read.state {
             ReadState::Answered(..) | ReadState::Outage(_) => true,
             ReadState::Waiting => held_back,
-            ReadState::WaitsForReplay | ReadState::Running(_) | ReadState::Checking(_) => false,
+            // A replayed result waits for its activation, which replay reaches on its own.
+            ReadState::WaitsForReplay
+            | ReadState::Running(_)
+            | ReadState::Checking(_)
+            | ReadState::Recorded(..) => false,
         })
     }
 
@@ -449,6 +504,14 @@ impl WorkflowStreamState {
         if self.read_task != ReadTask::Open {
             return false;
         }
+        // A replayed result delivers at its recorded activation, so the limits don't hold it.
+        let recorded = self.reads.values().any(|read| {
+            matches!(&read.state,
+                ReadState::Recorded(entry, _) if entry.activation_index <= activation)
+        });
+        if recorded {
+            return true;
+        }
         let answered = self.reads.values().filter_map(|read| match &read.state {
             ReadState::Answered(entry, _) => Some(entry),
             _ => None,
@@ -462,6 +525,23 @@ impl WorkflowStreamState {
     pub(super) fn deliverable_reads(&self, activation: u64) -> (Vec<u32>, TaskReads) {
         if self.read_task != ReadTask::Open {
             return (vec![], self.task_reads.clone());
+        }
+        // A replayed result delivers at its recorded activation, in sub-index order, with no limit
+        // check. The original run already fit it, and the marker is rebuilt from the entries.
+        let mut recorded: Vec<(u32, &ReadEntry)> = self
+            .reads
+            .iter()
+            .filter_map(|(seq, read)| match &read.state {
+                ReadState::Recorded(entry, _) if entry.activation_index <= activation => {
+                    Some((*seq, entry))
+                }
+                _ => None,
+            })
+            .collect();
+        if !recorded.is_empty() {
+            recorded.sort_unstable_by_key(|(_, entry)| entry.activation_sub_index);
+            let seqs = recorded.into_iter().map(|(seq, _)| seq).collect();
+            return (seqs, self.task_reads.clone());
         }
         let mut answered: Vec<(u32, &ReadEntry)> = self
             .reads
@@ -502,12 +582,18 @@ impl WorkflowStreamState {
                 .reads
                 .remove(&seq)
                 .expect("A deliverable read is present");
-            let ReadState::Answered(entry, records) = read.state else {
-                unreachable!("A deliverable read is answered");
-            };
-            let entry = ReadEntry {
-                activation_index: activation,
-                ..entry
+            let (entry, records) = match read.state {
+                // A live result takes the index of the activation that delivers it.
+                ReadState::Answered(entry, records) => (
+                    ReadEntry {
+                        activation_index: activation,
+                        ..entry
+                    },
+                    records,
+                ),
+                // A replayed result keeps its recorded activation index and sub index.
+                ReadState::Recorded(entry, records) => (entry, records),
+                _ => unreachable!("A deliverable read is answered or recorded"),
             };
             results.push((entry, records));
         }

@@ -233,6 +233,16 @@ pub(crate) fn peeked_marker(event: &HistoryEvent) -> Option<Result<StreamMarker,
     }
 }
 
+/// Whether `event` records a Stream read marker, without decoding it. Replay uses this to find the
+/// markers whose Records it must read before the machines apply the events.
+pub(crate) fn is_read_marker(event: &HistoryEvent) -> bool {
+    matches!(
+        event.attributes.as_ref(),
+        Some(history_event::Attributes::MarkerRecordedEventAttributes(marker))
+            if marker.marker_name == STREAM_READ_MARKER_NAME
+    )
+}
+
 fn bad(why: String) -> WFMachinesError {
     WFMachinesError::Fatal(format!("The Stream marker {why}"))
 }

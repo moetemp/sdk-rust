@@ -1872,6 +1872,8 @@ pub enum CompleteNexusError {
 pub enum WorkflowErrorType {
     /// A nondeterminism error
     Nondeterminism,
+    /// A replay couldn't deliver the same Stream Records as the original run.
+    StreamReplay,
 }
 
 /// This trait allows users to customize the performance characteristics of workers dynamically.

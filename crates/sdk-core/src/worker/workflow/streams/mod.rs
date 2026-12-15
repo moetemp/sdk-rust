@@ -59,6 +59,7 @@ pub(super) mod manager;
 pub(super) mod marker;
 mod read;
 mod reads;
+mod replay;
 mod runtimes;
 #[cfg(test)]
 mod test_store;
@@ -69,7 +70,18 @@ pub(crate) use marker::{
 };
 pub(crate) use read::read_job;
 pub(crate) use reads::ReadLimit;
+pub(in crate::worker::workflow) use replay::{REPLAY_READ_RUNS, StreamRecordsReq};
+pub(crate) use replay::{
+    ReplayReader, ReplayReads, is_stream_replay_failure, set_replay_failure_type,
+};
 pub use runtimes::{StreamRuntimes, StreamRuntimesError, StreamSettings};
+
+#[cfg(test)]
+pub(crate) use digest::digest;
+#[cfg(test)]
+pub(crate) use marker::ReadResult;
+#[cfg(test)]
+pub(crate) use read::record_bytes;
 
 use crate::{
     abstractions::dbg_panic,
@@ -109,8 +121,8 @@ use temporalio_streams::{
     attempt::attempt_key,
     ids::validate_stream_id,
     proto::{
-        AppendRecord, AppendRecordsRequest, Producer, StreamErrorReason, WorkflowProducer,
-        producer::Kind, sdk::StreamRef,
+        AppendRecord, AppendRecordsRequest, Producer, StreamErrorReason, StreamRecord,
+        WorkflowProducer, producer::Kind, sdk::StreamRef,
     },
 };
 use tokio_util::task::AbortOnDropHandle;
@@ -295,6 +307,9 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     last_read: u32,
     /// Maps `seq` to its `ReadStream`, until Workflow code receives its result.
     reads: BTreeMap<u32, Read>,
+    /// Maps `seq` to the recorded result and re-read Records of a read that lookahead found before
+    /// Workflow code issued the command.
+    unmatched_reads: HashMap<u32, (ReadEntry, Vec<StreamRecord>)>,
     /// What the read results of the current Workflow Task used of its limits.
     task_reads: TaskReads,
     read_task: ReadTask,
@@ -328,6 +343,7 @@ impl WorkflowStreamState {
             unmatched: HashMap::new(),
             last_read: 0,
             reads: BTreeMap::new(),
+            unmatched_reads: HashMap::new(),
             task_reads: TaskReads::default(),
             read_task: ReadTask::NoTask,
         }
@@ -659,6 +675,7 @@ impl WorkflowStreamState {
         self.drop_reads();
         self.flushes.clear();
         self.unmatched.clear();
+        self.unmatched_reads.clear();
         self.held.retain(|held| matches!(held, Held::Append { .. }));
     }
 
@@ -672,6 +689,7 @@ impl WorkflowStreamState {
         self.unanswered.clear();
         self.items.clear();
         self.unmatched.clear();
+        self.unmatched_reads.clear();
         self.reads.clear();
         self.task_reads = TaskReads::default();
     }
@@ -745,7 +763,7 @@ impl WorkflowStreamState {
                 FlushState::Recorded(data) => Some(data.activation_index),
                 FlushState::WaitsForHistory | FlushState::Queued | FlushState::Answered(_) => None,
             });
-        recorded.min()
+        recorded.chain(self.next_recorded_activation()).min()
     }
 
     /// Whether a completion records a `core_stream_flush` marker with `seq` 0, which it does when

@@ -39,7 +39,10 @@ use crate::{
             history_update::HistoryPaginator,
             machines::MachineError,
             managed_run::RunUpdateAct,
-            streams::{StreamManager, StreamResolution},
+            streams::{
+                REPLAY_READ_RUNS, StreamManager, StreamRecordsReq, StreamResolution,
+                set_replay_failure_type,
+            },
             wft_extraction::{HistoryFetchReq, WFTExtractor, WFTStreamIn},
             wft_poller::validate_wft,
             workflow_stream::{LocalInput, LocalInputs, WFStream},
@@ -191,6 +194,7 @@ impl Workflows {
     ) -> Self {
         let (local_tx, local_rx) = unbounded_channel();
         let (fetch_tx, fetch_rx) = unbounded_channel();
+        let (records_tx, records_rx) = unbounded_channel();
         let streams = Arc::new(StreamManager::new(
             basics.worker_config.stream_runtimes.clone(),
             local_tx.clone(),
@@ -208,6 +212,8 @@ impl Workflows {
             basics.worker_config.fetching_concurrency,
             wft_stream,
             UnboundedReceiverStream::new(fetch_rx),
+            UnboundedReceiverStream::new(records_rx),
+            REPLAY_READ_RUNS,
         );
         let locals_stream = if let Some(la_notify_rx) = la_notify_rx {
             // LA manager notifications go first so that one is never processed after an input lang
@@ -266,6 +272,11 @@ impl Workflows {
                                     fetch_tx
                                         .send(fetchreq)
                                         .expect("Fetch channel must not be dropped");
+                                }
+                                for req in o.read_stream_records {
+                                    records_tx
+                                        .send(req)
+                                        .expect("Records channel must not be dropped");
                                 }
                                 for action in o.actions {
                                     activation_tx
@@ -988,6 +999,7 @@ struct NextPageReq {
 struct WFStreamOutput {
     actions: VecDeque<WorkflowStreamAction>,
     fetch_histories: VecDeque<HistoryFetchReq>,
+    read_stream_records: VecDeque<StreamRecordsReq>,
 }
 
 #[derive(Debug, derive_more::Display)]
@@ -1826,6 +1838,11 @@ pub(crate) enum WFMachinesError {
     /// `StreamStoreUnavailable:`.
     #[error("{0}")]
     Stream(String),
+    /// A replay can't deliver the same Stream Records as the original run, because the Store
+    /// changed or lost them. The Workflow fails with a `StreamReplayError`, so a Worker can be set
+    /// to fail the Workflow for it.
+    #[error("{0}")]
+    StreamReplay(String),
 }
 
 /// Helper macro to create Nondeterminism errors
@@ -1860,12 +1877,14 @@ impl WFMachinesError {
     fn evict_reason(&self) -> EvictionReason {
         match self {
             WFMachinesError::Nondeterminism(_) => EvictionReason::Nondeterminism,
-            WFMachinesError::Fatal(_) | WFMachinesError::Stream(_) => EvictionReason::Fatal,
+            WFMachinesError::Fatal(_)
+            | WFMachinesError::Stream(_)
+            | WFMachinesError::StreamReplay(_) => EvictionReason::Fatal,
         }
     }
 
     fn as_failure(&self) -> Failure {
-        Failure {
+        let mut failure = Failure {
             failure: Some(
                 temporalio_common::protos::temporal::api::failure::v1::Failure::application_failure(
                     self.to_string(),
@@ -1873,7 +1892,12 @@ impl WFMachinesError {
                 ),
             ),
             force_cause: WorkflowTaskFailedCause::from(self.evict_reason()) as i32,
+        };
+        // A replay failure keeps a type a Worker can be set to fail the Workflow for.
+        if let WFMachinesError::StreamReplay(_) = self {
+            set_replay_failure_type(&mut failure);
         }
+        failure
     }
 }
 
