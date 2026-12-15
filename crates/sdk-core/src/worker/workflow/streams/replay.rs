@@ -467,6 +467,9 @@ impl ReplayReader {
             let wait = next_wait(&mut waits);
             tokio::time::sleep(wait.min(left)).await;
         }
+        // The runtime trims a live page to the read's `max_records`, so a Store that returns more
+        // here must be cut to the recorded count, or the replay digests more Records than the run.
+        records.truncate(usize::try_from(count).unwrap_or(usize::MAX));
         if digest(&records) != entry.digest {
             return Err(gone("it has other Records".to_string()));
         }
