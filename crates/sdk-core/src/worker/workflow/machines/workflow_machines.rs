@@ -67,6 +67,7 @@ use std::{
 use temporalio_common::{
     protos::{
         VERSION_SEARCH_ATTR_KEY,
+        constants::STREAM_WAKE_SIGNAL_NAME,
         coresdk::{
             common::{LocalActivityOrigin, NamespacedWorkflowExecution, VersioningIntent},
             external_data::StreamFlushMarkerData,
@@ -1544,9 +1545,13 @@ impl WorkflowMachines {
                     attrs,
                 )) = event_dat.event.attributes
                 {
-                    self.drive_me.send_job(
-                        workflow_activation::SignalWorkflow::from((attrs, event_id)).into(),
-                    );
+                    // The read watcher sends this Signal to force a Workflow Task for a parked
+                    // read, so Workflow code must not see it.
+                    if attrs.signal_name != STREAM_WAKE_SIGNAL_NAME {
+                        self.drive_me.send_job(
+                            workflow_activation::SignalWorkflow::from((attrs, event_id)).into(),
+                        );
+                    }
                 } else {
                     // err
                 }

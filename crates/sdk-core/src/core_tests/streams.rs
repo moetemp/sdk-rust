@@ -30,7 +30,7 @@ use std::{
     time::{Duration, Instant},
 };
 use temporalio_common::protos::{
-    constants::{STREAM_FLUSH_MARKER_NAME, STREAM_READ_MARKER_NAME},
+    constants::{STREAM_FLUSH_MARKER_NAME, STREAM_READ_MARKER_NAME, STREAM_WAKE_SIGNAL_NAME},
     coresdk::{
         ActivityTaskCompletion, FromJsonPayloadExt,
         activity_result::ActivityExecutionResult,
@@ -780,6 +780,53 @@ async fn a_replay_worker_makes_no_store_call_in_a_task_that_never_completed() {
     let markers: Vec<_> = sent.iter().flat_map(markers).collect();
     assert_eq!(markers, [flush_marker(0, "a", vec![], 0, 0)], "{sent:?}");
     assert!(store.requests().is_empty());
+}
+
+// The read watcher sends a wake Signal to force a Workflow Task for a parked read. Core drops it,
+// so Workflow code sees the real Signals only, and a task that carries just the wake needs no
+// command.
+#[tokio::test]
+async fn a_wake_signal_reaches_no_workflow_code() {
+    let store = store(&["a"]).await;
+    let mut t = history(Duration::from_secs(60));
+    t.add_workflow_task_completed();
+    t.add_we_signaled(STREAM_WAKE_SIGNAL_NAME, vec![]);
+    t.add_workflow_task_scheduled_and_started();
+    t.add_workflow_task_completed();
+    t.add_we_signaled("go", vec![]);
+    t.add_workflow_task_scheduled_and_started();
+    let mut config = test_worker_cfg().build().unwrap();
+    config.stream_runtimes = runtimes(store.clone());
+    let sent = Arc::new(Mutex::new(vec![]));
+    let mut client = mock_manual_worker_client();
+    let kept = sent.clone();
+    client
+        .expect_complete_workflow_task()
+        .returning(move |completion, _| {
+            kept.lock().push(completion);
+            async { Ok(RespondWorkflowTaskCompletedResponse::default()) }.boxed()
+        });
+    let t = HistoryForReplay::new(t.get_full_history_info().unwrap(), "fake_wf_id");
+    let mut input = ReplayWorkerInput::new(config, stream::once(async move { t }));
+    input.client_override = Some(client);
+    let worker = init_replay_worker(input).unwrap();
+    let workflow: Workflow = |_| vec![];
+    let (jobs, _) = drive_until_evicted(&worker, workflow).await;
+    worker.drain_pollers_and_shutdown_ref().await;
+    let signals: Vec<&str> = jobs
+        .iter()
+        .flatten()
+        .filter_map(|job| match job {
+            Job::SignalWorkflow(signal) => Some(signal.signal_name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(signals, ["go"], "{jobs:?}");
+    let sent = sent.lock().clone();
+    assert!(
+        sent.iter().all(|completion| completion.commands.is_empty()),
+        "{sent:?}"
+    );
 }
 
 // History settles Stream "s" up to append 1, and changed Workflow code issues append 1 only in
