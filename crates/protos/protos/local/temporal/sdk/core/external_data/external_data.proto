@@ -136,7 +136,6 @@ message StreamFailure {
 // A change that an older Core can't deliver goes into a new `result` variant or a new
 // `messageType`, so an older Core refuses the marker.
 message StreamReadMarkerData {
-  // Lists each Stream of the entries once, in the order of its first entry.
   repeated StreamReadSource sources = 1;
   repeated StreamReadResult reads = 2;
   // True if the Worker applied this Workflow Task in one batch with earlier Workflow Tasks that

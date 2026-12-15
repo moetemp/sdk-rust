@@ -433,7 +433,7 @@ message RequestCancelNexusOperation {
 // `FlushStream` commands of that Stream, and the Store writes the queue in that order. Only a
 // `FlushStream` tells Workflow code whether the appends before it were written.
 //
-// * A `stream` with an empty Store name uses the Stream runtime the Worker registered under
+// * Store: A `stream` with an empty Store name uses the Stream runtime the Worker registered under
 //   the empty name. If there is none, the Workflow Task fails.
 // * Workflow Task: Core reports a normal completion only once the Store has answered every
 //   append. At the Workflow Task heartbeat, as for a running Local Activity, Core completes the
@@ -463,7 +463,7 @@ message RequestCancelNexusOperation {
 //   the refusals that the next `FlushStream` results report, so no Worker sends a refused append
 //   again. An added or removed append is detected at the next `FlushStream` of its Stream. A live
 //   append with a `seq` that History already settles is a nondeterminism error.
-// * The command that ends the Workflow waits for the appends before it, as the
+// * End of Workflow: The command that ends the Workflow waits for the appends before it, as the
 //   completion of any other Workflow Task does. If the heartbeat comes first, the Workflow Task
 //   fails, and the retry runs it again.
 message AppendToStream {
@@ -506,10 +506,13 @@ message FlushStream {
 //   a read of a Stream that has none asks the Store again, at most every 100 ms, until a Record
 //   arrives or the wait is over. Without one, the read resolves with the answer of the Store,
 //   which can be an empty page.
+// * Own appends: A read isn't guaranteed to see an append of the same Workflow before that
+//   append's `FlushStream` result is delivered, since a read is a Store call of its own.
 // * Read time: The reads of a Workflow Task hold it open for its read time at most. The read time
-//   is half the Workflow Task timeout by default and starts when the replay of the Workflow Task
-//   is over. A read that still waits for a Record when the read time ends resolves with an empty
-//   page and `wait_cut` set. A read with no `wait` isn't cut, and it goes on as a check instead.
+//   is half the Workflow Task timeout by default. It is counted from the first read that the
+//   Workflow Task starts after its replay, and it always ends before the heartbeat. A read that
+//   still waits for a Record when the read time ends resolves with an empty page and `wait_cut`
+//   set. A read with no `wait` isn't cut, and it goes on as a check instead.
 // * Completion: A read holds the Workflow Task only while the Workflow Task has no command and no
 //   message for the server. Otherwise the completion waits for a check of the read, one Store
 //   call with no wait and a 1 second deadline, and the read resolves with the Records that the

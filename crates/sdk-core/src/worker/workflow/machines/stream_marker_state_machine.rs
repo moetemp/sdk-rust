@@ -95,11 +95,10 @@ impl CommandIssued {
             return TransitionResult::default();
         }
         let message = match (&recorded, &*sent) {
-            // Changed Workflow code issued a `FlushStream` in another activation than History has.
+            // Changed Workflow code issued a `FlushStream` in another activation, or with another
+            // result, than History has. The two markers show which field differs.
             (StreamMarker::Flush(recorded), StreamMarker::Flush(sent)) => format!(
-                "History has the marker of Stream flush {}, and this run sent the marker of \
-                 Stream flush {}",
-                recorded.seq, sent.seq
+                "History has the Stream flush marker {recorded:?}, and this run sent {sent:?}"
             ),
             // Changed Workflow code issued other reads, or received their results in other
             // activations, than History has.

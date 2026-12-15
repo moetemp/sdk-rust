@@ -155,8 +155,8 @@ impl StreamRuntimes {
     }
 
     /// Sets the read time, how long the reads of a Workflow Task can hold it open, counted from the
-    /// start of the Workflow Task or the end of its replay. The read time is half the Workflow Task
-    /// timeout by default, and it always ends before the heartbeat of the Workflow Task. A read
+    /// first read that the Workflow Task starts after its replay. The read time is half the Workflow
+    /// Task timeout by default, and it always ends before the heartbeat of the Workflow Task. A read
     /// that still waits for a Record when it ends receives a page with no Records and `wait_cut`
     /// set. The read time is a Worker setting, not a Store setting, because it bounds all the reads
     /// of a Workflow Task, whatever their Store. It doesn't bound a read in a Store outage, which

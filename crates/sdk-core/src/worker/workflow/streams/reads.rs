@@ -46,7 +46,7 @@
 
 use super::{
     StreamItem, StreamKey, Work, WorkflowStreamState, checked, key,
-    manager::{READ_WAIT_SHARE, ReadCall, ReadMode, ReadOutcome},
+    manager::{ReadCall, ReadMode, ReadOutcome},
     marker::{ReadEntry, ReadResult},
 };
 use crate::worker::workflow::{WFMachinesError, WFT_HEARTBEAT_TIMEOUT_FRACTION};
@@ -87,6 +87,10 @@ const MAX_TASK_READ_RESULTS: usize = 256;
 /// that a History event can hold.
 const MAX_READ_MARKER_BYTES: usize = 1 << 20;
 
+/// The share of the time until the heartbeat that bounds the read time, so the answer of the last
+/// read arrives before the heartbeat.
+const HEARTBEAT_READ_MARGIN: f64 = 0.9;
+
 /// The end of the read time of a Workflow Task, once it is set.
 #[derive(Default)]
 pub(crate) struct ReadLimit(Option<Instant>);
@@ -103,8 +107,8 @@ impl ReadLimit {
         timeout: Duration,
     ) -> Duration {
         // The answers of the reads arrive before the heartbeat of the Workflow Task.
-        let latest =
-            start + timeout.mul_f64(f64::from(WFT_HEARTBEAT_TIMEOUT_FRACTION) * READ_WAIT_SHARE);
+        let latest = start
+            + timeout.mul_f64(f64::from(WFT_HEARTBEAT_TIMEOUT_FRACTION) * HEARTBEAT_READ_MARGIN);
         let time = read_time.unwrap_or(timeout / 2);
         let end = self.0.get_or_insert_with(|| {
             let now = Instant::now();
