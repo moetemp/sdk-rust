@@ -2086,4 +2086,47 @@ mod tests {
         }
         assert!(waited > 0 && went_on_before_an_unread_marker > 0);
     }
+
+    // A `!has_last_wft` buffer whose next complete Workflow Task ends at the buffer's last event
+    // (its started event) is taken and applied, not deferred to a History fetch. Deferring it and
+    // then replacing the buffer with the next delta page would drop the task, which the machines
+    // report as "History is out of order". A run whose read of that task still has unread Records is
+    // the one exception: it defers so the forced fetch can read those Records first.
+    #[test]
+    fn a_complete_task_at_a_partial_page_boundary_is_taken_unless_a_read_is_unread() {
+        let mut t = TestHistoryBuilder::default();
+        t.add_by_type(EventType::WorkflowExecutionStarted);
+        t.add_full_wf_task(); // WFT1: started 3, completed 4
+        t.add_timer_started("1".to_owned()); // 5 (a command event, so the next task concludes)
+        t.add_full_wf_task(); // WFT2: scheduled 6, started 7, completed 8
+        t.add_we_signaled("go", vec![]); // 9
+        t.add_full_wf_task(); // WFT3: scheduled 10, started 11, completed 12
+        let events = t.get_full_history_info().unwrap().into_events();
+
+        // `!has_last_wft`: the server has more History after this page. `from_events` keeps the
+        // complete Workflow Tasks and splits the buffer at WFT2's started event (id 7), the buffer's
+        // last event, returning WFT3's tail to be fetched.
+        let (update, _extra) = HistoryUpdate::from_events(events, 0, 7, false, false);
+        assert!(!update.has_last_wft);
+        assert_eq!(update.get_events().last().unwrap().event_id, 7);
+
+        // From WFT1's started id, the next complete Workflow Task (WFT2) ends at the buffer's last
+        // event. With no unread Records it is taken, so the next fetch stays contiguous.
+        assert!(
+            update.can_take_next_wft_sequence(3),
+            "a complete boundary task must be taken, not deferred to a fetch"
+        );
+
+        // The same buffer, but a read of WFT2 still has unread Records: the task is deferred so the
+        // forced fetch reads those Records before the machines peek the task.
+        let mut with_unread = update;
+        with_unread.stream_reads = Some(ReplayReads {
+            reads: Default::default(),
+            unread: Some(6),
+        });
+        assert!(
+            !with_unread.can_take_next_wft_sequence(3),
+            "a boundary task with unread read Records must be deferred to fetch them"
+        );
+    }
 }
