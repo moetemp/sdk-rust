@@ -52,6 +52,7 @@ use super::{
 use crate::worker::workflow::{WFMachinesError, WFT_HEARTBEAT_TIMEOUT_FRACTION};
 use prost::Message;
 use std::{
+    collections::HashSet,
     mem,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
@@ -372,6 +373,19 @@ impl WorkflowStreamState {
         reads
             .filter(|read| matches!(read.state, ReadState::Checking(_)))
             .count()
+    }
+
+    /// The ids of the reads with an outstanding Store call, running, in a check, or in an outage.
+    pub(crate) fn read_call_ids(&self) -> HashSet<u64> {
+        self.reads
+            .values()
+            .filter_map(|read| match read.state {
+                ReadState::Running(id) | ReadState::Checking(id) | ReadState::Outage(id) => {
+                    Some(id)
+                }
+                ReadState::WaitsForReplay | ReadState::Waiting | ReadState::Answered(..) => None,
+            })
+            .collect()
     }
 
     /// The reads that count against the result limit of the current Workflow Task, delivered or

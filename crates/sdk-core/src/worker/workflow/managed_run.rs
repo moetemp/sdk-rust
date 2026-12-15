@@ -872,6 +872,13 @@ impl ManagedRun {
                     ));
                 }
             }
+            // A read whose Store call ended with no answer, as after a panic, is no outage. The run
+            // fails the Workflow Task at its heartbeat, and the server starts a new one.
+            if heartbeat_timeout_pending
+                && let Some(ended) = self.run_streams.ended_read(&streams.read_call_ids())
+            {
+                return Err(WFMachinesError::Stream(ended));
+            }
             // Workflow code must learn of a refusal. A completion at the heartbeat keeps it for a
             // later `FlushStream`, and a normal completion fails for it.
             if !outstanding
@@ -1514,6 +1521,7 @@ impl ManagedRun {
     }
 
     fn dispatch_store_requests(&mut self) {
+        let outstanding = self.wfm.machines.streams().read_call_ids();
         let items = self.wfm.machines.streams_mut().take_items();
         let machines = &self.wfm.machines;
         let timeout = machines
@@ -1532,7 +1540,7 @@ impl ManagedRun {
                 Duration::ZERO
             }
         };
-        self.run_streams.push(items, read_time);
+        self.run_streams.push(items, &outstanding, read_time);
     }
 
     fn reply_to_complete(

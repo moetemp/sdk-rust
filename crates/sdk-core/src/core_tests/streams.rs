@@ -876,6 +876,31 @@ async fn a_completion_that_fails_at_the_heartbeat_pushes_nothing() {
     assert!(requests.iter().all(|(append, _)| append.stream_id != "b"));
 }
 
+// A Store that panics on a read is no outage. The read's Store call ends with no answer, the read
+// holds the Workflow Task open, and the Workflow Task fails at its heartbeat.
+#[tokio::test]
+async fn a_read_whose_store_panics_fails_the_task_at_its_heartbeat() {
+    let store = store(&["s"]).await;
+    store.panic_reads(1);
+    let mut opts = StartOpts::new(&store);
+    opts.fails = 1;
+    let run = start(history(Duration::from_secs(1)), opts);
+    let init = run.worker.poll_workflow_activation().await.unwrap();
+    let workflow: Workflow = |_| vec![read(1, "s", &[], Duration::from_secs(60))];
+    respond(&run.worker, &init, workflow).await;
+    let driven = tokio::time::timeout(Duration::from_secs(30), run.drive(|_| vec![])).await;
+    assert!(driven.expect("The run was never evicted").is_empty());
+    let failed = run.failed.lock().clone();
+    assert_eq!(
+        failed,
+        [(
+            WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure,
+            "StreamStoreUnavailable: The Store call of a read ended with no answer".to_string()
+        )]
+    );
+    run.worker.drain_pollers_and_shutdown_ref().await;
+}
+
 // A Store outage completes Workflow Task 1 at its heartbeat, as a running Local Activity does.
 // Past `outage_deadline` Core refuses append 1, and a normal completion then ends the queue.
 #[tokio::test]

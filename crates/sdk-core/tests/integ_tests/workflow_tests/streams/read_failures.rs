@@ -83,8 +83,6 @@ enum Fault {
     Outage,
     /// The Store doesn't answer within the try deadline.
     NoAnswer,
-    /// The Store panics.
-    Panic,
 }
 
 // A Store outage fails no Workflow Task. The read retries past the read time until the Store
@@ -92,7 +90,6 @@ enum Fault {
 #[rstest::rstest]
 #[case::outage(Fault::Outage)]
 #[case::no_answer(Fault::NoAnswer)]
-#[case::panic(Fault::Panic)]
 #[tokio::test]
 async fn a_read_retries_through_an_outage_until_the_store_answers(#[case] fault: Fault) {
     let (store, runtimes) = store(&["s"]).await;
@@ -100,7 +97,6 @@ async fn a_read_retries_through_an_outage_until_the_store_answers(#[case] fault:
     match fault {
         Fault::Outage => store.fail_reads(AnyError::store_unavailable("The Store is down"), 3),
         Fault::NoAnswer => store.hold_stream("s"),
-        Fault::Panic => store.panic_reads(3),
     }
     let settings = StreamSettings::builder()
         .retry_initial_interval(Duration::from_millis(100))

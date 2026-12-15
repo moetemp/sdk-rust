@@ -82,7 +82,7 @@ use futures_util::future::{AbortRegistration, Abortable};
 use manager::{ReadCall, RunAppender};
 use reads::{Read, ReadTask, TaskReads};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     mem,
     sync::{
         Arc,
@@ -932,8 +932,16 @@ impl RunStreams {
     /// Pushes `items` into their queues, in order, and opens a queue at the first item of its
     /// Stream. Starts and stops the Store calls of reads, and a read's call ends after the read
     /// time that `read_time` returns.
-    pub(super) fn push(&mut self, items: Vec<StreamItem>, mut read_time: impl FnMut() -> Duration) {
-        self.reads.retain(|_, call| !call.is_finished());
+    pub(super) fn push(
+        &mut self,
+        items: Vec<StreamItem>,
+        outstanding: &HashSet<u64>,
+        mut read_time: impl FnMut() -> Duration,
+    ) {
+        // A finished call whose read still has an outstanding call ended with no answer, as after a
+        // panic. Keep it so the run fails the Workflow Task at its heartbeat. The rest answered.
+        self.reads
+            .retain(|read_id, call| !call.is_finished() || outstanding.contains(read_id));
         for item in items {
             match item {
                 StreamItem::Append {
@@ -988,6 +996,18 @@ impl RunStreams {
                 )
             })
         })
+    }
+
+    /// The failure of the Workflow Task at its heartbeat, if the Store call of a read ended with no
+    /// answer, as after a panic. `call_ids` lists the reads with an outstanding Store call.
+    pub(super) fn ended_read(&self, call_ids: &HashSet<u64>) -> Option<String> {
+        let ended = call_ids.iter().any(|read_id| {
+            self.reads
+                .get(read_id)
+                .is_some_and(|call| call.is_finished())
+        });
+        ended
+            .then(|| "StreamStoreUnavailable: The Store call of a read ended with no answer".into())
     }
 
     fn appender(&mut self, stream: &StreamRef) -> &RunAppender {

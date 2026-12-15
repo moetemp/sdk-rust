@@ -37,8 +37,8 @@ use crate::worker::workflow::{
     workflow_stream::{LocalInput, LocalInputs},
 };
 use backon::{BackoffBuilder, ExponentialBuilder};
-use futures_util::{FutureExt, StreamExt};
-use std::{collections::HashMap, panic::AssertUnwindSafe, sync::Arc, time::Duration};
+use futures_util::StreamExt;
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use temporalio_client::jittered;
 use temporalio_streams::{
     AnyReason, AppendConsumer, AppendError, AppendItem, AppendQueue, Flushed, PendingFlush,
@@ -460,11 +460,11 @@ async fn read_call(
                 .then(|| proto_wait.expect("The read time fits in a proto `Duration`"));
             // The Store can take the whole wait to answer, so the deadline of the try includes it.
             let deadline = settings.try_deadline.saturating_add(left);
-            let read = AssertUnwindSafe(runtime.read_records(&request)).catch_unwind();
+            let read = runtime.read_records(&request);
             let answer = tokio::time::timeout(deadline, read).await;
             drop(slot);
             let error = match answer {
-                Ok(Ok(Ok(page))) => {
+                Ok(Ok(page)) => {
                     let wait_over = Instant::now() >= wait_until;
                     if page.records.is_empty() && wait_over {
                         if matches!(mode, Bound::Check) && outage_start.is_none() {
@@ -493,11 +493,10 @@ async fn read_call(
                     };
                     return Step::Done(ReadOutcome::Answered(answer));
                 }
-                Ok(Ok(Err(error))) if !is_outage(&error) => {
+                Ok(Err(error)) if !is_outage(&error) => {
                     return Step::Done(ReadOutcome::Answered(answer_of(Err(error))));
                 }
-                Ok(Ok(Err(error))) => error,
-                Ok(Err(_)) => StreamError::store_unavailable("The Store panicked on a read"),
+                Ok(Err(error)) => error,
                 Err(_) => no_answer(deadline),
             };
             let first = outage_start.is_none();
@@ -825,32 +824,44 @@ mod tests {
         assert_eq!(store.reads().len(), 1);
     }
 
-    /// How the Store fails the first tries of a read.
-    #[derive(Clone, Copy, Debug)]
-    enum Failing {
-        Down,
-        Panics,
+    // A check holds the completion open, so its wait for a request slot is part of its deadline.
+    // With no free slot, the check finds nothing within its deadline and parks the read.
+    #[tokio::test(start_paused = true)]
+    async fn a_check_with_no_free_slot_parks_within_its_deadline() {
+        let store = store(&["s"]).await;
+        let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
+        let slots = Semaphore::new(1);
+        let held = slots.acquire().await.unwrap();
+        let started = Instant::now();
+        let settings = StreamSettings::default();
+        let outcome = read_call(
+            &runtime,
+            read_request(),
+            Bound::Check,
+            settings,
+            &slots,
+            || panic!("A check that waits for a slot is no outage"),
+        )
+        .await;
+        assert_eq!(ended(outcome), Ended::Nothing);
+        assert_eq!(started.elapsed(), READ_CHECK_DEADLINE);
+        assert_eq!(store.reads().len(), 0);
+        drop(held);
     }
 
     // From the first try in an outage, the read time doesn't end a read. It retries until the
-    // Store answers, or until `outage_deadline` passes and it fails with its last try. A Store
-    // that panics on a try is in an outage too.
+    // Store answers, or until `outage_deadline` passes and it fails with its last try.
     #[rstest::rstest]
-    #[case::the_store_answers(Failing::Down, 3, Ended::Page)]
-    #[case::the_store_panics(Failing::Panics, 1, Ended::Page)]
-    #[case::the_deadline_passes(Failing::Down, 100, Ended::Failure)]
+    #[case::the_store_answers(3, Ended::Page)]
+    #[case::the_deadline_passes(100, Ended::Failure)]
     #[tokio::test(start_paused = true)]
     async fn a_read_in_an_outage_goes_on_until_the_store_answers_or_the_deadline(
-        #[case] failing: Failing,
         #[case] failures: usize,
         #[case] expected: Ended,
     ) {
         let store = store(&["s"]).await;
         store.append_records(&request("s"), "a").await.unwrap();
-        match failing {
-            Failing::Down => store.fail_reads(AnyError::store_unavailable("Down"), failures),
-            Failing::Panics => store.panic_reads(failures),
-        }
+        store.fail_reads(AnyError::store_unavailable("Down"), failures);
         let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
         let slots = Semaphore::new(1);
         let settings = StreamSettings {
@@ -870,6 +881,34 @@ mod tests {
         assert_eq!(ended(outcome.await), expected);
         assert_eq!(outages, 1);
         assert_eq!(slots.available_permits(), 1);
+    }
+
+    // A Store that panics on a read is no outage. The read's tokio task ends with no answer, and
+    // its handle reports it so the run fails the Workflow Task at its heartbeat.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_whose_store_panics_ends_with_no_answer() {
+        let store = store(&["s"]).await;
+        store.panic_reads(1);
+        let runtime = Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()));
+        let runtimes = StreamRuntimes::new([(String::new(), runtime)]).unwrap();
+        let (local_tx, mut local_rx) = mpsc::unbounded_channel();
+        let manager = StreamManager::new(runtimes, local_tx);
+        let call = ReadCall {
+            seq: 1,
+            read_id: 1,
+            stream: StreamRef {
+                id: "s".to_string(),
+                store: String::new(),
+            },
+            request: read_request(),
+            mode: ReadMode::Page(Duration::from_secs(30)),
+        };
+        let read = manager.read("r", call, || Duration::from_secs(10));
+        store
+            .wait_until(|store| store.reads().len() == 1 && store.pending_calls() == 0)
+            .await;
+        assert!(read.is_finished());
+        assert!(local_rx.try_recv().is_err());
     }
 
     // Dropping the handle of a read stops its Store call. The call gives its request slot back,
