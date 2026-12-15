@@ -846,6 +846,7 @@ impl ManagedRun {
             let mut new_local_acts = self.wfm.drain_queued_local_activities();
             self.stamp_dispatching_task(&mut new_local_acts);
             self.sink_la_requests(new_local_acts)?;
+            self.wfm.machines.check_reads_before_completion();
             // The checks come before the dispatch, so a completion that fails pushes nothing. Its
             // new Local Activities may run again on the retry.
             let outstanding = self.wfm.machines.outstanding_local_work() > 0;
@@ -1009,6 +1010,7 @@ impl ManagedRun {
         if let Some(ref mut wait_dat) = self.waiting_on_la {
             wait_dat.hb_timeout_handle.abort();
             wait_dat.heartbeat_timeout_pending = true;
+            self.wfm.machines.streams_mut().heartbeat_due();
             return self.activation.is_none();
         }
         false

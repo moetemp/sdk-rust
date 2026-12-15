@@ -80,7 +80,7 @@ use crate::{
 };
 use futures_util::future::{AbortRegistration, Abortable};
 use manager::{ReadCall, RunAppender};
-use reads::{Read, TaskReads};
+use reads::{Read, ReadTask, TaskReads};
 use std::{
     collections::{BTreeMap, HashMap},
     mem,
@@ -297,6 +297,7 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     reads: BTreeMap<u32, Read>,
     /// What the read results of the current Workflow Task used of its limits.
     task_reads: TaskReads,
+    read_task: ReadTask,
 }
 
 impl WorkflowStreamState {
@@ -328,6 +329,7 @@ impl WorkflowStreamState {
             last_read: 0,
             reads: BTreeMap::new(),
             task_reads: TaskReads::default(),
+            read_task: ReadTask::NoTask,
         }
     }
 
@@ -449,9 +451,9 @@ impl WorkflowStreamState {
             StreamResolution::Read {
                 seq,
                 read_id,
-                answer,
+                outcome,
             } => {
-                self.read_answered(seq, read_id, answer, sub_index);
+                self.read_answered(seq, read_id, outcome, sub_index);
                 return Ok(());
             }
         };
@@ -949,7 +951,7 @@ impl RunStreams {
                 }
                 StreamItem::Read(call) => {
                     let read_id = call.read_id;
-                    let started = self.manager.read(&self.run_id, call, read_time());
+                    let started = self.manager.read(&self.run_id, call, &mut read_time);
                     self.reads.insert(read_id, started);
                 }
                 StreamItem::StopRead(read_id) => {

@@ -512,9 +512,16 @@ message FlushStream {
 //   page and `wait_cut` set. A read with no `wait` isn't cut, and it asks the Store once more with
 //   a 1 second deadline instead.
 // * Completion: A read holds the Workflow Task only while the Workflow Task has no command and no
-//   message for the server. A completion that asks for no new Workflow Task stops each read with
-//   no result, and the read starts again when the next Workflow Task opens. So a Stream with no
-//   new Records makes Core ask for no Workflow Task.
+//   message for the server. Otherwise the completion waits for a check of the read, one Store
+//   call with no wait and a 1 second deadline, and the read resolves with the Records that the
+//   check finds. A completion that asks for no new Workflow Task stops each read with no result,
+//   and the read starts again when the next Workflow Task opens. So a Stream with no new Records
+//   makes Core ask for no Workflow Task.
+// * Empty page: After an empty page, the next read from the same Stream and offset in the
+//   Workflow Task runs as a check, and so does a read that starts after the read time. If the
+//   check finds nothing, the read waits for the next Workflow Task.
+// * Heartbeat: After the Workflow Task heartbeat, no read starts and no result is delivered until
+//   the next Workflow Task.
 // * Limits: One Workflow Task delivers at most 256 read results, 16 MiB of Records and 1 MiB of
 //   marker. A result over a limit waits for the next Workflow Task, and the completion asks for
 //   one. A read of a Record over 16 MiB resolves with a `stream_unsupported` failure.

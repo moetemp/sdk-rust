@@ -528,15 +528,25 @@ impl WorkflowMachines {
         self.local_activity_data.outstanding_la_count()
     }
 
-    /// Local Activities, unanswered Stream flushes and running reads, which keep the Workflow Task
-    /// open. A read holds it only while the Workflow Task has no work for the server.
+    /// Local Activities, unanswered Stream flushes, running checks and running reads, which keep
+    /// the Workflow Task open. A read holds it only while the Workflow Task has no work for the
+    /// server.
     pub(crate) fn outstanding_local_work(&self) -> usize {
         let reads = if self.has_work_for_server() {
             0
         } else {
             self.streams.running_reads()
         };
-        self.outstanding_local_activity_count() + self.streams.outstanding() + reads
+        let streams = self.streams.outstanding() + self.streams.running_checks() + reads;
+        self.outstanding_local_activity_count() + streams
+    }
+
+    /// Replaces each running read with a check when the Workflow Task has work for the server, so
+    /// its completion waits only for the checks.
+    pub(crate) fn check_reads_before_completion(&mut self) {
+        if self.has_work_for_server() {
+            self.streams.check_running_reads();
+        }
     }
 
     /// Whether the Workflow Task has a command or a message for the server. A marker command
@@ -1243,7 +1253,8 @@ impl WorkflowMachines {
         if last_completed > last_handled_wft_started_id
             && (self.streams.outstanding() > 0
                 || self.streams.waiting_results() > 0
-                || self.streams.running_reads() > 0)
+                || self.streams.running_reads() > 0
+                || self.streams.running_checks() > 0)
         {
             self.missed_task_with_stream_work = Some(last_completed);
         }

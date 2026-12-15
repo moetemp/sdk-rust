@@ -2762,8 +2762,8 @@ async fn a_task_records_one_read_marker_with_each_delivery() {
 
 // A query that Workflow code answers while a read holds the Workflow Task reports the completion,
 // with the read marker of the deliveries before it. A later delivery records a marker in the next
-// Workflow Task. A read in a completion with work for the server stops, and starts again in the
-// next Workflow Task.
+// Workflow Task. A completion with work for the server checks its read, and a check that the Store
+// doesn't answer in time leaves the read to the next Workflow Task.
 #[tokio::test]
 async fn a_query_between_two_deliveries_reports_the_marker_of_the_first() {
     let store = store(&["s"]).await;
@@ -2794,9 +2794,12 @@ async fn a_query_between_two_deliveries_reports_the_marker_of_the_first() {
     let init = run.worker.poll_workflow_activation().await.unwrap();
     respond(&run.worker, &init, workflow).await;
     let signaled = run.worker.poll_workflow_activation().await.unwrap();
-    assert!(matches!(variants(&signaled)[..], [Job::SignalWorkflow(_)]));
+    assert!(
+        matches!(variants(&signaled)[..], [Job::SignalWorkflow(_)]),
+        "{signaled:?}"
+    );
     // The Store answers read 1 while Workflow code holds the activation, and Core takes a local
-    // input before a completion. The call of the first Workflow Task stopped at its completion.
+    // input before a completion. The check of the first Workflow Task ended at its deadline.
     store.wait_until(|store| store.pending_calls() == 1).await;
     store.release_stream("s");
     store.wait_until(|store| store.pending_calls() == 0).await;
@@ -2862,4 +2865,86 @@ async fn read_results_past_the_limit_of_a_task_wait_for_the_next_task() {
         .collect();
     assert_eq!(counts, [vec![256], vec![44]]);
     assert!(sent[0].force_create_new_workflow_task);
+}
+
+// A completion with work for the server checks each running read first, so it stops no read that
+// the Store has Records for.
+#[tokio::test]
+async fn a_completion_with_work_for_the_server_delivers_what_its_check_finds() {
+    let store = store(&["s"]).await;
+    fill(&store, "s", 1).await;
+    let run = start(history(Duration::from_secs(60)), StartOpts::new(&store));
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => {
+            vec![read(1, "s", &[], Duration::from_secs(30)), timer(1)]
+        }
+        _ => vec![complete()],
+    };
+    let jobs = run.drive(workflow).await;
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    assert_eq!(jobs.len(), 2, "{jobs:?}");
+    let sent = run.sent();
+    let [completion] = &sent[..] else {
+        panic!("{sent:?}");
+    };
+    let types = [
+        CommandType::StartTimer,
+        CommandType::RecordMarker,
+        CommandType::CompleteWorkflowExecution,
+    ];
+    assert_eq!(command_types(completion), types);
+    assert_eq!(entries(&read_markers(completion)[0]), [(1, 1, 1)]);
+    assert_eq!(store.reads().last().unwrap().wait, None);
+}
+
+// After an empty page, the next read from the same Stream and offset runs as a check. When the
+// check finds nothing, the read waits for the next Workflow Task, so a loop that reads again after
+// each empty page records one empty entry and holds the Workflow Task for one wait at most.
+#[rstest::rstest]
+#[case::no_wait(Duration::ZERO)]
+#[case::a_wait(Duration::from_millis(100))]
+#[tokio::test]
+async fn an_empty_page_ends_the_hold_of_a_read_loop(#[case] wait: Duration) {
+    let store = store(&["s"]).await;
+    let mut opts = StartOpts::new(&store);
+    opts.eager = Some(Box::new(|completion, t| {
+        let ended = command_types(completion).contains(&CommandType::CompleteWorkflowExecution);
+        (!ended).then(|| {
+            t.add_we_signaled("go", vec![]);
+            next_task(t)
+        })
+    }));
+    let run = start(history(Duration::from_secs(60)), opts);
+    let mut seq = 0;
+    let jobs = run
+        .drive(|activation| match &activation.jobs[0].variant {
+            Some(Job::SignalWorkflow(_)) => vec![complete()],
+            _ => {
+                seq += 1;
+                vec![read(seq, "s", &[], wait)]
+            }
+        })
+        .await;
+    run.worker.drain_pollers_and_shutdown_ref().await;
+    assert_eq!(jobs.len(), 3, "{jobs:?}");
+    let sent = run.sent();
+    let [first, last] = &sent[..] else {
+        panic!("{sent:?}");
+    };
+    assert!(!first.force_create_new_workflow_task);
+    let markers = read_markers(first);
+    assert_eq!(
+        markers.iter().map(entries).collect::<Vec<_>>(),
+        [vec![(1, 1, 0)]]
+    );
+    assert_eq!(
+        command_types(last),
+        [CommandType::CompleteWorkflowExecution]
+    );
+    let waits: Vec<bool> = store
+        .reads()
+        .iter()
+        .map(|read| read.wait.is_some())
+        .collect();
+    assert_eq!(waits[..2], [!wait.is_zero(), false]);
 }

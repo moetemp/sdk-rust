@@ -15,8 +15,16 @@
 //!   for a Record when the read time ends receives an empty page with `wait_cut` set. The call of
 //!   the read ends itself, so the run needs no timer for it (see `manager`).
 //! * A read holds the Workflow Task only while the Workflow Task has no work for the server.
+//!   Otherwise the completion waits only for a check of each running read, one Store call with no
+//!   wait and a short deadline. So a completion stops no read that the Store has Records for.
 //! * A completion that asks for no new Workflow Task stops each read with no result. The read
 //!   starts again when the next Workflow Task opens.
+//! * After the heartbeat of a Workflow Task, no read starts and no result is delivered until the
+//!   next Workflow Task, so a read doesn't delay the completion at the heartbeat.
+//! * After an empty page, the next read from the same Stream and offset in the Workflow Task runs
+//!   as a check, and so does a read that starts after the read time. If the check finds nothing,
+//!   the read waits for the next Workflow Task. So a loop that reads again after each empty page
+//!   holds the Workflow Task for one `wait` at most.
 //!
 //! # Limits
 //!
@@ -33,10 +41,9 @@
 //! activation, and each later delivery adds its entries to that command.
 
 use super::{
-    StreamItem, StreamKey, Work, WorkflowStreamState, checked,
-    manager::{READ_WAIT_SHARE, ReadCall},
+    StreamItem, StreamKey, Work, WorkflowStreamState, checked, key,
+    manager::{READ_WAIT_SHARE, ReadCall, ReadMode, ReadOutcome},
     marker::{ReadEntry, ReadResult},
-    read::ReadAnswer,
 };
 use crate::worker::workflow::{WFMachinesError, WFT_HEARTBEAT_TIMEOUT_FRACTION};
 use prost::Message;
@@ -125,8 +132,21 @@ enum ReadState {
     Waiting,
     /// The Store call with this read id runs.
     Running(u64),
+    /// The check with this read id runs. The completion of the Workflow Task waits for it.
+    Checking(u64),
     /// The Store answered. The entry of the marker waits for its activation, with the Records.
     Answered(ReadEntry, Vec<StreamRecord>),
+}
+
+/// Whether the reads of the run can start and deliver results.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ReadTask {
+    /// The run has no live Workflow Task.
+    NoTask,
+    /// A live Workflow Task is open.
+    Open,
+    /// The heartbeat of the Workflow Task is due, and its completion comes next.
+    Completing,
 }
 
 /// What the deliveries of the current Workflow Task used of its limits.
@@ -137,6 +157,8 @@ pub(super) struct TaskReads {
     marker_bytes: usize,
     /// The Streams of the read marker of the Workflow Task, in the order of its `sources`.
     streams: Vec<StreamKey>,
+    /// The Stream and offset of each empty page that the Workflow Task delivered.
+    empty_pages: Vec<(StreamKey, Vec<u8>)>,
 }
 
 impl TaskReads {
@@ -155,7 +177,7 @@ impl TaskReads {
         if self.record_bytes > 0 && self.record_bytes.saturating_add(page) > MAX_TASK_RECORD_BYTES {
             return false;
         }
-        let stream = (entry.stream.store.clone(), entry.stream.id.clone());
+        let stream = key(&entry.stream);
         let known = self.streams.iter().position(|known| *known == stream);
         let source = known.unwrap_or(self.streams.len());
         let source = u32::try_from(source).expect("The Streams of a marker fit in a `u32`");
@@ -175,6 +197,10 @@ impl TaskReads {
         self.results += 1;
         self.record_bytes += page;
         self.marker_bytes += bytes;
+        if matches!(entry.result, ReadResult::Empty | ReadResult::Cut) {
+            self.empty_pages
+                .push((stream.clone(), entry.after_offset.clone()));
+        }
         if known.is_none() {
             self.streams.push(stream);
         }
@@ -256,21 +282,29 @@ impl WorkflowStreamState {
         Ok(())
     }
 
-    /// Takes the answer of the Store to read `seq`, at position `sub_index` among the results of
-    /// its activation. An answer to a call that the run stopped does nothing.
+    /// Takes the outcome of the Store call of read `seq`, at position `sub_index` among the
+    /// results of its activation. The outcome of a call that the run stopped does nothing.
     pub(super) fn read_answered(
         &mut self,
         seq: u32,
         read_id: u64,
-        answer: ReadAnswer,
+        outcome: ReadOutcome,
         sub_index: u32,
     ) {
         let Some(read) = self.reads.get_mut(&seq) else {
             return;
         };
-        if !matches!(read.state, ReadState::Running(running) if running == read_id) {
-            return;
+        match read.state {
+            ReadState::Running(call) | ReadState::Checking(call) if call == read_id => {}
+            _ => return,
         }
+        let answer = match outcome {
+            ReadOutcome::Answered(answer) => answer,
+            ReadOutcome::FoundNothing => {
+                read.state = ReadState::Waiting;
+                return;
+            }
+        };
         let entry = ReadEntry {
             seq,
             stream: read.stream.clone(),
@@ -290,8 +324,8 @@ impl WorkflowStreamState {
             .count()
     }
 
-    /// The number of reads with a running Store call. They hold the Workflow Task open while it
-    /// has no work for the server.
+    /// The number of reads with a running Store call that isn't a check. They hold the Workflow
+    /// Task open while it has no work for the server.
     pub(crate) fn running_reads(&self) -> usize {
         let reads = self.reads.values();
         reads
@@ -299,20 +333,64 @@ impl WorkflowStreamState {
             .count()
     }
 
+    /// The number of running checks, which hold the Workflow Task open.
+    pub(crate) fn running_checks(&self) -> usize {
+        let reads = self.reads.values();
+        reads
+            .filter(|read| matches!(read.state, ReadState::Checking(_)))
+            .count()
+    }
+
     /// Whether a read needs the next Workflow Task, because its result waits for it, or because
-    /// the limits of this Workflow Task hold its start back.
+    /// the limits or the heartbeat of this Workflow Task hold its start back.
     pub(super) fn reads_need_next_task(&self) -> bool {
-        let full = self.task_reads.results >= MAX_TASK_READ_RESULTS;
+        let held_back = self.task_reads.results >= MAX_TASK_READ_RESULTS
+            || self.read_task == ReadTask::Completing;
         self.reads.values().any(|read| match read.state {
             ReadState::Answered(..) => true,
-            ReadState::Waiting => full,
-            ReadState::WaitsForReplay | ReadState::Running(_) => false,
+            ReadState::Waiting => held_back,
+            ReadState::WaitsForReplay | ReadState::Running(_) | ReadState::Checking(_) => false,
         })
+    }
+
+    /// Replaces the Store call of each running read with a check, before a completion that has
+    /// work for the server.
+    pub(crate) fn check_running_reads(&mut self) {
+        if self.read_task != ReadTask::Open {
+            return;
+        }
+        let running = self.reads.iter_mut();
+        for (seq, read) in running {
+            let ReadState::Running(stopped) = read.state else {
+                continue;
+            };
+            self.items.push(StreamItem::StopRead(stopped));
+            let read_id = READ_IDS.fetch_add(1, Ordering::Relaxed);
+            read.state = ReadState::Checking(read_id);
+            self.items.push(StreamItem::Read(ReadCall {
+                seq: *seq,
+                read_id,
+                stream: read.stream.clone(),
+                request: read.request.clone(),
+                mode: ReadMode::Check,
+            }));
+        }
+    }
+
+    /// Stops the start of reads and the delivery of their results until the next Workflow Task,
+    /// once the heartbeat of the Workflow Task is due.
+    pub(crate) fn heartbeat_due(&mut self) {
+        if self.read_task == ReadTask::Open {
+            self.read_task = ReadTask::Completing;
+        }
     }
 
     /// Returns the `seq` of each read result that the activation with index `activation` delivers,
     /// in the order of their positions, and the limits that they use.
     pub(super) fn deliverable_reads(&self, activation: u64) -> (Vec<u32>, TaskReads) {
+        if self.read_task != ReadTask::Open {
+            return (vec![], self.task_reads.clone());
+        }
         let mut answered: Vec<(u32, &ReadEntry)> = self
             .reads
             .iter()
@@ -383,33 +461,41 @@ impl WorkflowStreamState {
     /// new Records costs no Workflow Task.
     pub(crate) fn stop_idle_reads(&mut self) {
         for read in self.reads.values_mut() {
-            if let ReadState::Running(read_id) = read.state {
+            if let ReadState::Running(read_id) | ReadState::Checking(read_id) = read.state {
                 read.state = ReadState::Waiting;
                 self.items.push(StreamItem::StopRead(read_id));
             }
         }
     }
 
-    /// Clears the limits of a Workflow Task, whose completion closes its read marker.
+    /// Clears the limits of a Workflow Task, whose completion closes its read marker. Until the
+    /// next Workflow Task opens, no read starts and no result is delivered.
     pub(crate) fn read_task_completed(&mut self) {
         self.task_reads = TaskReads::default();
+        self.read_task = ReadTask::NoTask;
     }
 
-    /// Starts each read that waits, in `seq` order, once replay is over or when a Workflow Task
-    /// opens. The first read with no runtime for its Store fails the Workflow Task, so it is the
+    /// Starts each read that waited for replay, and each read that waits when a Workflow Task
+    /// opens, in `seq` order. A read that a check left waiting starts only in the next Workflow
+    /// Task. The first read with no runtime for its Store fails the Workflow Task, so it is the
     /// same one each time.
     pub(super) fn start_waiting_reads(&mut self) -> Result<(), WFMachinesError> {
-        let mut waiting = vec![];
+        let opens = self.read_task == ReadTask::NoTask;
+        if opens {
+            self.read_task = ReadTask::Open;
+        }
+        let mut starting = vec![];
         for (seq, read) in &mut self.reads {
-            if matches!(read.state, ReadState::WaitsForReplay) {
+            let replayed = matches!(read.state, ReadState::WaitsForReplay);
+            if replayed {
                 self.runtimes.check_store(&read.stream)?;
                 read.state = ReadState::Waiting;
             }
-            if matches!(read.state, ReadState::Waiting) {
-                waiting.push(*seq);
+            if replayed || (opens && matches!(read.state, ReadState::Waiting)) {
+                starting.push(*seq);
             }
         }
-        for seq in waiting {
+        for seq in starting {
             self.start_read(seq);
         }
         Ok(())
@@ -418,16 +504,17 @@ impl WorkflowStreamState {
     /// Drops each read whose result Workflow code hasn't received, and stops its Store call.
     pub(super) fn drop_reads(&mut self) {
         for read in mem::take(&mut self.reads).into_values() {
-            if let ReadState::Running(read_id) = read.state {
+            if let ReadState::Running(read_id) | ReadState::Checking(read_id) = read.state {
                 self.items.push(StreamItem::StopRead(read_id));
             }
         }
     }
 
-    /// Starts the Store call of read `seq` if it waits and the Workflow Task has room for its
-    /// result.
+    /// Starts the Store call of read `seq` if it waits, and the Workflow Task is open with room for
+    /// its result. A read from the Stream and offset of an empty page of the Workflow Task runs as
+    /// a check.
     fn start_read(&mut self, seq: u32) {
-        if self.task_reads.results >= MAX_TASK_READ_RESULTS {
+        if self.read_task != ReadTask::Open || self.task_reads.results >= MAX_TASK_READ_RESULTS {
             return;
         }
         let waiting = self.reads.get_mut(&seq);
@@ -435,13 +522,19 @@ impl WorkflowStreamState {
             return;
         };
         let read_id = READ_IDS.fetch_add(1, Ordering::Relaxed);
-        read.state = ReadState::Running(read_id);
+        let page = (key(&read.stream), read.request.after_offset.clone());
+        let (state, mode) = if self.task_reads.empty_pages.contains(&page) {
+            (ReadState::Checking(read_id), ReadMode::Check)
+        } else {
+            (ReadState::Running(read_id), ReadMode::Page(read.wait))
+        };
+        read.state = state;
         self.items.push(StreamItem::Read(ReadCall {
             seq,
             read_id,
             stream: read.stream.clone(),
             request: read.request.clone(),
-            wait: read.wait,
+            mode,
         }));
     }
 }
@@ -452,7 +545,9 @@ mod tests {
     use crate::{
         StreamRuntimes,
         test_help::stream_store::MemoryStore,
-        worker::workflow::streams::{ReadMarker, StreamMarker, digest::digest, marker_details},
+        worker::workflow::streams::{
+            ReadMarker, StreamMarker, digest::digest, marker_details, read::ReadAnswer,
+        },
     };
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     use std::{collections::HashMap, num::NonZeroU32, sync::Arc};
@@ -462,7 +557,9 @@ mod tests {
     fn state() -> WorkflowStreamState {
         let runtime = StreamRuntime::new(Arc::new(MemoryStore::default()), StoreLimits::default());
         let runtimes = StreamRuntimes::new([("mem".to_string(), Arc::new(runtime))]).unwrap();
-        WorkflowStreamState::new("n", "w", "r", runtimes)
+        let mut state = WorkflowStreamState::new("n", "w", "r", runtimes);
+        state.start_unrecorded_operations().unwrap();
+        state
     }
 
     fn command(seq: u32, id: &str) -> ReadStream {
@@ -557,7 +654,7 @@ mod tests {
                     };
                     answers.insert(seq, answer.result.clone());
                     let position = u32::try_from(state.answered_reads()).unwrap();
-                    state.read_answered(seq, read_id, answer, position);
+                    state.read_answered(seq, read_id, ReadOutcome::Answered(answer), position);
                     arrived.push(seq);
                 }
                 // The model delivers the longest run of results in arrival order that fits.
@@ -656,10 +753,11 @@ mod tests {
         let [(1, stopped)] = calls(&mut state)[..] else {
             panic!("One read starts");
         };
+        state.read_task_completed();
         state.stop_idle_reads();
         assert_eq!(calls(&mut state), [(0, stopped)]);
         assert!(!state.needs_next_task());
-        state.read_answered(1, stopped, page(1), 0);
+        state.read_answered(1, stopped, ReadOutcome::Answered(page(1)), 0);
         assert_eq!(state.waiting_results(), 0);
 
         state.start_unrecorded_operations().unwrap();
@@ -667,7 +765,7 @@ mod tests {
             panic!("The read starts again");
         };
         assert_ne!(running, stopped);
-        state.read_answered(1, running, page(1), 0);
+        state.read_answered(1, running, ReadOutcome::Answered(page(1)), 0);
         assert_eq!(state.waiting_results(), 1);
         assert!(state.has_jobs(0) && state.needs_next_task());
 
@@ -678,6 +776,85 @@ mod tests {
         state.end_workflow();
         assert_eq!(calls(&mut state), [(0, dropped)]);
         assert!(!state.has_jobs(0) && state.take_read_results(0).is_empty());
+    }
+
+    /// Returns the mode of each Store call that `state` started.
+    fn modes(state: &mut WorkflowStreamState) -> Vec<(u32, ReadMode)> {
+        let items = state.take_items().into_iter();
+        items
+            .filter_map(|item| match item {
+                StreamItem::Read(call) => Some((call.seq, call.mode)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn empty() -> ReadOutcome {
+        ReadOutcome::Answered(ReadAnswer {
+            result: ReadResult::Empty,
+            records: vec![],
+        })
+    }
+
+    // After the heartbeat, no read starts and no result is delivered, and the completion asks for
+    // the next Workflow Task. That Workflow Task starts the read and delivers the result.
+    #[test]
+    fn after_the_heartbeat_reads_wait_for_the_next_task() {
+        let mut state = state();
+        state.read(command(1, "s"), false).unwrap();
+        let [(1, running)] = calls(&mut state)[..] else {
+            panic!("Read 1 starts");
+        };
+        state.heartbeat_due();
+        state.read(command(2, "s"), false).unwrap();
+        state.check_running_reads();
+        assert_eq!(calls(&mut state), []);
+        state.read_answered(1, running, ReadOutcome::Answered(page(1)), 0);
+        assert!(!state.has_jobs(0) && state.needs_next_task());
+        state.read_task_completed();
+        state.start_unrecorded_operations().unwrap();
+        assert!(state.has_jobs(0));
+        assert_eq!(modes(&mut state), [(2, ReadMode::Page(Duration::ZERO))]);
+    }
+
+    // Before a completion with work for the server, a check replaces the call of each running
+    // read. A check that finds nothing leaves its read to the next Workflow Task, and one that
+    // finds Records delivers them. After an empty page, the next read from the same Stream and
+    // offset runs as a check.
+    #[test]
+    fn a_check_that_finds_nothing_leaves_its_read_to_the_next_task() {
+        let mut state = state();
+        state.read(command(1, "s"), false).unwrap();
+        state.read(command(2, "t"), false).unwrap();
+        let [(1, first), (2, second)] = calls(&mut state)[..] else {
+            panic!("Both reads start");
+        };
+        state.check_running_reads();
+        let checks = calls(&mut state);
+        let [(0, stop_1), (1, check_1), (0, stop_2), (2, check_2)] = checks[..] else {
+            panic!("{checks:?}");
+        };
+        assert_eq!((stop_1, stop_2), (first, second));
+        assert_eq!(state.running_checks(), 2);
+        state.read_answered(1, check_1, ReadOutcome::FoundNothing, 0);
+        state.read_answered(2, check_2, ReadOutcome::Answered(page(1)), 0);
+        assert_eq!((state.running_checks(), state.waiting_results()), (0, 1));
+        let delivered = state.take_read_results(0).into_iter();
+        let delivered: Vec<u32> = delivered.map(|(entry, _)| entry.seq).collect();
+        assert_eq!(delivered, [2]);
+        assert!(!state.needs_next_task());
+
+        state.read_task_completed();
+        state.start_unrecorded_operations().unwrap();
+        let [(1, page_call)] = calls(&mut state)[..] else {
+            panic!("Read 1 starts again");
+        };
+        state.read_answered(1, page_call, empty(), 0);
+        assert_eq!(state.take_read_results(1).len(), 1);
+        state.read(command(3, "s"), false).unwrap();
+        state.read(command(4, "t"), false).unwrap();
+        let expected = [(3, ReadMode::Check), (4, ReadMode::Page(Duration::ZERO))];
+        assert_eq!(modes(&mut state), expected);
     }
 
     // The read time counts from when the run sets the limit, once its replay is over, and not from

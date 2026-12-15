@@ -2,14 +2,19 @@
 
 use super::{STORE, complete, store};
 use crate::common::CoreWfStarter;
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 use temporalio_common::protos::{
     coresdk::{
         workflow_activation::{resolve_stream_read, workflow_activation_job::Variant as Job},
-        workflow_commands::{ReadStream, workflow_command::Variant as Command},
+        workflow_commands::{
+            ModifyWorkflowProperties, ReadStream, workflow_command::Variant as Command,
+        },
         workflow_completion::WorkflowActivationCompletion,
     },
-    temporal::api::{common::v1::Payload, enums::v1::EventType},
+    temporal::api::{
+        common::v1::{Memo, Payload},
+        enums::v1::EventType,
+    },
 };
 use temporalio_sdk_core::{StreamSettings, test_help::stream_store::MemoryStore};
 use temporalio_streams::{
@@ -115,6 +120,57 @@ async fn a_read_with_no_wait_receives_the_answer_of_the_store() {
         EventType::WorkflowTaskScheduled,
         EventType::WorkflowTaskStarted,
         EventType::WorkflowTaskCompleted,
+        EventType::MarkerRecorded,
+        EventType::WorkflowExecutionCompleted,
+    ];
+    assert_eq!(types, expected);
+}
+
+// A memo upsert is work for the server, so the completion of the first Workflow Task doesn't wait
+// for the read. It checks the read first, and the check delivers the Records of the Stream.
+#[tokio::test]
+async fn a_read_with_a_memo_upsert_in_the_first_task_receives_its_page() {
+    let (store, runtimes) = store(&["s"]).await;
+    fill(&store, "s", 3).await;
+    let mut starter = CoreWfStarter::new("a_read_with_a_memo_upsert");
+    starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let core = starter.get_core_worker().await;
+    starter.start_wf().await;
+    let drive = async {
+        let init = core.poll_workflow_activation().await.unwrap();
+        let fields = HashMap::from([("k".to_string(), Payload::from(vec![1]))]);
+        let memo = ModifyWorkflowProperties {
+            upserted_memo: Some(Memo { fields }),
+        };
+        let commands = vec![memo.into(), read_of(1, "s", Duration::from_secs(30))];
+        let completion = WorkflowActivationCompletion::from_cmds(init.run_id, commands);
+        core.complete_workflow_activation(completion).await.unwrap();
+        let page = core.poll_workflow_activation().await.unwrap();
+        let completion = WorkflowActivationCompletion::from_cmds(page.run_id, vec![complete()]);
+        core.complete_workflow_activation(completion).await.unwrap();
+        page.jobs
+    };
+    let jobs = tokio::time::timeout(Duration::from_secs(20), drive)
+        .await
+        .expect("The read received no page");
+    let [job] = &jobs[..] else {
+        panic!("{jobs:?}");
+    };
+    let Some(Job::ResolveStreamRead(result)) = &job.variant else {
+        panic!("{jobs:?}");
+    };
+    let Some(resolve_stream_read::Status::Page(page)) = &result.status else {
+        panic!("{result:?}");
+    };
+    assert_eq!(page.records, store.records("s"));
+    let history = starter.get_history().await;
+    let types: Vec<EventType> = history.events.iter().map(|e| e.event_type()).collect();
+    let expected = [
+        EventType::WorkflowExecutionStarted,
+        EventType::WorkflowTaskScheduled,
+        EventType::WorkflowTaskStarted,
+        EventType::WorkflowTaskCompleted,
+        EventType::WorkflowPropertiesModified,
         EventType::MarkerRecorded,
         EventType::WorkflowExecutionCompleted,
     ];

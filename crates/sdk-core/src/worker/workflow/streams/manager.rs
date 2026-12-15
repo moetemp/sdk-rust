@@ -74,12 +74,21 @@ const READ_CHECK_DEADLINE: Duration = Duration::from_secs(1);
 pub(crate) enum StreamResolution {
     /// The answer to a flush that the run pushed.
     Flush { flush_id: u64, flushed: Flushed },
-    /// The answer of the Store call of read `seq`.
+    /// The outcome of the Store call of read `seq`.
     Read {
         seq: u32,
         read_id: u64,
-        answer: ReadAnswer,
+        outcome: ReadOutcome,
     },
+}
+
+/// What the Store call of a read gives its run.
+#[derive(Debug)]
+pub(crate) enum ReadOutcome {
+    /// The result for Workflow code.
+    Answered(ReadAnswer),
+    /// A check found no Record, so the read waits for the next Workflow Task.
+    FoundNothing,
 }
 
 /// The Store call of a read.
@@ -91,8 +100,17 @@ pub(crate) struct ReadCall {
     pub(crate) stream: StreamRef,
     /// Sent by each Store call of the read, with the wait that is left.
     pub(crate) request: ReadRecordsRequest,
-    /// How long the command asks the read to wait for a Record.
-    pub(crate) wait: Duration,
+    pub(crate) mode: ReadMode,
+}
+
+/// How the Store call of a read asks for its page.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ReadMode {
+    /// Waits up to this long for a Record, within the read time.
+    Page(Duration),
+    /// Makes one Store call with no wait and the deadline [`READ_CHECK_DEADLINE`], so the
+    /// completion of the Workflow Task waits for it only briefly.
+    Check,
 }
 
 /// Opens the append queues of a Worker's runs, and runs their consumers on the Worker's tokio
@@ -184,13 +202,14 @@ impl StreamManager {
         }
     }
 
-    /// Starts the Store call of `call` for the run `run_id`, which ends after `read_time`, and
-    /// sends its answer to the run. Dropping the returned handle stops the call.
+    /// Starts the Store call of `call` for the run `run_id`, and sends its outcome to the run. A
+    /// call in [`ReadMode::Page`] ends after the read time that `read_time` returns, and runs as a
+    /// check if that read time is over. Dropping the returned handle stops the call.
     pub(super) fn read(
         &self,
         run_id: &str,
         call: ReadCall,
-        read_time: Duration,
+        read_time: impl FnOnce() -> Duration,
     ) -> AbortOnDropHandle<()> {
         let store = &call.stream.store;
         let runtime = self
@@ -203,21 +222,36 @@ impl StreamManager {
         let local_tx = self.local_tx.clone();
         let run_id = run_id.to_string();
         let span = Span::current();
+        let ReadCall {
+            seq,
+            read_id,
+            mut request,
+            mode,
+            ..
+        } = call;
+        let page = match mode {
+            ReadMode::Page(wait) => Some((wait, read_time())).filter(|(_, time)| !time.is_zero()),
+            ReadMode::Check => None,
+        };
         AbortOnDropHandle::new(self.handle.spawn(async move {
-            let ReadCall {
-                seq,
-                read_id,
-                request,
-                wait,
-                ..
-            } = call;
-            let answer = read_page(&runtime, request, wait, read_time, settings, &slots).await;
+            let outcome = match page {
+                Some((wait, read_time)) => {
+                    let answer = read_page(&runtime, request, wait, read_time, settings, &slots);
+                    ReadOutcome::Answered(answer.await)
+                }
+                None => match read_once(&runtime, &mut request, &slots).await {
+                    Ok(page) if page.records.is_empty() => ReadOutcome::FoundNothing,
+                    // A Store that is down or slow has nothing for the check either.
+                    Err(error) if is_outage(&error) => ReadOutcome::FoundNothing,
+                    answer => ReadOutcome::Answered(answer_of(answer)),
+                },
+            };
             let input = LocalInputs::LocalResolution(LocalResolutionMsg {
                 run_id,
                 res: LocalResolution::Stream(StreamResolution::Read {
                     seq,
                     read_id,
-                    answer,
+                    outcome,
                 }),
             });
             let _ = local_tx.send(LocalInput { input, span });
@@ -705,9 +739,9 @@ mod tests {
                 store: String::new(),
             },
             request: read_request(),
-            wait: Duration::from_secs(30),
+            mode: ReadMode::Page(Duration::from_secs(30)),
         };
-        let read = manager.read("r", call, Duration::from_secs(10));
+        let read = manager.read("r", call, || Duration::from_secs(10));
         store.wait_until(|store| store.reads().len() == 1).await;
         assert_eq!(manager.slots[""].available_permits(), 0);
         drop(read);
@@ -715,6 +749,56 @@ mod tests {
         assert_eq!(manager.slots[""].available_permits(), 1);
         tokio::time::sleep(Duration::from_secs(60)).await;
         assert!(local_rx.try_recv().is_err());
+    }
+
+    // A read that starts after the read time of its Workflow Task runs as a check, one Store call
+    // with no wait. A check that finds no Record gives Workflow code no result.
+    #[rstest::rstest]
+    #[case::an_empty_stream(0)]
+    #[case::a_stream_with_a_record(1)]
+    #[tokio::test(start_paused = true)]
+    async fn a_read_after_the_read_time_runs_as_a_check(#[case] appends: usize) {
+        let store = store(&["s"]).await;
+        for append in 0..appends {
+            store
+                .append_records(&request("s"), &append.to_string())
+                .await
+                .unwrap();
+        }
+        let runtime = Arc::new(StreamRuntime::new(store.clone(), StoreLimits::default()));
+        let runtimes = StreamRuntimes::new([(String::new(), runtime)]).unwrap();
+        let (local_tx, mut local_rx) = mpsc::unbounded_channel();
+        let manager = StreamManager::new(runtimes, local_tx);
+        let call = ReadCall {
+            seq: 1,
+            read_id: 1,
+            stream: StreamRef {
+                id: "s".to_string(),
+                store: String::new(),
+            },
+            request: read_request(),
+            mode: ReadMode::Page(Duration::from_secs(30)),
+        };
+        let _read = manager.read("r", call, || Duration::ZERO);
+        let LocalInputs::LocalResolution(LocalResolutionMsg {
+            res: LocalResolution::Stream(StreamResolution::Read { outcome, .. }),
+            ..
+        }) = local_rx.recv().await.unwrap().input
+        else {
+            panic!("The manager sends only read outcomes");
+        };
+        match (appends, outcome) {
+            (0, ReadOutcome::FoundNothing) => {}
+            (1, ReadOutcome::Answered(answer)) => {
+                assert!(
+                    matches!(answer.result, ReadResult::Page { .. }),
+                    "{answer:?}"
+                );
+            }
+            (_, outcome) => panic!("{outcome:?}"),
+        }
+        let waits: Vec<_> = store.reads().iter().map(|read| read.wait).collect();
+        assert_eq!(waits, [None]);
     }
 
     /// The read that a test runs. The Store checks each request against it.
