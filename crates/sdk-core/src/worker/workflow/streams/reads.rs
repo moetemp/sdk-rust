@@ -1356,6 +1356,14 @@ mod tests {
         }
     }
 
+    /// A read that waits `wait` for a Record.
+    fn waiting_command(seq: u32, id: &str, wait: Duration) -> ReadStream {
+        ReadStream {
+            wait: Some(wait.try_into().expect("The wait fits a proto `Duration`")),
+            ..command(seq, id)
+        }
+    }
+
     /// Records at the given offsets, in order.
     fn records(offsets: &[u8]) -> Vec<StreamRecord> {
         offsets
@@ -1543,5 +1551,27 @@ mod tests {
         let [(2, _)] = calls(&mut state)[..] else {
             panic!("The read makes its own Store call");
         };
+    }
+
+    // A completion parks a read that waits for a Record with no Store call. A read with no wait
+    // never parks, and a read with a Store call running is not parked either.
+    #[test]
+    fn a_completion_parks_the_reads_that_wait_for_a_record() {
+        let mut state = state();
+        state
+            .read(waiting_command(1, "a", Duration::from_secs(60)), false, 0)
+            .unwrap();
+        state.read(command(2, "b"), false, 0).unwrap();
+        // Both reads have a Store call running, so neither is parked yet.
+        assert_eq!(calls(&mut state).len(), 2);
+        assert!(state.parked_reads().is_empty());
+        // The completion idles the reads. The one with a wait parks. The no-wait read goes on as a
+        // check in the next task, so it doesn't park.
+        state.stop_idle_reads();
+        let stream = StreamRef {
+            id: "a".to_string(),
+            store: "mem".to_string(),
+        };
+        assert_eq!(state.parked_reads(), vec![(stream, vec![])]);
     }
 }
