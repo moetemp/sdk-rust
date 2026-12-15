@@ -185,6 +185,8 @@ struct Run {
     failed: Arc<Mutex<Vec<(WorkflowTaskFailedCause, String)>>>,
     /// History built from the completions.
     history: Arc<Mutex<TestHistoryBuilder>>,
+    /// The name and request id of each wake Signal the watcher sends through the Worker's client.
+    signals: Arc<Mutex<Vec<(String, String)>>>,
 }
 
 fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
@@ -205,6 +207,7 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
     let sent = Arc::new(Mutex::new(vec![]));
     let failed = Arc::new(Mutex::new(vec![]));
     let history = Arc::new(Mutex::new(t.clone()));
+    let signals = Arc::new(Mutex::new(vec![]));
     if replay {
         let mut config = test_worker_cfg().build().unwrap();
         config.stream_runtimes = runtimes;
@@ -218,6 +221,7 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
             sent,
             failed,
             history,
+            signals,
         };
     }
     let (kept, written) = (sent.clone(), history.clone());
@@ -268,6 +272,14 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
                 fail(cause, failure);
                 true
             });
+            let captured = signals.clone();
+            cfg.mock_client
+                .expect_signal_workflow_execution()
+                .times(0..)
+                .returning(move |_wf, _run, name, request_id| {
+                    captured.lock().push((name, request_id));
+                    Ok(Default::default())
+                });
             build_mock_pollers(cfg)
         }
         Some(tasks) => {
@@ -288,6 +300,14 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
                 .expect_respond_legacy_query()
                 .times(legacy_queries)
                 .returning(|_, _| Ok(Default::default()));
+            let captured = signals.clone();
+            client
+                .expect_signal_workflow_execution()
+                .times(0..)
+                .returning(move |_wf, _run, name, request_id| {
+                    captured.lock().push((name, request_id));
+                    Ok(Default::default())
+                });
             MocksHolder::from_wft_stream(client, input)
         }
     };
@@ -307,6 +327,7 @@ fn start(t: TestHistoryBuilder, opts: StartOpts) -> Run {
         sent,
         failed,
         history,
+        signals,
     }
 }
 
@@ -511,6 +532,20 @@ impl Run {
 
     fn sent(&self) -> Vec<WorkflowTaskCompletion> {
         self.sent.lock().clone()
+    }
+
+    /// Waits for the first wake Signal the watcher sends through the Worker's client.
+    async fn woke(&self) -> (String, String) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(signal) = self.signals.lock().first().cloned() {
+                    return signal;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the watcher sends a wake Signal")
     }
 }
 
@@ -827,6 +862,54 @@ async fn a_wake_signal_reaches_no_workflow_code() {
         sent.iter().all(|completion| completion.commands.is_empty()),
         "{sent:?}"
     );
+}
+
+// The Worker hands its client to the Stream manager, so a parked read's watcher wakes the run
+// through that client. A read with a wait on an empty Stream parks at the heartbeat, which starts
+// the watch, a Record then arrives, and the watcher sends the wake Signal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parked_read_wakes_the_run_through_the_worker_client() {
+    let store = store(&["s"]).await;
+    let run = start(history(Duration::from_secs(1)), StartOpts::new(&store));
+    // The first read's wait is cut at the heartbeat with an empty page. The re-read finds nothing
+    // and waits for the next Workflow Task, which parks it and starts the watch.
+    let workflow: Workflow = |activation| match &activation.jobs[0].variant {
+        Some(Job::InitializeWorkflow(_)) => vec![read(1, "s", &[], Duration::from_secs(30))],
+        Some(Job::ResolveStreamRead(_)) => vec![read(2, "s", &[], Duration::from_secs(30))],
+        _ => vec![],
+    };
+    let init = run.worker.poll_workflow_activation().await.unwrap();
+    respond(&run.worker, &init, workflow).await;
+    let cut = run.worker.poll_workflow_activation().await.unwrap();
+    assert!(
+        matches!(variants(&cut)[..], [Job::ResolveStreamRead(_)]),
+        "{cut:?}"
+    );
+    respond(&run.worker, &cut, workflow).await;
+    // Core sends the parked read's completion and runs the watch only while the run is polled, and
+    // the parked read yields no activation, so one poll pumps the run while it waits for the Record.
+    let (name, request_id) = tokio::select! {
+        biased;
+        activation = run.worker.poll_workflow_activation() => {
+            panic!("the parked read produced an activation: {activation:?}");
+        }
+        woke = async {
+            // The re-read parks (its completion reaches the server) and starts the watch before the
+            // Record arrives, so the watcher wakes the run with a Signal, not a check in the task.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while run.sent().is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the re-read parks");
+            fill(&store, "s", 1).await;
+            run.woke().await
+        } => woke,
+    };
+    assert_eq!(name, STREAM_WAKE_SIGNAL_NAME);
+    assert!(!request_id.is_empty(), "{request_id}");
+    run.worker.drain_pollers_and_shutdown_ref().await;
 }
 
 // History settles Stream "s" up to append 1, and changed Workflow code issues append 1 only in
