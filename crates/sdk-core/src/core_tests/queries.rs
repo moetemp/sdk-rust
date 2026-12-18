@@ -1,4 +1,5 @@
 use crate::{
+    internal_flags::CoreInternalFlags,
     replay::{TestHistoryBuilder, canned_histories},
     test_help::{
         MockPollCfg, MocksHolder, ResponseType, WorkerExt, WorkerTestHelpers, build_mock_pollers,
@@ -43,6 +44,8 @@ use temporalio_common::protos::{
         },
     },
 };
+use tokio::sync::Notify;
+use tokio_stream::wrappers::UnboundedReceiverStream;
 
 #[rstest::rstest]
 #[case::with_history(true)]
@@ -1210,4 +1213,130 @@ async fn queries_arent_lost_in_buffer_void(#[values(false, true)] buffered_becau
     core.complete_execution(&task.run_id).await;
 
     core.drain_pollers_and_shutdown().await;
+}
+
+/// Pins how a cached run and replay group two signals when a legacy query reaches the run at the
+/// start of a Workflow Task that later times out. The cached run applies Signal X to answer the
+/// query and receives Signal Y with the next Workflow Task. Replay skips the timed-out Workflow
+/// Task and delivers both signals in one activation. Workflow code that starts a timer when it
+/// sees X alone therefore completes that next Workflow Task differently on the two Workers.
+#[rstest::rstest]
+#[case::chunked(false)]
+#[case::unchunked(true)]
+#[tokio::test]
+async fn legacy_query_at_a_timed_out_workflow_task_splits_signals_that_replay_joins(
+    #[case] unchunked: bool,
+) {
+    let wfid = "fake_wf_id";
+    let mut t = TestHistoryBuilder::default();
+    t.add_by_type(EventType::WorkflowExecutionStarted);
+    t.add_workflow_task_scheduled_and_started();
+    let first = hist_to_poll_resp(&t, wfid, ResponseType::AllHistory).resp;
+    t.add_workflow_task_completed();
+    if unchunked {
+        t.set_flags_first_wft(&[CoreInternalFlags::DisableWorkflowTaskChunking], &[]);
+    }
+    t.add_we_signaled("x", vec![]);
+    t.add_workflow_task_scheduled_and_started();
+    let mut legacy = hist_to_poll_resp(&t, wfid, ResponseType::AllHistory).resp;
+    legacy.query = Some(WorkflowQuery {
+        query_type: "q".to_string(),
+        ..Default::default()
+    });
+    legacy.started_event_id = 0;
+    t.add_workflow_task_timed_out();
+    t.add_we_signaled("y", vec![]);
+    t.add_workflow_task_scheduled_and_started();
+    let next = hist_to_poll_resp(&t, wfid, ResponseType::AllHistory).resp;
+
+    let (mut activations_per_worker, mut commands_per_worker) = (vec![], vec![]);
+    for tasks in [vec![first, legacy, next.clone()], vec![next]] {
+        let replied = Arc::new(Notify::new());
+        let (completed, answered) = (replied.clone(), replied.clone());
+        let commands = Arc::new(Mutex::new(vec![]));
+        let sent = commands.clone();
+        let mut client = mock_worker_client();
+        client
+            .expect_complete_workflow_task()
+            .returning(move |completion, _| {
+                sent.lock().push(
+                    completion
+                        .commands
+                        .iter()
+                        .map(|command| command.command_type())
+                        .collect::<Vec<_>>(),
+                );
+                completed.notify_one();
+                Ok(Default::default())
+            });
+        client.expect_respond_legacy_query().returning(move |_, _| {
+            answered.notify_one();
+            Ok(Default::default())
+        });
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut mock = MocksHolder::from_wft_stream(client, UnboundedReceiverStream::new(receiver));
+        mock.worker_cfg(|wc| wc.max_cached_workflows = 1);
+        let core = mock_worker(mock);
+        let mut activations = vec![];
+        let lang = async {
+            while let Ok(task) = core.poll_workflow_activation().await {
+                let mut completion = WorkflowActivationCompletion::empty(task.run_id.clone());
+                let mut jobs = vec![];
+                for job in task.jobs {
+                    jobs.push(match job.variant {
+                        Some(workflow_activation_job::Variant::InitializeWorkflow(_)) => {
+                            "start".to_string()
+                        }
+                        Some(workflow_activation_job::Variant::SignalWorkflow(signal)) => {
+                            format!("signal {}", signal.signal_name)
+                        }
+                        Some(workflow_activation_job::Variant::QueryWorkflow(query)) => {
+                            completion = WorkflowActivationCompletion::from_cmd(
+                                task.run_id.clone(),
+                                query_ok(query.query_id, "answer"),
+                            );
+                            "query".to_string()
+                        }
+                        other => format!("{other:?}"),
+                    });
+                }
+                if jobs == ["signal x"] {
+                    completion = WorkflowActivationCompletion::from_cmd(
+                        task.run_id,
+                        start_timer_cmd(1, Duration::from_secs(1)),
+                    );
+                }
+                activations.push(jobs);
+                core.complete_workflow_activation(completion).await.unwrap();
+            }
+        };
+        let server = async {
+            for task in tasks {
+                sender.send(task).unwrap();
+                replied.notified().await;
+            }
+            drop(sender);
+            core.initiate_shutdown();
+        };
+        tokio::join!(lang, server);
+        core.drain_pollers_and_shutdown().await;
+        activations_per_worker.push(activations);
+        commands_per_worker.push(commands.lock().clone());
+    }
+    assert_eq!(
+        activations_per_worker,
+        [
+            vec![
+                vec!["start"],
+                vec!["signal x"],
+                vec!["query"],
+                vec!["signal y"],
+            ],
+            vec![vec!["start"], vec!["signal x", "signal y"]],
+        ]
+    );
+    assert_eq!(
+        commands_per_worker,
+        [vec![vec![], vec![CommandType::StartTimer]], vec![vec![]]]
+    );
 }
