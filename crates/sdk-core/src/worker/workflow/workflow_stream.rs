@@ -478,10 +478,9 @@ impl WFStream {
         if res.is_none()
             && let Some(rh) = self.runs.get_mut(run_id)
         {
-            // Attempt to produce the next activation if needed
-            res = rh.check_more_activations();
-            // If there's no more work and we reported workflow completion to server, evict.
-            if res.is_none()
+            // Evict first, so a task buffered before this report goes to a new run, not the
+            // finished one. An eviction already requested stays as is, to keep its failure reply.
+            if rh.trying_to_evict().is_none()
                 && rh.workflow_is_finished()
                 && matches!(report.wft_report_status, WFTReportStatus::Reported { .. })
             {
@@ -493,6 +492,9 @@ impl WFStream {
                         auto_reply_fail: None,
                     })
                     .into_run_update_resp()
+            }
+            if res.is_none() {
+                res = rh.check_more_activations();
             }
         }
         res
