@@ -9,8 +9,9 @@ option java_outer_classname = "StreamProto";
 option ruby_package = "Temporalio::Api::Sdk::V1";
 option csharp_namespace = "Temporalio.Api.Sdk.V1";
 
-// The SDK selects a Store from `StreamRef`. Store requests in `temporal.api.streamservice.v1`
-// contain only the Stream id.
+// SDKs generate their Stream API from these messages. They stay in the SDK and don't go to the
+// server. The SDK picks the Store from `StreamRef`, so Store requests in
+// `temporal.api.streamservice.v1` carry only the Stream id.
 
 import "google/protobuf/duration.proto";
 
@@ -18,12 +19,13 @@ import "temporal/api/enums/v1/stream.proto";
 import "temporal/api/stream/v1/message.proto";
 
 // Experimental. Might change in the future.
-// A reference to one Stream. The `id` is opaque. A Store reuses an id only after it forgets the
-// expired Stream. SDKs pass references in this shape, so one SDK can read another's.
+// A reference to a Stream. Callers treat `id` as opaque. A Store can reuse an expired id only
+// after it forgets the Stream. SDKs encode references with this message so that other SDKs can
+// decode them.
 message StreamRef {
   string id = 1;
-  // The Store that holds the Stream. Empty means the SDK chooses it, from its Store selector or
-  // the one registered Store. This field is local to the SDK; Store and server requests omit it.
+  // The Store that holds the Stream. If empty, the SDK picks one. Otherwise it has to match a
+  // registered Store. Store and server requests omit it.
   string store = 2;
 }
 
@@ -32,24 +34,25 @@ message StreamRef {
 // (-- api-linter: core::0133=disabled
 //     aip.dev/not-precedent: The request identifies a Stream by its ref. --)
 message CreateStreamRequest {
-  // Required. The Stream to create; its `id` must not be empty. This field is `new_stream_ref`,
-  // not `stream_ref`, so generated code reads the created Stream from the response, which carries
-  // the Store the SDK selected.
+  // Required. The Stream to create. Its `id` must not be empty. Its name differs from the
+  // `stream_ref` of the response, so that generated code takes the created Stream from the
+  // response, with the Store that the SDK selected.
   StreamRef new_stream_ref = 1;
   temporal.api.enums.v1.StreamIdConflictPolicy id_conflict_policy = 2;
 }
 
 // Experimental. Might change in the future.
-// The reference carries the Store the SDK selected.
+// The reference includes the Store selected by the SDK.
 message CreateStreamResponse {
-  // The SDK fills in the Store name, so another caller can route the reference.
+  // The SDK fills the Store name so that another caller can route the reference.
   StreamRef stream_ref = 1;
   // False when `USE_EXISTING` returned a Stream that already existed.
   bool created = 2;
 }
 
 // Experimental. Might change in the future.
-// Uses the Store request contract, with a `StreamRef` for SDK routing.
+// A batch of Records to append to a Stream. Uses the Store request contract, with a `StreamRef`
+// for SDK routing.
 message AppendRecordsRequest {
   // Required.
   StreamRef stream_ref = 1;
@@ -60,25 +63,27 @@ message AppendRecordsRequest {
 }
 
 // Experimental. Might change in the future.
-// Waits for the Store to answer every earlier append to the Stream from this client or this
-// Workflow run. Fails with the first refusal that no earlier flush has reported. The SDK answers a
-// flush, not the Store.
+// A flush waits for every earlier append to the Stream from this client or Workflow run. It fails
+// with the first refused append that no earlier flush reported. The SDK handles a flush itself
+// and doesn't send it to a Store or the server.
 message FlushStreamRequest {
   // Required.
   StreamRef stream_ref = 1;
-  // Required. Each Workflow Task is its own Producer, but a flush covers every append from the run.
+  // Required. In a Workflow, each Workflow Task is its own Producer, but a flush waits for the
+  // appends of the whole run.
   temporal.api.stream.v1.Producer producer = 2;
 }
 
 // Experimental. Might change in the future.
 message FlushStreamResponse {
-  // Optional. The last offset the Store returned for this Producer's appends before the flush.
-  // Empty if the Store returned none. A reader can start after this offset.
+  // Optional. The last offset the Store returned for the earlier appends. A reader can start after
+  // it.
   bytes last_offset = 1;
 }
 
 // Experimental. Might change in the future.
-// Uses the Store request contract, with a `StreamRef` for SDK routing.
+// A request for the Records after an offset. Uses the Store request contract, with a `StreamRef`
+// for SDK routing.
 message ReadRecordsRequest {
   // Required.
   StreamRef stream_ref = 1;

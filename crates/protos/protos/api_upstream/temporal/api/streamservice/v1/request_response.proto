@@ -41,8 +41,10 @@ message CreateStreamResponse {
 }
 
 // Experimental. Might change in the future.
+// A batch of Records to append to a Stream.
+//
 // A retry repeats the same Producer, attempt, request id and batch. If the Store still remembers
-// the request id, it returns the original response and does not write the batch again.
+// the request id, it returns the original response and doesn't write the batch again.
 //
 // How long the Store remembers depends on the Producer. For a `workflow` Producer, it remembers
 // the request ids of every attempt on the Stream until it drops the idle Producer. A Store that
@@ -61,8 +63,6 @@ message AppendRecordsRequest {
 // Experimental. Might change in the future.
 // The offset of the last Record of the batch.
 message AppendRecordsResponse {
-    reserved 1;
-    reserved "first_offset";
     // Optional. The Store sets it when it can. A flush returns the last one to user code.
     bytes last_offset = 2;
 }
