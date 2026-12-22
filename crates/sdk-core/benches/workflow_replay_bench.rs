@@ -4,7 +4,8 @@
 mod common;
 
 use crate::common::{
-    DONT_AUTO_INIT_INTEG_TELEM, get_integ_runtime_options, prom_metrics, replay_sdk_worker,
+    DONT_AUTO_INIT_INTEG_TELEM, get_integ_runtime_options, prom_metrics,
+    replay_sdk_worker_with_options,
 };
 use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use std::{
@@ -34,11 +35,14 @@ pub fn criterion_benchmark(c: &mut Criterion) {
 
     c.bench_function("Small history replay", |b| {
         b.to_async(&tokio_runtime).iter_batched(
-            || replay_sdk_worker([hist.clone()]),
+            || {
+                replay_sdk_worker_with_options([hist.clone()], |options| {
+                    options
+                        .register_workflow_with_factory(move || TimersWf { num_timers })
+                        .unwrap();
+                })
+            },
             |mut worker| async move {
-                worker
-                    .register_workflow_with_factory(move || TimersWf { num_timers })
-                    .unwrap();
                 worker.run().await.unwrap();
             },
             BatchSize::SmallInput,
@@ -51,14 +55,17 @@ pub fn criterion_benchmark(c: &mut Criterion) {
 
     c.bench_function("Large payloads history replay", |b| {
         b.to_async(&tokio_runtime).iter_batched(
-            || replay_sdk_worker([hist.clone()]),
+            || {
+                replay_sdk_worker_with_options([hist.clone()], |options| {
+                    options
+                        .register_workflow_with_factory(move || BigSignalsWf {
+                            num_tasks,
+                            signal_count: 0,
+                        })
+                        .unwrap();
+                })
+            },
             |mut worker| async move {
-                worker
-                    .register_workflow_with_factory(move || BigSignalsWf {
-                        num_tasks,
-                        signal_count: 0,
-                    })
-                    .unwrap();
                 worker.run().await.unwrap();
             },
             BatchSize::SmallInput,
