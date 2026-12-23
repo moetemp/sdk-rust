@@ -318,6 +318,7 @@ mod tests {
             stream_id: "s".to_string(),
             producer: Some(workflow(0, Some(task(3, 1, 0)))),
             records: vec![record(); 2],
+            sequence: 1,
         }
     }
 
@@ -428,6 +429,17 @@ mod tests {
             (
                 append(|r| r.producer = Some(workflow(0, None))).await,
                 invalid("The Producer has no Workflow Task attempt"),
+            ),
+            (
+                append(|r| r.sequence = 0).await,
+                invalid(
+                    "The append of a Workflow Producer has the sequence 0, and it must be 1 or \
+                     more",
+                ),
+            ),
+            (
+                append(|r| r.producer = Some(client())).await,
+                invalid("The append has the sequence 1, and only a Workflow Producer sets one"),
             ),
             (
                 append(|r| r.records.clear()).await,
