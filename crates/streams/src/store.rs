@@ -51,7 +51,8 @@ use futures_util::future::BoxFuture;
 ///   Request ids have no length limit.
 /// - A read has a valid offset length, nonnegative page limits and a nonnegative wait.
 /// - A create has a known conflict policy.
-/// - An append has a complete Producer, at least one Record and a body for each Record.
+/// - An append has a complete Producer, at least one Record and a body for each Record. A
+///   Workflow Producer has a `sequence` of 1 or more, and any other Producer has 0.
 ///   [`StoreLimits::validate_append`](crate::record::StoreLimits::validate_append) checks the
 ///   Producer and the caller's size limits. A Store with lower limits must check its own.
 ///
