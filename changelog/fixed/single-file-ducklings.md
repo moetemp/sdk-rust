@@ -1,0 +1,1 @@
+Replaying a Workflow that cancels a Local Activity now resolves its Local Activities in the order of the first run. Before, the cancelled Local Activity could resolve ahead of others that resolved before it, and the replay could fail with a nondeterminism error.

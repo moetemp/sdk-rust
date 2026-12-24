@@ -5939,3 +5939,112 @@ async fn replay_out_of_order_local_activity_markers_is_deterministic() {
         .with_new_core_worker(Arc::new(replay_core));
     worker.inner_mut().run().await.unwrap();
 }
+
+/// Checks that a replay gives lang the Local Activity results of one activation in the order of
+/// the first run, when lang cancelled one of them.
+///
+/// Core receives the results of Local Activities 1 and 2 while lang handles the activation for
+/// Local Activity 3. The response to that activation cancels Local Activity 2. With `TryCancel`
+/// or `Abandon`, the cancel resolves Local Activity 2 immediately, so its result comes first.
+#[rstest::rstest]
+#[case::wait(ProtoActivityCancellationType::WaitCancellationCompleted, [1, 2])]
+#[case::try_cancel(ProtoActivityCancellationType::TryCancel, [2, 1])]
+#[case::abandon(ProtoActivityCancellationType::Abandon, [2, 1])]
+#[tokio::test]
+async fn cancel_of_finished_local_activity_keeps_result_order_on_replay(
+    #[case] cancel_type: ProtoActivityCancellationType,
+    #[case] after_cancel: [u32; 2],
+) {
+    let respond = |resolved: &[u32]| match resolved {
+        [] => (1..=3)
+            .map(|seq| {
+                schedule_local_activity_cmd(
+                    seq,
+                    &seq.to_string(),
+                    cancel_type,
+                    Duration::from_secs(60),
+                )
+            })
+            .collect(),
+        [3] => vec![RequestCancelLocalActivity { seq: 2 }.into()],
+        _ => vec![CompleteWorkflowExecution::default().into()],
+    };
+    let resolved_seqs = |activation: &WorkflowActivation| {
+        activation
+            .jobs
+            .iter()
+            .filter_map(|job| match &job.variant {
+                Some(workflow_activation_job::Variant::ResolveActivity(r)) => Some(r.seq),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let mut starter =
+        CoreWfStarter::new("cancel_of_finished_local_activity_keeps_result_order_on_replay");
+    let core = starter.get_core_worker().await;
+    starter.start_wf().await;
+    let mut live = vec![];
+    let mut results = HashMap::new();
+    for _ in 0..3 {
+        let activation = core.poll_workflow_activation().await.unwrap();
+        let resolved = resolved_seqs(&activation);
+        if resolved == [3] {
+            for id in ["1", "2"] {
+                core.complete_activity_task(results.remove(id).unwrap())
+                    .await
+                    .unwrap();
+            }
+        }
+        core.complete_workflow_activation(WorkflowActivationCompletion::from_cmds(
+            activation.run_id,
+            respond(&resolved),
+        ))
+        .await
+        .unwrap();
+        if resolved.is_empty() {
+            for _ in 0..3 {
+                let task = core.poll_activity_task().await.unwrap();
+                let Some(act_task::Variant::Start(start)) = task.variant else {
+                    panic!("Expected a Local Activity start");
+                };
+                results.insert(
+                    start.activity_id,
+                    ActivityTaskCompletion {
+                        task_token: task.task_token,
+                        result: Some(ActivityExecutionResult::ok(vec![1].into())),
+                    },
+                );
+            }
+            core.complete_activity_task(results.remove("3").unwrap())
+                .await
+                .unwrap();
+        }
+        live.push(resolved);
+    }
+    assert_eq!(live, [vec![], vec![3], after_cancel.to_vec()]);
+    core.drain_pollers_and_shutdown_ref().await;
+
+    let events = starter.get_history().await.events;
+    let replay_core = init_core_replay_preloaded(
+        starter.get_task_queue(),
+        [HistoryForReplay::new(
+            events,
+            starter.get_wf_id().to_owned(),
+        )],
+    );
+    let mut replay = vec![];
+    for _ in 0..3 {
+        let activation = replay_core.poll_workflow_activation().await.unwrap();
+        let resolved = resolved_seqs(&activation);
+        replay_core
+            .complete_workflow_activation(WorkflowActivationCompletion::from_cmds(
+                activation.run_id,
+                respond(&resolved),
+            ))
+            .await
+            .unwrap();
+        replay.push(resolved);
+    }
+    assert_eq!(replay, live);
+}
