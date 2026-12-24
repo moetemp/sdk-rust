@@ -101,11 +101,16 @@ impl LocalActivityData {
         self.preresolutions.front().map(|item| &item.marker_dat)
     }
 
-    /// True if History has a result for `seq` that belongs to an activation after `activation`.
+    /// True if History has a result for `seq` that belongs to an activation after `activation`, or
+    /// that follows another waiting result.
     pub(super) fn has_held_preresolution(&self, seq: u32, activation: u64) -> bool {
+        let is_next = self.next_resolution().is_some_and(|next| next.seq == seq);
         self.preresolutions.iter().any(|item| {
             let marker = &item.marker_dat;
-            marker.seq == seq && marker.activation_index.is_some_and(|at| at > activation)
+            marker.seq == seq
+                && marker
+                    .activation_index
+                    .is_some_and(|at| at > activation || !is_next)
         })
     }
 

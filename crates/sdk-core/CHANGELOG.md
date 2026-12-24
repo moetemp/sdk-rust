@@ -75,6 +75,9 @@ relevant information.
 * RPC calls with retries disabled no longer fail with `CANCELLED` ("operation was canceled") when
   they race the server closing a connection, for example at its maximum connection age. Core now
   sends a request again, up to 3 times, when the connection cancelled it before sending it.
+* Replay now delivers Local Activity results in the order of the first run after a Workflow cancels
+  a Local Activity. Before, the result of the cancelled Local Activity could come ahead of results
+  that the first run delivered before it, and the replay could fail with a nondeterminism error.
 
 ## [0.13.0] - 2026-12-07
 

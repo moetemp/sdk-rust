@@ -1453,7 +1453,8 @@ impl WorkflowMachines {
                 }
                 MachineResponse::RequestCancelLocalActivity(seq) => {
                     // A resolution recorded for a later activation must wait for it, even when lang
-                    // cancels the activity during an earlier one.
+                    // cancels the activity during an earlier one. A resolution must also wait for
+                    // the ones recorded before it, because lang can see their order.
                     if self
                         .local_activity_data
                         .has_held_preresolution(seq, self.activation_order.current_index())
