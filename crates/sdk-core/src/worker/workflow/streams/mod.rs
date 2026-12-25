@@ -118,9 +118,15 @@
 //!   `StreamMarkerMachine` issues it. The marker has the watermark of the Stream, which is the
 //!   `seq` up to which the Store wrote every append.
 //!
-//! Each marker also counts the appends to its Stream since the previous marker, and hashes their
-//! `seq` values. With the count and the hash, replay fails as nondeterministic if Workflow code
-//! added, removed or moved an append. Replay doesn't compare the Records.
+//! Each marker also counts the appends to its Stream since the previous marker, and hashes the
+//! `seq` and the number of Records of each. With the count and the hash, replay fails as
+//! nondeterministic in these cases:
+//!
+//! - Workflow code added, removed or moved an append.
+//! - An append has another number of Records. That would change the `sequence` of the appends after
+//!   it, so the Store could skip a new Record or write a Record twice.
+//!
+//! Replay doesn't compare the bodies of the Records.
 //!
 //! # `FlushStream` results
 //!
@@ -166,7 +172,7 @@ mod runtimes;
 pub(crate) use manager::{StreamManager, StreamResolution};
 #[cfg(test)]
 pub(crate) use marker::marker_details;
-pub(crate) use marker::{flush_job, peeked_marker, record_marker, seq_hash};
+pub(crate) use marker::{append_hash, flush_job, peeked_marker, record_marker};
 pub use runtimes::{StreamRuntimes, StreamRuntimesError, StreamSettings};
 
 use crate::{
@@ -227,6 +233,8 @@ struct StreamProgress {
     /// The pending appends, in order. Each entry has the `seq` of the append and the encoded size
     /// of its Records.
     pending: VecDeque<(u32, usize)>,
+    /// The total size of `pending`.
+    pending_bytes: usize,
     /// The `seq` of the last append that the Store wrote.
     resolved: u32,
     /// The highest watermark in the run's markers, including those that the server hasn't recorded
@@ -236,8 +244,8 @@ struct StreamProgress {
     /// append. An offset from History has the watermark of its marker instead, because the marker
     /// doesn't record the append.
     last_offset: Option<(u32, Vec<u8>)>,
-    /// The `seq` of each append that no marker counts yet, in order.
-    uncounted: VecDeque<u32>,
+    /// The `seq` and the number of Records of each append that no marker counts yet, in order.
+    uncounted: VecDeque<(u32, u32)>,
     /// The number of Records that the current Workflow Task appended to the Stream.
     task_records: i64,
 }
@@ -254,20 +262,20 @@ impl StreamProgress {
         self.watermark() > self.recorded || !self.uncounted.is_empty()
     }
 
-    /// Removes the uncounted appends up to `through`, and returns their number and `seq` hash for
+    /// Removes the uncounted appends up to `through`, and returns their number and the hash for
     /// the marker that counts them.
     fn count_through(&mut self, through: u32) -> (u32, [u8; 8]) {
-        let counted = self.uncounted.partition_point(|seq| *seq <= through);
-        (counted as u32, seq_hash(self.uncounted.drain(..counted)))
+        let counted = self.uncounted.partition_point(|(seq, _)| *seq <= through);
+        (counted as u32, append_hash(self.uncounted.drain(..counted)))
     }
 
-    /// Returns the number and `seq` hash of the uncounted appends up to `through`, without
+    /// Returns the number and the hash of the uncounted appends up to `through`, without
     /// removing them.
     fn counted(&self, through: u32) -> (u32, [u8; 8]) {
-        let counted = self.uncounted.partition_point(|seq| *seq <= through);
+        let counted = self.uncounted.partition_point(|(seq, _)| *seq <= through);
         (
             counted as u32,
-            seq_hash(self.uncounted.range(..counted).copied()),
+            append_hash(self.uncounted.range(..counted).copied()),
         )
     }
 }
@@ -281,9 +289,9 @@ pub(in crate::worker::workflow) struct Appends {
     /// The failure of the oldest pending append, which the `FlushStream` reports if it waits for
     /// that append.
     pub(in crate::worker::workflow) failure: Option<StreamFailure>,
-    /// The number and `seq` hash of the appends that the marker of the `FlushStream` counts.
+    /// The number and the hash of the appends that the marker of the `FlushStream` counts.
     pub(in crate::worker::workflow) count: u32,
-    pub(in crate::worker::workflow) seq_hash: [u8; 8],
+    pub(in crate::worker::workflow) append_hash: [u8; 8],
     /// The index of the activation that delivers the result, if the `FlushStream` resolves.
     pub(in crate::worker::workflow) activation_index: u64,
 }
@@ -293,9 +301,9 @@ pub(in crate::worker::workflow) struct Appends {
 pub(in crate::worker::workflow) struct ReplayedAppends {
     /// The `seq` of the last append to the Stream.
     pub(in crate::worker::workflow) issued: u32,
-    /// The number and `seq` hash of the appends that the marker counts.
+    /// The number and the hash of the appends that the marker counts.
     pub(in crate::worker::workflow) count: u32,
-    pub(in crate::worker::workflow) seq_hash: [u8; 8],
+    pub(in crate::worker::workflow) append_hash: [u8; 8],
 }
 
 /// A change to the Stream state of a run, from the state machine of a Stream command.
@@ -429,7 +437,7 @@ impl WorkflowStreamState {
         let stream = checked(stream, || format!("Stream append {seq}"))?;
         let progress = self.streams.entry(key(&stream)).or_default();
         progress.issued = seq;
-        progress.uncounted.push_back(seq);
+        progress.uncounted.push_back((seq, bodies.len() as u32));
         let sequence = progress.task_records + 1;
         progress.task_records += bodies.len() as i64;
         if held {
@@ -500,7 +508,8 @@ impl WorkflowStreamState {
             dbg_panic!("The task reported Stream append {seq}, which isn't pending");
             return None;
         };
-        progress.pending.drain(..=last);
+        let written = progress.pending.drain(..=last);
+        progress.pending_bytes -= written.map(|(_, bytes)| bytes).sum::<usize>();
         progress.resolved = seq;
         // A Store may return no offset, and a flush returns the last one that it returned.
         if !last_offset.is_empty() {
@@ -521,7 +530,7 @@ impl WorkflowStreamState {
     ) -> Appends {
         let none = StreamProgress::default();
         let progress = self.streams.get(stream).unwrap_or(&none);
-        let (count, seq_hash) = progress.counted(through);
+        let (count, append_hash) = progress.counted(through);
         // The offset from History can be of an append after the flush, if changed Workflow code
         // added the flush. A reader that starts after that offset would miss Records.
         let last_offset = progress.last_offset.as_ref();
@@ -534,12 +543,12 @@ impl WorkflowStreamState {
             last_offset: last_offset.map_or(vec![], |(_, offset)| offset.clone()),
             failure: failure.cloned(),
             count,
-            seq_hash,
+            append_hash,
             activation_index,
         }
     }
 
-    /// Returns the number and `seq` hash of the uncounted appends to `stream` up to `through`.
+    /// Returns the number and the hash of the uncounted appends to `stream` up to `through`.
     pub(in crate::worker::workflow) fn counted(
         &self,
         stream: &StreamKey,
@@ -547,7 +556,7 @@ impl WorkflowStreamState {
     ) -> (u32, [u8; 8]) {
         self.streams
             .get(stream)
-            .map_or((0, seq_hash([])), |progress| progress.counted(through))
+            .map_or((0, append_hash([])), |progress| progress.counted(through))
     }
 
     /// Applies a change from the state machine of a Stream command.
@@ -648,11 +657,11 @@ impl WorkflowStreamState {
             let replayed = (self.work != Work::Abandoned).then(|| {
                 let stream = (data.store.clone(), data.stream_id.clone());
                 let progress = self.streams.entry(stream).or_default();
-                let (count, seq_hash) = progress.count_through(u32::MAX);
+                let (count, append_hash) = progress.count_through(u32::MAX);
                 ReplayedAppends {
                     issued: progress.issued,
                     count,
-                    seq_hash,
+                    append_hash,
                 }
             });
             (data, replayed)
@@ -785,7 +794,7 @@ impl WorkflowStreamState {
                 let flushed = StreamFlushOffset {
                     last_offset: last_offset.map_or(vec![], |(_, offset)| offset.clone()),
                 };
-                let (count, seq_hash) = progress.count_through(u32::MAX);
+                let (count, append_hash) = progress.count_through(u32::MAX);
                 markers.push(StreamFlushMarkerData {
                     seq: 0,
                     stream_id: id.clone(),
@@ -794,7 +803,7 @@ impl WorkflowStreamState {
                     result: Some(stream_flush_marker_data::Result::Flushed(flushed)),
                     appended_through: progress.recorded,
                     count: Some(count),
-                    seq_hash: seq_hash.to_vec(),
+                    append_hash: append_hash.to_vec(),
                 });
             }
         }
@@ -808,7 +817,7 @@ impl WorkflowStreamState {
     /// completion count each append that Workflow code issued before it.
     pub(crate) fn appends_are_counted(&self) -> Result<(), WFMachinesError> {
         for ((_, id), progress) in &self.streams {
-            if let Some(seq) = progress.uncounted.front() {
+            if let Some((seq, _)) = progress.uncounted.front() {
                 return Err(WFMachinesError::Nondeterminism(format!(
                     "Workflow code issued append {seq} to Stream `{id}` in a Workflow Task whose \
                      markers in History don't count it"
@@ -870,13 +879,15 @@ impl WorkflowStreamState {
             }
         }
         unsent.into_iter().find_map(|(store, unsent)| {
-            let streams = self.streams.iter().filter(|((name, _), _)| name == store);
-            let pending: Vec<_> = streams
-                .flat_map(|(_, progress)| &progress.pending)
-                .collect();
-            let bytes: usize = pending.iter().map(|(_, bytes)| bytes).sum();
+            let (mut pending, mut bytes) = (0, 0);
+            for ((name, _), progress) in &self.streams {
+                if name == store {
+                    pending += progress.pending.len();
+                    bytes += progress.pending_bytes;
+                }
+            }
             let limit = self.runtimes.settings(store).max_pending_append_bytes;
-            (pending.len() > unsent && bytes > limit).then(|| store.to_string())
+            (pending > unsent && bytes > limit).then(|| store.to_string())
         })
     }
 
@@ -912,11 +923,9 @@ impl WorkflowStreamState {
         })?;
         let stream = key(&stream);
         let bytes = request.records.iter().map(Message::encoded_len).sum();
-        self.streams
-            .entry(stream.clone())
-            .or_default()
-            .pending
-            .push_back((seq, bytes));
+        let progress = self.streams.entry(stream.clone()).or_default();
+        progress.pending.push_back((seq, bytes));
+        progress.pending_bytes += bytes;
         self.calls.push(StreamCall::Append {
             stream,
             seq,
