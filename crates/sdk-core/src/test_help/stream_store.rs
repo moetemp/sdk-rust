@@ -165,6 +165,8 @@ struct State {
     read_errors: HashMap<String, ReadError>,
     /// The Streams whose reads get no response.
     held_reads: HashSet<String>,
+    /// The Streams whose reads with a watch get no response.
+    held_last_reads: HashSet<String>,
     /// Whether the Store has no `poll_watches`.
     has_no_watches: bool,
 }
@@ -400,11 +402,13 @@ impl MemoryStore {
         self.changed();
     }
 
-    /// Ends [`Self::fail_reads`] and [`Self::hold_reads`] for Stream `id`.
+    /// Ends [`Self::fail_reads`], [`Self::hold_reads`] and [`Self::hold_last_reads`] for Stream
+    /// `id`.
     pub fn accept_reads(&self, id: &str) {
         let mut state = self.state.lock();
         state.read_errors.remove(id);
         state.held_reads.remove(id);
+        state.held_last_reads.remove(id);
         drop(state);
         self.changed();
     }
@@ -412,6 +416,11 @@ impl MemoryStore {
     /// Gives no response to the reads of Stream `id`, until [`Self::accept_reads`].
     pub fn hold_reads(&self, id: &str) {
         self.state.lock().held_reads.insert(id.to_string());
+    }
+
+    /// Gives no response to a read of Stream `id` that has a watch, until [`Self::accept_reads`].
+    pub fn hold_last_reads(&self, id: &str) {
+        self.state.lock().held_last_reads.insert(id.to_string());
     }
 
     /// Makes the Store refuse each `poll_watches`, as a Store without this method does.
@@ -599,7 +608,8 @@ impl State {
         ends: bool,
     ) -> Result<Option<ReadRecordsResponse>, ReadError> {
         let id = &request.stream_id;
-        if self.held_reads.contains(id) {
+        let is_last = request.watch.is_some();
+        if self.held_reads.contains(id) || (is_last && self.held_last_reads.contains(id)) {
             return Ok(None);
         }
         if let Some(error) = self.read_errors.get(id) {

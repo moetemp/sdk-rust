@@ -552,14 +552,16 @@ impl WorkflowMachines {
     /// while the run holds appends for `max_pending_append_bytes`, and one while the Workflow Task
     /// waits for a Stream read. Each of them keeps the Workflow Task open.
     pub(crate) fn outstanding_local_work(&self) -> usize {
+        self.other_local_work() + usize::from(self.stream_reads_hold_task())
+    }
+
+    /// Returns [`Self::outstanding_local_work`] without the Stream reads.
+    fn other_local_work(&self) -> usize {
         let flushes = self.stream_flushes.values();
         let pending = flushes.filter(|mk| {
             matches!(self.machine(**mk), Machines::StreamFlushMachine(m) if m.is_outstanding())
         });
-        self.outstanding_local_activity_count()
-            + pending.count()
-            + self.streams.outstanding()
-            + usize::from(self.stream_reads_hold_task())
+        self.outstanding_local_activity_count() + pending.count() + self.streams.outstanding()
     }
 
     pub(crate) fn streams(&self) -> &WorkflowStreamState {
@@ -1263,9 +1265,7 @@ impl WorkflowMachines {
             self.resolve_stream_flushes(None, None)?;
         }
         if !self.replaying {
-            let timeout = self.get_started_info();
-            let timeout = timeout.and_then(|info| info.workflow_task_timeout);
-            self.streams.reads.task_went_live(Instant::now(), timeout);
+            self.stream_reads_go_live()?;
         }
 
         // Only record replay latency if we actually did replay work. This avoids recording
@@ -2438,6 +2438,9 @@ impl WFTResponsePreview<'_> {
 
     pub(crate) fn commit(self) -> CommittedWFTResponse {
         let me = self.me;
+        if !self.needs_replacement_task {
+            me.streams.reads.end_window();
+        }
         // `prepare_commands` runs after every activation, even when the Workflow Task stays open.
         // Only a completion that will be sent to the server needs these markers.
         let markers = me.streams.take_completion_markers();

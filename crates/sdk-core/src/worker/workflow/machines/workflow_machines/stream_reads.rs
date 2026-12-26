@@ -10,11 +10,12 @@ use crate::worker::workflow::{
         Page, ReadLimits, ReadResult, StreamSubscriptionMachine,
         StreamSubscriptionMachineEvents as Event, new_stream_subscription,
     },
-    streams::recorded,
+    streams::{TaskEnd, recorded},
 };
 use std::{collections::BTreeSet, time::Instant};
-use temporalio_common::protos::coresdk::{
-    workflow_activation::workflow_activation_job, workflow_commands::SubscribeStream,
+use temporalio_common::protos::{
+    coresdk::{workflow_activation::workflow_activation_job, workflow_commands::SubscribeStream},
+    temporal::api::{command::v1::Command as ProtoCommand, enums::v1::CommandType},
 };
 use temporalio_streams::{AnyReason, ReadError, ReadReason, proto::ReadRecordsResponse};
 
@@ -49,15 +50,35 @@ impl WorkflowMachines {
         Ok(())
     }
 
-    /// Sets the subscriptions that Workflow code awaits.
+    /// Sets the subscriptions that Workflow code awaits. The read window starts if Workflow code
+    /// awaits one for the first time since its last page.
     pub(crate) fn await_stream_subscriptions(&mut self, seqs: Vec<u32>) -> Result<()> {
         for seq in &seqs {
             self.streams.reads.check_opened(*seq)?;
         }
         let awaited = BTreeSet::from_iter(seqs);
         for (seq, mkey) in self.stream_subscriptions.clone() {
-            self.subscription_mut(mkey)
+            let starts = self
+                .subscription_mut(mkey)
                 .set_awaited(awaited.contains(&seq));
+            // Workflow code that waits since before a replay doesn't get a new window for it.
+            if starts && self.can_read_streams() {
+                self.extend_read_window(mkey, Instant::now());
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts a new live Workflow Task for the subscriptions.
+    pub(super) fn stream_reads_go_live(&mut self) -> Result<()> {
+        let timeout = self.get_started_info();
+        let timeout = timeout.and_then(|info| info.workflow_task_timeout);
+        if !self.streams.reads.task_went_live(Instant::now(), timeout) {
+            return Ok(());
+        }
+        for mkey in self.stream_subscriptions.clone().into_values() {
+            let responses = self.subscription_mut(mkey).new_task()?;
+            self.process_machine_responses(mkey, responses)?;
         }
         Ok(())
     }
@@ -76,6 +97,7 @@ impl WorkflowMachines {
             return Ok(());
         }
         let result = match response {
+            Ok(page) if page.watched => ReadResult::Watched,
             Ok(page) if page.records.is_empty() => ReadResult::NoRecord,
             Ok(page) => ReadResult::Page(Page::Records(page.records)),
             Err(error) => match error.reason {
@@ -104,9 +126,9 @@ impl WorkflowMachines {
     /// Does what the subscriptions need now. Call it when lang has no outstanding activation and
     /// something changed, for example a read returned.
     ///
-    /// It queues the page of each awaited subscription for the next activation. If `query_waits`, a
-    /// query goes first, and its answer completes the Workflow Task. Then it starts the next reads.
-    pub(crate) fn drive_stream_reads(&mut self, query_waits: bool) -> Result<()> {
+    /// It queues the page of each awaited subscription for the next activation. If there's none, it
+    /// makes the last reads once the Workflow Task has to end. Otherwise it starts the next reads.
+    pub(crate) fn drive_stream_reads(&mut self) -> Result<()> {
         if !self.can_read_streams() {
             return Ok(());
         }
@@ -118,74 +140,199 @@ impl WorkflowMachines {
             return Err(WFMachinesError::Stream(failure));
         }
         let now = Instant::now();
-        let over = self.stream_reads_are_over(now);
-        // Workflow code can reject an Update. History then doesn't have the Update, and a replay has
-        // the page alone in its activation.
-        let has_update = self
-            .drive_me
-            .peek_pending_jobs()
-            .iter()
-            .any(|job| matches!(job.variant, workflow_activation_job::Variant::DoUpdate(_)));
-        // Each Workflow Task delivers at least once, so a run with slow replays makes progress.
-        let delivers = !query_waits && !has_update && !(over && self.streams.reads.delivered);
-        for mkey in self.awaited_subscriptions() {
-            if delivers && self.subscription(mkey).has_page() {
-                self.subscription_event(mkey, Event::Deliver(now))?;
-                self.streams.reads.delivered = true;
+        let end = self.stream_task_end(now);
+        if self.delivers_stream_pages(end) {
+            for mkey in self.awaited_subscriptions() {
+                if self.subscription(mkey).has_page() {
+                    self.subscription_event(mkey, Event::Deliver(now))?;
+                    self.streams.reads.page_delivered();
+                    self.extend_read_window(mkey, now);
+                }
             }
         }
-        self.start_stream_reads()
+        // A delivery started a new read window, so Core reads on while lang handles the page.
+        if self.activation_needed() {
+            return self.start_stream_reads();
+        }
+        match end {
+            None => self.start_stream_reads(),
+            Some(TaskEnd::Limit) => Ok(()),
+            Some(TaskEnd::Quiet) => {
+                self.start_stream_reads()?;
+                self.make_last_reads(StreamSubscriptionMachine::has_caught_up)
+            }
+            Some(TaskEnd::Hurry) => {
+                for mkey in self.awaited_subscriptions() {
+                    if self.subscription(mkey).has_page() {
+                        self.subscription_event(mkey, Event::Drop)?;
+                    }
+                }
+                if self.streams.reads.made_last_reads {
+                    return Ok(());
+                }
+                self.streams.reads.made_last_reads = true;
+                self.make_last_reads(|subscription| !subscription.is_watched())
+            }
+        }
     }
 
-    /// Starts a read for each awaited subscription that has no read and no page.
+    /// Starts a read for each awaited subscription that has no read and no page. The read waits for
+    /// a Record until the end of the read window. If the window is over, it doesn't wait.
     pub(crate) fn start_stream_reads(&mut self) -> Result<()> {
-        let Some(until) = self.streams.reads.limit() else {
-            return Ok(());
-        };
-        if !self.can_read_streams() || self.stream_reads_are_over(Instant::now()) {
+        let now = Instant::now();
+        let end = self.stream_task_end(now);
+        if !self.can_read_streams() || matches!(end, Some(TaskEnd::Limit | TaskEnd::Hurry)) {
             return Ok(());
         }
-        let awaited = self.awaited_subscriptions();
-        let limits = ReadLimits {
-            max_bytes: MAX_RUN_READ_BYTES / awaited.len().max(1) as i64,
-            until,
+        let limit = self.streams.reads.limit().unwrap_or(now);
+        let until = match end {
+            Some(_) => now,
+            // Something else keeps the Workflow Task open until its limit.
+            None => self.streams.reads.open_window(now).unwrap_or(limit),
         };
-        for mkey in awaited {
+        let limits = ReadLimits {
+            max_bytes: self.read_bytes(),
+            until: until.min(limit),
+        };
+        for mkey in self.awaited_subscriptions() {
             let subscription = self.subscription(mkey);
-            if !subscription.is_reading() && !subscription.has_page() {
+            let has_read = subscription.is_reading()
+                || subscription.has_page()
+                // The next read of these is the last one.
+                || (end.is_some() && (subscription.has_caught_up() || subscription.is_watched()));
+            if !has_read {
                 self.subscription_event(mkey, Event::Read(limits))?;
             }
         }
         Ok(())
     }
 
-    /// Returns true if the Workflow Task has to complete and reads can't keep it open.
-    fn stream_reads_are_over(&self, now: Instant) -> bool {
+    /// Makes the last read of the Workflow Task for each awaited subscription that `needs_read`.
+    fn make_last_reads(
+        &mut self,
+        needs_read: impl Fn(&StreamSubscriptionMachine) -> bool,
+    ) -> Result<()> {
+        let max_bytes = self.read_bytes();
+        for mkey in self.awaited_subscriptions() {
+            if needs_read(self.subscription(mkey)) {
+                self.subscription_event(mkey, Event::ReadLast(max_bytes))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the maximum size of the next page of each awaited subscription.
+    fn read_bytes(&self) -> i64 {
+        MAX_RUN_READ_BYTES / self.awaited_subscriptions().len().max(1) as i64
+    }
+
+    fn extend_read_window(&mut self, mkey: MachineKey, now: Instant) {
+        let store = &self.subscription(mkey).subscription().stream.store;
+        let window = self.streams.read_window(store);
+        self.streams.reads.extend_window(now + window);
+    }
+
+    /// Returns why the live Workflow Task has to end, or `None` if Core can wait for Records in it.
+    fn stream_task_end(&self, now: Instant) -> Option<TaskEnd> {
         let reads = &self.streams.reads;
-        reads.setup_failure.is_some() || reads.limit().is_none_or(|limit| now >= limit)
+        if reads.setup_failure.is_some() || reads.limit().is_none_or(|limit| now >= limit) {
+            return Some(TaskEnd::Limit);
+        }
+        // A Local Activity or a flush keeps the Workflow Task open, and everything else waits for
+        // it. So only the limit ends the Workflow Task.
+        if self.other_local_work() > 0 {
+            return None;
+        }
+        if reads.run.shuts_down || reads.run.evicts || self.has_urgent_output() {
+            return Some(TaskEnd::Hurry);
+        }
+        reads.open_window(now).is_none().then_some(TaskEnd::Quiet)
+    }
+
+    /// Returns true if Core delivers pages in the live Workflow Task, which ends because of `end`.
+    fn delivers_stream_pages(&self, end: Option<TaskEnd>) -> bool {
+        let reads = &self.streams.reads;
+        // Workflow code can reject an Update. History then doesn't have the Update, and a replay
+        // has the page alone in its activation.
+        let has_update = self
+            .drive_me
+            .peek_pending_jobs()
+            .iter()
+            .any(|job| matches!(job.variant, workflow_activation_job::Variant::DoUpdate(_)));
+        if reads.run.query_waits || reads.run.shuts_down || has_update {
+            return false;
+        }
+        match end {
+            None | Some(TaskEnd::Quiet) => true,
+            // A command doesn't wait for lang to handle a page.
+            Some(TaskEnd::Hurry) if self.has_urgent_output() => false,
+            // Each Workflow Task that Core asked for delivers at least once. So a run makes
+            // progress, even if its replay takes most of each Workflow Task or it leaves the cache
+            // each time.
+            Some(TaskEnd::Limit | TaskEnd::Hurry) => !reads.delivered,
+        }
+    }
+
+    /// Returns true if the completion has a command or a message that doesn't wait for the end of
+    /// the read window.
+    ///
+    /// A Timer waits, because Workflow code often limits a read with it. A marker waits too,
+    /// because it changes nothing outside the run.
+    fn has_urgent_output(&self) -> bool {
+        let waits = |command: &ProtoCommand| {
+            matches!(
+                command.command_type(),
+                CommandType::RecordMarker | CommandType::StartTimer | CommandType::CancelTimer
+            )
+        };
+        let mut commands = self
+            .commands
+            .iter()
+            .filter(|c| c.is_reportable(&self.all_machines))
+            .filter_map(|c| c.command.as_ref());
+        !self.message_outbox.is_empty() || commands.any(|command| !waits(command))
     }
 
     /// Returns true while the Workflow Task stays open for a read.
     pub(crate) fn stream_reads_hold_task(&self) -> bool {
         self.can_read_streams()
-            && !self.stream_reads_are_over(Instant::now())
+            && self.stream_task_end(Instant::now()) != Some(TaskEnd::Limit)
             && self
                 .awaited_subscriptions()
                 .into_iter()
                 .any(|mkey| self.subscription(mkey).is_reading())
     }
 
-    /// Returns true if Workflow code still awaits Records after this Workflow Task, and nothing but
-    /// a new Workflow Task can deliver them.
+    /// Returns true if an eviction of the run has to wait for a read. Without that, two runs that
+    /// share one place in the cache can evict each other before any of their reads returns.
+    pub(crate) fn stream_reads_delay_eviction(&self) -> bool {
+        self.other_local_work() == 0 && self.stream_reads_hold_task()
+    }
+
+    /// Returns true if Workflow code still awaits Records after this Workflow Task, and no watch
+    /// wakes the run for them.
     pub(super) fn stream_reads_need_next_task(&self) -> bool {
-        self.can_read_streams() && !self.awaited_subscriptions().is_empty()
+        self.can_read_streams()
+            && self
+                .awaited_subscriptions()
+                .into_iter()
+                .any(|mkey| !self.subscription(mkey).is_watched())
+    }
+
+    /// Returns true if the run asks for a new Workflow Task only because Workflow code awaits
+    /// Records, and it leaves this Worker.
+    pub(crate) fn stream_reads_hand_over(&self) -> bool {
+        let run = &self.streams.reads.run;
+        (run.evicts || run.shuts_down)
+            && self.other_local_work() == 0
+            && self.stream_reads_need_next_task()
     }
 
     /// Returns when Core completes the Workflow Task at the latest because of reads. Returns `None`
     /// if Workflow code awaits no subscription.
     pub(crate) fn stream_reads_limit(&self) -> Option<Instant> {
-        let limit = self.streams.reads.limit();
-        limit.filter(|_| self.stream_reads_need_next_task())
+        let reads = self.can_read_streams() && !self.awaited_subscriptions().is_empty();
+        self.streams.reads.limit().filter(|_| reads)
     }
 
     /// Returns true if the run can read a Stream for Workflow code now. A replay takes the reads from

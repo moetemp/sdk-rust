@@ -171,7 +171,7 @@ impl StreamRuntimes {
     }
 }
 
-/// Settings for Core's calls to a Store for the appends of Workflow code.
+/// Settings for Core's calls to a Store for the appends and reads of Workflow code.
 /// [`StreamRuntimes::with_settings`] sets them for every Store that has no separate settings, and
 /// [`StreamRuntimes::with_store_settings`] sets them for one Store.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, bon::Builder)]
@@ -200,6 +200,18 @@ pub struct StreamSettings {
     /// A run with no other pending append to the Store can append past the limit.
     #[builder(default = 64 * 1024 * 1024)]
     pub max_pending_append_bytes: usize,
+    /// How long Core keeps the Workflow Task open while Workflow code waits for a Record of a quiet
+    /// Stream. Defaults to 2 seconds.
+    ///
+    /// The time starts when Workflow code starts to wait, and again after each page. When it's
+    /// over, Core leaves a watch in the Store and completes the Workflow Task. The next Record then
+    /// wakes the run with a new Workflow Task.
+    ///
+    /// While the Workflow Task is open, it holds a slot of the Worker, and the run handles no
+    /// Signal, Update, Activity result or Query. A shorter time gives more Workflow Tasks on a
+    /// Stream whose Records come more slowly than that.
+    #[builder(default = Duration::from_secs(2))]
+    pub read_window: Duration,
 }
 
 impl Default for StreamSettings {

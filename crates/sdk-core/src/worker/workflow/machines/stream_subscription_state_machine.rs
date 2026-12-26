@@ -44,9 +44,9 @@ fsm! {
     error WFMachinesError;
     shared_state SharedState;
 
-    // The Store can have Records after the cursor.
+    // Core hasn't read after the cursor in this Workflow Task.
     Idle --(Read(ReadLimits), shared on_read) --> Reading;
-    // The last read found no Record.
+    // A read of this Workflow Task found no Record after the cursor.
     CaughtUp --(Read(ReadLimits), shared on_read) --> Reading;
 
     Reading --(Returned(ReadResult), shared on_returned) --> PageReady;
@@ -56,11 +56,34 @@ fsm! {
     PageReady --(Deliver(Instant), shared on_deliver) --> Idle;
     // A refusal ends the subscription.
     PageReady --(Deliver(Instant), shared on_deliver) --> Ended;
+    // The Workflow Task ends. The next one reads again, so it gets the Records that come until then
+    // in the same page.
+    PageReady --(Drop) --> Idle;
+
+    // The last read before the Workflow Task ends. It leaves a watch if it finds no Record.
+    Idle --(ReadLast(i64), shared on_read_last) --> ReadingLast;
+    CaughtUp --(ReadLast(i64), shared on_read_last) --> ReadingLast;
+    Reading --(ReadLast(i64), shared on_read_last) --> ReadingLast;
+
+    ReadingLast --(Returned(ReadResult), shared on_returned) --> PageReady;
+    ReadingLast --(Returned(ReadResult), shared on_returned) --> Watched;
+    ReadingLast --(Returned(ReadResult), shared on_returned) --> Idle;
+
+    // Another subscription received a page, so the Workflow Task goes on.
+    Watched --(Read(ReadLimits), shared on_read) --> Reading;
+
+    // The Store has the watch until a notifier gets it. The next Workflow Task still has to read,
+    // because the watch can be the reason for it.
+    CaughtUp --(NewTask) --> Idle;
+    Watched --(NewTask) --> Idle;
+    ReadingLast --(NewTask, on_new_task) --> Idle;
 
     Idle --(Cancel) --> Ended;
     CaughtUp --(Cancel) --> Ended;
     Reading --(Cancel, on_cancel) --> Ended;
+    ReadingLast --(Cancel, on_cancel) --> Ended;
     PageReady --(Cancel) --> Ended;
+    Watched --(Cancel) --> Ended;
 }
 
 /// What a read has for Workflow code.
@@ -77,6 +100,8 @@ pub(super) enum Page {
 pub(super) enum ReadResult {
     Page(Page),
     NoRecord,
+    /// There was no Record, and the Store keeps the watch of the read.
+    Watched,
     /// The storage service was down at this time, or it didn't respond.
     Unavailable(Instant),
 }
@@ -92,6 +117,7 @@ pub(super) fn new_stream_subscription(subscription: Subscription) -> StreamSubsc
     let shared = SharedState {
         subscription,
         awaited: false,
+        waited: false,
         call: 0,
         not_before: None,
         failures: 0,
@@ -109,8 +135,14 @@ impl StreamSubscriptionMachine {
         self.shared_state.awaited && !self.has_ended()
     }
 
-    pub(super) fn set_awaited(&mut self, awaited: bool) {
-        self.shared_state.awaited = awaited;
+    /// Returns true if Workflow code starts to await the subscription for the first time since its
+    /// last page.
+    pub(super) fn set_awaited(&mut self, awaited: bool) -> bool {
+        let shared = &mut self.shared_state;
+        shared.awaited = awaited;
+        let starts = awaited && !shared.waited;
+        shared.waited |= awaited;
+        starts
     }
 
     pub(super) fn has_ended(&self) -> bool {
@@ -119,17 +151,44 @@ impl StreamSubscriptionMachine {
 
     /// Returns true while the Store hasn't responded to the read call.
     pub(super) fn is_reading(&self) -> bool {
-        matches!(self.state(), StreamSubscriptionMachineState::Reading(_))
+        matches!(
+            self.state(),
+            StreamSubscriptionMachineState::Reading(_)
+                | StreamSubscriptionMachineState::ReadingLast(_)
+        )
     }
 
     pub(super) fn has_page(&self) -> bool {
         matches!(self.state(), StreamSubscriptionMachineState::PageReady(_))
     }
 
+    /// Returns true if a read of this Workflow Task found no Record after the cursor.
+    pub(super) fn has_caught_up(&self) -> bool {
+        matches!(self.state(), StreamSubscriptionMachineState::CaughtUp(_))
+    }
+
+    /// Returns true if the last read of this Workflow Task left a watch at the cursor.
+    pub(super) fn is_watched(&self) -> bool {
+        matches!(self.state(), StreamSubscriptionMachineState::Watched(_))
+    }
+
     /// Returns true if `call` is the read call that waits for a response. The response to a call that
     /// Core stopped can still arrive.
     pub(super) fn waits_for(&self, call: u32) -> bool {
         self.is_reading() && self.shared_state.call == call
+    }
+
+    /// Forgets what the reads of the last Workflow Task found.
+    pub(super) fn new_task(&mut self) -> Result<Vec<MachineResponse>, WFMachinesError> {
+        if matches!(
+            self.state(),
+            StreamSubscriptionMachineState::CaughtUp(_)
+                | StreamSubscriptionMachineState::ReadingLast(_)
+                | StreamSubscriptionMachineState::Watched(_)
+        ) {
+            return self.handle(StreamSubscriptionMachineEvents::NewTask);
+        }
+        Ok(vec![])
     }
 
     pub(super) fn handle(
@@ -160,12 +219,50 @@ pub(super) struct SharedState {
     subscription: Subscription,
     /// Workflow code awaits the subscription.
     awaited: bool,
+    /// Workflow code awaited the subscription since its last page, maybe not all the time.
+    waited: bool,
     /// The number of the last read call.
     call: u32,
     /// When the next read call can start.
     not_before: Option<Instant>,
     /// The number of read calls since the last one that the storage service responded to.
     failures: u32,
+}
+
+impl SharedState {
+    /// Returns the next read call. It waits for a Record until `until`, or it's the last read of
+    /// the Workflow Task with `None`.
+    fn read_call(&mut self, max_bytes: i64, until: Option<Instant>) -> StreamSubscriptionCommand {
+        self.call += 1;
+        let subscription = &self.subscription;
+        // The last read doesn't wait for more Records after a small page.
+        let not_before = self.not_before.take().filter(|_| until.is_some());
+        StreamSubscriptionCommand::Read(ReadCall {
+            seq: subscription.seq,
+            call: self.call,
+            store: subscription.stream.store.clone(),
+            not_before,
+            until,
+            request: ReadRecordsRequest {
+                stream_id: subscription.stream.id.clone(),
+                after_offset: subscription.after_offset.clone(),
+                max_records: subscription.max_records,
+                max_bytes: max_bytes.min(subscription.max_bytes),
+                ..Default::default()
+            },
+        })
+    }
+
+    /// Sets when the next read call can start, by the result of the last one.
+    fn read_returned(&mut self, result: &ReadResult) {
+        let ReadResult::Unavailable(now) = result else {
+            self.failures = 0;
+            return;
+        };
+        let pause = FIRST_RETRY_PAUSE * (1 << self.failures.min(4));
+        self.failures += 1;
+        self.not_before = Some(*now + pause.min(MAX_RETRY_PAUSE));
+    }
 }
 
 #[derive(Debug, derive_more::Display)]
@@ -187,23 +284,15 @@ impl Idle {
         shared: &mut SharedState,
         limits: ReadLimits,
     ) -> StreamSubscriptionMachineTransition<Reading> {
-        shared.call += 1;
-        let subscription = &shared.subscription;
-        let call = ReadCall {
-            seq: subscription.seq,
-            call: shared.call,
-            store: subscription.stream.store.clone(),
-            not_before: shared.not_before.take(),
-            until: limits.until,
-            request: ReadRecordsRequest {
-                stream_id: subscription.stream.id.clone(),
-                after_offset: subscription.after_offset.clone(),
-                max_records: subscription.max_records,
-                max_bytes: limits.max_bytes.min(subscription.max_bytes),
-                ..Default::default()
-            },
-        };
-        TransitionResult::commands([StreamSubscriptionCommand::Read(call)])
+        TransitionResult::commands([shared.read_call(limits.max_bytes, Some(limits.until))])
+    }
+
+    fn on_read_last(
+        self,
+        shared: &mut SharedState,
+        max_bytes: i64,
+    ) -> StreamSubscriptionMachineTransition<ReadingLast> {
+        TransitionResult::commands([shared.read_call(max_bytes, None)])
     }
 }
 
@@ -218,6 +307,14 @@ impl CaughtUp {
     ) -> StreamSubscriptionMachineTransition<Reading> {
         Idle.on_read(shared, limits)
     }
+
+    fn on_read_last(
+        self,
+        shared: &mut SharedState,
+        max_bytes: i64,
+    ) -> StreamSubscriptionMachineTransition<ReadingLast> {
+        Idle.on_read_last(shared, max_bytes)
+    }
 }
 
 #[derive(Debug, Default, Clone, derive_more::Display)]
@@ -229,22 +326,67 @@ impl Reading {
         shared: &mut SharedState,
         result: ReadResult,
     ) -> StreamSubscriptionMachineTransition<PageReadyOrCaughtUpOrIdle> {
+        shared.read_returned(&result);
         let state = match result {
             ReadResult::Page(page) => PageReady(page).into(),
-            ReadResult::NoRecord => CaughtUp.into(),
-            ReadResult::Unavailable(now) => {
-                let pause = FIRST_RETRY_PAUSE * (1 << shared.failures.min(4));
-                shared.failures += 1;
-                shared.not_before = Some(now + pause.min(MAX_RETRY_PAUSE));
-                return TransitionResult::ok([], Idle.into());
-            }
+            ReadResult::NoRecord | ReadResult::Watched => CaughtUp.into(),
+            ReadResult::Unavailable(_) => Idle.into(),
         };
-        shared.failures = 0;
         TransitionResult::ok([], state)
+    }
+
+    fn on_read_last(
+        self,
+        shared: &mut SharedState,
+        max_bytes: i64,
+    ) -> StreamSubscriptionMachineTransition<ReadingLast> {
+        Idle.on_read_last(shared, max_bytes)
     }
 
     fn on_cancel(self) -> StreamSubscriptionMachineTransition<Ended> {
         TransitionResult::commands([StreamSubscriptionCommand::StopRead])
+    }
+}
+
+#[derive(Debug, Default, Clone, derive_more::Display)]
+pub(super) struct ReadingLast;
+
+impl ReadingLast {
+    fn on_returned(
+        self,
+        shared: &mut SharedState,
+        result: ReadResult,
+    ) -> StreamSubscriptionMachineTransition<PageReadyOrWatchedOrIdle> {
+        shared.read_returned(&result);
+        let state = match result {
+            ReadResult::Page(page) => PageReady(page).into(),
+            ReadResult::Watched => Watched.into(),
+            ReadResult::NoRecord | ReadResult::Unavailable(_) => Idle.into(),
+        };
+        TransitionResult::ok([], state)
+    }
+
+    // The read can still leave a watch. Core can't tell if that watch is the reason for the new
+    // Workflow Task, so it stops the call and reads again.
+    fn on_new_task(self) -> StreamSubscriptionMachineTransition<Idle> {
+        TransitionResult::commands([StreamSubscriptionCommand::StopRead])
+    }
+
+    fn on_cancel(self) -> StreamSubscriptionMachineTransition<Ended> {
+        TransitionResult::commands([StreamSubscriptionCommand::StopRead])
+    }
+}
+
+#[derive(Debug, Default, Clone, derive_more::Display)]
+pub(super) struct Watched;
+
+impl Watched {
+    fn on_read(
+        self,
+        shared: &mut SharedState,
+        limits: ReadLimits,
+    ) -> StreamSubscriptionMachineTransition<Reading> {
+        Idle.on_read(shared, limits)
     }
 }
 
@@ -266,6 +408,7 @@ impl PageReady {
                 return TransitionResult::ok([deliver], Ended.into());
             }
         };
+        shared.waited = false;
         let subscription = &mut shared.subscription;
         let bytes: usize = records.iter().map(Message::encoded_len).sum();
         let small = records.len() * 2 < subscription.max_records as usize
@@ -295,6 +438,30 @@ impl From<CaughtUp> for Ended {
 }
 
 impl From<PageReady> for Ended {
+    fn from(_: PageReady) -> Self {
+        Self
+    }
+}
+
+impl From<Watched> for Ended {
+    fn from(_: Watched) -> Self {
+        Self
+    }
+}
+
+impl From<CaughtUp> for Idle {
+    fn from(_: CaughtUp) -> Self {
+        Self
+    }
+}
+
+impl From<Watched> for Idle {
+    fn from(_: Watched) -> Self {
+        Self
+    }
+}
+
+impl From<PageReady> for Idle {
     fn from(_: PageReady) -> Self {
         Self
     }

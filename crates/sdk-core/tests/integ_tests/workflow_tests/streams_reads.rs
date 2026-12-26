@@ -7,7 +7,8 @@ use super::streams::{
     STORE, TASK_TIMEOUT, TestRun, append, bounded, complete, count_of, is_eviction, start_with,
     summaries, summary, task_failure,
 };
-use std::{sync::Arc, time::Duration};
+use assert_matches::assert_matches;
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use temporalio_common::protos::{
     coresdk::{
         workflow_activation::{
@@ -15,7 +16,8 @@ use temporalio_common::protos::{
             workflow_activation_job::Variant as Job,
         },
         workflow_commands::{
-            CancelStreamSubscription, SubscribeStream, workflow_command::Variant as Command,
+            CancelStreamSubscription, ModifyWorkflowProperties, StartTimer, SubscribeStream,
+            workflow_command::Variant as Command,
         },
         workflow_completion::{
             AwaitedSubscriptions, Success, WorkflowActivationCompletion,
@@ -23,20 +25,26 @@ use temporalio_common::protos::{
         },
     },
     temporal::api::{
-        common::v1::Payload,
+        common::v1::{Memo, Payload},
         enums::v1::{EventType, WorkflowTaskFailedCause},
         sdk::v1::StreamRef,
     },
 };
 use temporalio_sdk_core::{
-    StreamSettings, Worker,
+    PollError, StreamSettings, Worker,
     test_help::stream_store::{MemoryStore, seq_of},
 };
-use temporalio_streams::proto::StreamErrorReason as Reason;
+use temporalio_streams::proto::{DueWatch, ReadRecordsRequest, StreamErrorReason as Reason};
 
 /// The Workflow Task timeout of the tests that need several Workflow Tasks in one wait. Core completes
 /// a Workflow Task at 80% of it.
 const SHORT_TASK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A read window for the tests in which a run parks.
+const SHORT_WINDOW: Duration = Duration::from_millis(200);
+
+/// A read window that doesn't end during a test.
+const LONG_WINDOW: Duration = Duration::from_secs(300);
 
 /// What Workflow code does in one activation: the commands that it sends, and the subscriptions that
 /// it awaits after them.
@@ -93,6 +101,17 @@ fn reads_until(id: &str, last: u32) -> impl FnMut(&WorkflowActivation) -> Turn {
 
 async fn start(name: &str, ids: &[&str]) -> (Arc<MemoryStore>, TestRun) {
     start_with(name, ids, StreamSettings::default(), TASK_TIMEOUT).await
+}
+
+/// Starts a Workflow with another read window than the default.
+async fn start_with_window(
+    name: &str,
+    ids: &[&str],
+    read_window: Duration,
+    task_timeout: Duration,
+) -> (Arc<MemoryStore>, TestRun) {
+    let settings = StreamSettings::builder().read_window(read_window).build();
+    start_with(name, ids, settings, task_timeout).await
 }
 
 /// Completes the outstanding activation of run `run_id`.
@@ -183,13 +202,8 @@ fn records<'a>(activations: impl IntoIterator<Item = &'a WorkflowActivation>) ->
 // each time that the run waits at the end of the Stream in a new Workflow Task.
 #[tokio::test]
 async fn workflow_code_gets_the_records_in_order_across_pages_and_workflow_tasks() {
-    let (store, run) = start_with(
-        "reads_in_order",
-        &["s"],
-        StreamSettings::default(),
-        SHORT_TASK_TIMEOUT,
-    )
-    .await;
+    let (store, run) =
+        start_with_window("reads_in_order", &["s"], LONG_WINDOW, SHORT_TASK_TIMEOUT).await;
     store.append_from_client("s", 1..=600);
     let appends = async {
         for (number, tasks) in (601..=605).zip(2..) {
@@ -366,4 +380,167 @@ async fn a_read_command_that_is_not_valid_fails_its_workflow_task(
     assert_eq!(cause, WorkflowTaskFailedCause::StreamFailure);
     assert!(failure.contains(message), "{failure}");
     assert_eq!(store.reads(), []);
+}
+
+/// Returns the watch that the run left after the Record at `index` in Stream `id`.
+fn watch_after(run: &TestRun, store: &MemoryStore, id: &str, index: usize) -> DueWatch {
+    DueWatch {
+        id: format!("{}/{}", run.run_id, run.starter.get_wf_id()),
+        stream_id: id.to_string(),
+        after_offset: store.offset(id, index),
+    }
+}
+
+/// Steps through `count` activations of `run`, and then waits until the server has the completion
+/// of `tasks` Workflow Tasks. Returns the activations.
+async fn steps_until_parked(
+    run: &TestRun,
+    count: usize,
+    tasks: usize,
+    mut workflow: impl FnMut(&WorkflowActivation) -> Turn,
+) -> Vec<WorkflowActivation> {
+    let mut activations = vec![];
+    for _ in 0..count {
+        activations.push(step(run, &mut workflow).await);
+    }
+    // Core completes a Workflow Task without lang only while lang polls.
+    tokio::select! {
+        () = run.wait_for_events(EventType::WorkflowTaskCompleted, tasks) => activations,
+        activation = run.poll() => panic!("expected no activation, received {activation}"),
+    }
+}
+
+// A run that waits on a quiet Stream parks. It leaves a watch at its cursor, and its History gets
+// no more events.
+//
+// A Signal then starts a Workflow Task. Core reads the Stream again in it. The first Signal finds
+// no Record, and the run parks again without another read window. The second one finds a Record.
+#[tokio::test]
+async fn a_run_parks_on_a_quiet_stream_and_reads_again_in_its_next_workflow_task() {
+    let (store, run) = start_with_window("read_parks", &["s"], SHORT_WINDOW, TASK_TIMEOUT).await;
+    store.append_from_client("s", [1, 2]);
+    let mut workflow = reads_until("s", 3);
+    let first = steps_until_parked(&run, 2, 1, &mut workflow).await;
+    assert_eq!(summaries(&first), [["init"], ["read 1"]]);
+    assert_eq!(store.watches(), [watch_after(&run, &store, "s", 1)]);
+    let parked = run.history().await;
+    // Core asks for a new Workflow Task in the same call, so its event would be here already.
+    assert_eq!(count_of(&parked, EventType::WorkflowTaskScheduled), 1);
+
+    let reads = store.reads().len();
+    run.signal("quiet").await;
+    let quiet = steps_until_parked(&run, 1, 2, &mut workflow).await;
+    assert_eq!(summaries(&quiet), [["signal quiet"]]);
+    let waits = |read: &ReadRecordsRequest| {
+        read.wait
+            .is_some_and(|wait| wait != prost_types::Duration::default())
+    };
+    assert!(!store.reads()[reads..].iter().any(waits));
+    assert_eq!(store.watches(), [watch_after(&run, &store, "s", 1)]);
+
+    store.append_from_client("s", [3]);
+    run.signal("record").await;
+    let last = drive(&run, workflow).await;
+    assert_eq!(summaries(&last), [["signal record"], ["read 1"]]);
+    assert_eq!(records(&last), [3]);
+}
+
+// A Record can come after the read window and before the watch. The last read then returns it, and
+// Core delivers it in the same Workflow Task.
+#[tokio::test]
+async fn a_record_that_the_last_read_finds_keeps_the_workflow_task_open() {
+    let (store, run) =
+        start_with_window("read_last_finds", &["s"], SHORT_WINDOW, TASK_TIMEOUT).await;
+    store.hold_last_reads("s");
+    let appends = async {
+        store
+            .wait_until(|store| store.reads().iter().any(|read| read.watch.is_some()))
+            .await;
+        store.append_from_client("s", [1]);
+        store.accept_reads("s");
+    };
+    let ((), activations) = tokio::join!(appends, drive(&run, reads_until("s", 1)));
+
+    assert_eq!(summaries(&activations), [["init"], ["read 1"]]);
+    let history = run.history().await;
+    assert_eq!(count_of(&history, EventType::WorkflowTaskCompleted), 1);
+    assert_eq!(store.watches(), []);
+}
+
+// A command for the server ends the wait for Records. Core makes the last read immediately, and
+// completes the Workflow Task with the command and a watch.
+//
+// A Timer often limits a read, so its command waits for the end of the read window. Core then makes
+// two reads, and the first one waits for a Record.
+#[rstest::rstest]
+#[case::command(
+    ModifyWorkflowProperties {
+        upserted_memo: Some(Memo {
+            fields: HashMap::from([("read".to_string(), Payload::default())]),
+        }),
+    }
+    .into(),
+    LONG_WINDOW,
+    1
+)]
+#[case::timer(
+    StartTimer {
+        seq: 1,
+        start_to_fire_timeout: Some(prost_types::Duration { seconds: 3600, nanos: 0 }),
+    }
+    .into(),
+    SHORT_WINDOW,
+    2
+)]
+#[tokio::test]
+async fn a_command_ends_the_wait_for_records_except_a_timer(
+    #[case] command: Command,
+    #[case] window: Duration,
+    #[case] reads: usize,
+) {
+    let (store, run) = start_with_window("read_and_command", &["s"], window, TASK_TIMEOUT).await;
+    let code = |_: &WorkflowActivation| turn([subscribe(1, "s"), command.clone()], [1]);
+    steps_until_parked(&run, 1, 1, code).await;
+
+    assert_eq!(store.reads().len(), reads);
+    let [watch] = &store.watches()[..] else {
+        panic!("expected one watch, found {:?}", store.watches());
+    };
+    assert!(watch.after_offset.is_empty());
+    let history = run.history().await;
+    assert_eq!(count_of(&history, EventType::WorkflowTaskScheduled), 1);
+}
+
+// A run that leaves its Worker while it waits for Records ends the wait with a watch, so another
+// Worker can go on. It leaves for one of these reasons:
+//
+// - An eviction. Lang gets it after Core completed the Workflow Task.
+// - The shutdown of the Worker. It doesn't wait for the end of the read window.
+#[rstest::rstest]
+#[case::eviction(false)]
+#[case::shutdown(true)]
+#[tokio::test]
+async fn a_run_that_leaves_its_worker_parks_with_a_watch(#[case] shuts_down: bool) {
+    let (store, run) = start_with_window("read_leaves", &["s"], LONG_WINDOW, TASK_TIMEOUT).await;
+    store.append_from_client("s", [1]);
+    let mut workflow = reads_until("s", 2);
+    step(&run, &mut workflow).await;
+    step(&run, &mut workflow).await;
+    store
+        .wait_until(|store| store.waiting_reads() == 1 && store.reads().len() == 2)
+        .await;
+    if shuts_down {
+        run.core.initiate_shutdown();
+        let error = bounded(run.core.poll_workflow_activation()).await;
+        assert_matches!(error, Err(PollError::ShutDown));
+    } else {
+        run.core.request_workflow_eviction(&run.run_id);
+        let evicted = step(&run, |_| Turn::default()).await;
+        assert!(is_eviction(&evicted), "{evicted}");
+    }
+
+    assert_eq!(store.watches(), [watch_after(&run, &store, "s", 0)]);
+    let history = run.history().await;
+    assert_eq!(count_of(&history, EventType::WorkflowTaskCompleted), 1);
+    assert_eq!(count_of(&history, EventType::WorkflowTaskScheduled), 1);
 }

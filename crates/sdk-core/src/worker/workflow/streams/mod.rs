@@ -167,6 +167,7 @@
 
 pub(super) mod manager;
 pub(super) mod marker;
+mod notifier;
 mod reads;
 mod runtimes;
 
@@ -174,7 +175,8 @@ pub(crate) use manager::{StreamManager, StreamResolution};
 #[cfg(test)]
 pub(crate) use marker::marker_details;
 pub(crate) use marker::{append_hash, flush_job, peeked_marker, read_failure, record_marker};
-pub(in crate::worker::workflow) use reads::{Reads, Subscription};
+pub(crate) use notifier::NotifierQueue;
+pub(in crate::worker::workflow) use reads::{Reads, RunState, Subscription, TaskEnd};
 pub use runtimes::{StreamRuntimes, StreamRuntimesError, StreamSettings};
 
 use crate::{
@@ -1023,6 +1025,7 @@ pub(crate) struct WorkflowTask {
 pub(super) struct RunStreams {
     manager: Arc<StreamManager>,
     run_id: String,
+    workflow_id: String,
     /// The run's tokio task, from the run's first call until the run stops its Stream work.
     calls: Option<RunCalls>,
 }
@@ -1032,6 +1035,7 @@ impl RunStreams {
         Self {
             manager,
             run_id: basics.run_id.clone(),
+            workflow_id: basics.workflow_id.clone(),
             calls: None,
         }
     }
@@ -1042,8 +1046,10 @@ impl RunStreams {
         if calls.is_empty() {
             return;
         }
-        let (manager, run_id) = (&self.manager, &self.run_id);
-        let task = self.calls.get_or_insert_with(|| manager.start(run_id));
+        let (manager, run_id, workflow_id) = (&self.manager, &self.run_id, &self.workflow_id);
+        let task = self
+            .calls
+            .get_or_insert_with(|| manager.start(run_id, workflow_id));
         task.send(calls);
     }
 
@@ -1057,6 +1063,11 @@ impl RunStreams {
         self.calls
             .as_ref()
             .is_some_and(|calls| calls.id() == resolution.task)
+    }
+
+    /// Returns true if the Worker shuts down.
+    pub(super) fn shuts_down(&self) -> bool {
+        self.manager.shutdown.is_cancelled()
     }
 
     /// Returns true if the run's task ended while the run still uses it. Only a bug in Core can end

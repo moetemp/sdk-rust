@@ -15,7 +15,7 @@ use crate::{
             WftFailureKind, WorkflowTaskInfo, fatal,
             history_update::HistoryPaginator,
             machines::WorkflowMachines,
-            streams::{RunStreams, StreamManager},
+            streams::{RunState, RunStreams, StreamManager},
         },
     },
 };
@@ -304,6 +304,7 @@ impl ManagedRun {
             r
         };
         // The Store works on the first reads while lang handles the activation.
+        self.note_read_state(query_waits);
         self.wfm.machines.start_stream_reads()?;
         self.dispatch_store_requests();
 
@@ -321,7 +322,7 @@ impl ManagedRun {
                         task_deadline(&self.wfm.machines, start_time, lawait.wft_timeout),
                     );
                     // A page can have arrived before this Workflow Task.
-                    self.wfm.machines.drive_stream_reads(query_waits)?;
+                    self.wfm.machines.drive_stream_reads()?;
                     self.dispatch_store_requests();
                     // No activation needs to be sent to lang. We just need to wait for another
                     // heartbeat timeout or LAs to resolve
@@ -929,8 +930,8 @@ impl ManagedRun {
             // records, so applying it would fail the workflow again.
             if !self.am_broken && !completion.is_forced_failure {
                 self.wfm.apply_next_task_if_ready()?;
-                let query_waits = data.has_pending_query;
-                self.wfm.machines.drive_stream_reads(query_waits)?;
+                self.note_read_state(data.has_pending_query || !data.query_responses.is_empty());
+                self.wfm.machines.drive_stream_reads()?;
             }
             let mut new_local_acts = self.wfm.drain_queued_local_activities();
             self.stamp_dispatching_task(&mut new_local_acts);
@@ -1050,7 +1051,8 @@ impl ManagedRun {
         if self.activation_is_eviction()
             || (self.trying_to_evict.is_some()
                 && self.activation.is_none()
-                && !self.more_pending_work())
+                && !self.more_pending_work()
+                && !self.eviction_waits_for_reads())
         {
             debug!(resolution=?res, "Discarding local resolution for run about to be evicted");
             // The resolved attempt leaving the LA manager may be what lets the eviction go out
@@ -1065,18 +1067,53 @@ impl ManagedRun {
         }
         self.wfm.notify_of_local_result(res)?;
         if self.activation.is_none() {
-            let query_waits = self
-                .wft
-                .as_ref()
-                .is_some_and(|wft| !wft.pending_queries.is_empty());
-            self.wfm.machines.drive_stream_reads(query_waits)?;
             // A result can make room under `max_pending_append_bytes` for appends that the run
             // holds.
-            self.dispatch_store_requests();
+            self.drive_stream_reads()?;
             self._check_more_activations()
         } else {
             Ok(None)
         }
+    }
+
+    /// Tells the Stream reads what else the run has to do in its Workflow Task.
+    fn note_read_state(&mut self, query_waits: bool) {
+        self.wfm.machines.streams_mut().reads.run = RunState {
+            query_waits,
+            evicts: self.trying_to_evict.is_some(),
+            shuts_down: self.run_streams.shuts_down(),
+        };
+    }
+
+    /// Does what the Stream reads of the open Workflow Task need, while lang has no activation.
+    fn drive_stream_reads(&mut self) -> Result<()> {
+        if let Some(wft) = &self.wft {
+            let query_waits = !wft.pending_queries.is_empty();
+            self.note_read_state(query_waits);
+            self.wfm.machines.drive_stream_reads()?;
+        }
+        self.dispatch_store_requests();
+        Ok(())
+    }
+
+    /// Returns true if lang has no activation and the open Workflow Task can wait for Records.
+    pub(super) fn waits_for_records(&self) -> bool {
+        self.wft.is_some()
+            && self.activation.is_none()
+            && !self.am_broken
+            && self.wfm.machines.stream_reads_limit().is_some()
+    }
+
+    /// Ends the wait for Records in the open Workflow Task, because the run leaves this Worker.
+    pub(super) fn end_stream_wait(&mut self) -> RunUpdateAct {
+        let res = self.drive_stream_reads();
+        let res = res.map_err(RunUpdateErr::from);
+        let res = res.and_then(|()| self._check_more_activations());
+        self.update_to_acts(res.map(Into::into))
+    }
+
+    fn eviction_waits_for_reads(&self) -> bool {
+        self.wft.is_some() && self.wfm.machines.stream_reads_delay_eviction()
     }
 
     pub(super) fn heartbeat_timeout(&mut self) -> RunUpdateAct {
@@ -1190,7 +1227,12 @@ impl ManagedRun {
             }
 
             self.trying_to_evict = Some(info);
-            EvictionRequestResult::EvictionRequested(self.check_more_activations())
+            let act = if self.waits_for_records() {
+                self.end_stream_wait()
+            } else {
+                self.check_more_activations()
+            };
+            EvictionRequestResult::EvictionRequested(act)
         } else {
             // Always store the most recent eviction reason
             self.trying_to_evict = Some(info);
@@ -1255,6 +1297,7 @@ impl ManagedRun {
                             // as long as there's no other outstanding work.
                             if self.activation.is_none()
                                 && (self.am_broken || !self.more_pending_work())
+                                && !self.eviction_waits_for_reads()
                             {
                                 // Drain normal activations before cancellation so eviction-induced
                                 // results cannot be applied alongside legitimate workflow work.
@@ -1401,6 +1444,7 @@ impl ManagedRun {
     ) -> FulfillableActivationComplete {
         let outstanding_las = self.wfm.machines.outstanding_local_activity_count() > 0;
         let workflow_id = self.wfm.machines.workflow_id.clone();
+        let hands_over = self.wfm.machines.stream_reads_hand_over();
         let broken_eviction = data.activation_was_eviction && self.am_broken;
         let eviction_may_report =
             data.activation_was_eviction && self.wft.is_some() && !broken_eviction;
@@ -1483,6 +1527,7 @@ impl ManagedRun {
                     sdk_metadata: committed.sdk_metadata,
                     versioning_behavior: data.versioning_behavior,
                     attempt,
+                    hands_over,
                 },
                 metrics: self.metrics.clone(),
             })

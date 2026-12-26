@@ -39,7 +39,7 @@ use crate::{
             history_update::HistoryPaginator,
             machines::MachineError,
             managed_run::RunUpdateAct,
-            streams::{StreamManager, StreamResolution},
+            streams::{NotifierQueue, StreamManager, StreamResolution},
             wft_extraction::{HistoryFetchReq, WFTExtractor, WFTStreamIn},
             wft_poller::validate_wft,
             workflow_stream::{LocalInput, LocalInputs, WFStream},
@@ -193,8 +193,13 @@ impl Workflows {
         let (local_tx, local_rx) = unbounded_channel();
         let (fetch_tx, fetch_rx) = unbounded_channel();
         let streams = Arc::new(StreamManager::new(
+            NotifierQueue {
+                namespace: basics.worker_config.namespace.clone(),
+                task_queue: basics.worker_config.task_queue.clone(),
+            },
             basics.worker_config.stream_runtimes.clone(),
             local_tx.clone(),
+            basics.shutdown_token.clone(),
         ));
         let shutdown_tok = basics.shutdown_token.clone();
         let task_queue = basics.worker_config.task_queue.clone();
@@ -416,6 +421,7 @@ impl Workflows {
                         sdk_metadata,
                         mut versioning_behavior,
                         attempt,
+                        hands_over,
                     },
                 metrics: run_metrics,
             } => {
@@ -457,10 +463,12 @@ impl Workflows {
                         .workflow_task_completion_size_limit(),
                     resource_id: format!("workflow:{workflow_id}"),
                 };
-                let sticky_attrs = self.sticky_attrs.clone();
+                // The sticky queue of a Worker that shuts down has no poller for the next WFT.
+                let leaves = hands_over && self.shutdown_token.is_cancelled();
+                let sticky_attrs = self.sticky_attrs.clone().filter(|_| !leaves);
                 // Do not return new WFT if we would not cache, because returned new WFTs are
                 // always partial.
-                if sticky_attrs.is_none() {
+                if sticky_attrs.is_none() || hands_over {
                     completion.return_new_workflow_task = false;
                 }
                 completion.sticky_attributes = sticky_attrs;
@@ -1305,6 +1313,9 @@ pub(crate) enum ActivationAction {
         sdk_metadata: WorkflowTaskCompletedMetadata,
         versioning_behavior: VersioningBehavior,
         attempt: u32,
+        /// Set if this Worker doesn't take the next WFT from the response, so that another run or
+        /// another Worker gets its turn.
+        hands_over: bool,
     },
     /// We should respond to a legacy query request
     RespondLegacyQuery { result: Box<QueryResult> },

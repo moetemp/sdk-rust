@@ -58,7 +58,11 @@
 //!
 //! The run then fails each `FlushStream` that waits. An outage drops no call.
 
-use super::{StreamKey, StreamRuntimes, recorded};
+use super::{
+    StreamKey, StreamRuntimes,
+    notifier::{NotifierQueue, watch_id},
+    recorded,
+};
 use crate::worker::workflow::{
     LocalResolution, LocalResolutionMsg,
     workflow_stream::{LocalInput, LocalInputs},
@@ -83,7 +87,7 @@ use temporalio_streams::{
     attempt::attempt_key,
     proto::{
         AppendRecordsRequest, AppendRecordsResponse, PollWatchesRequest, ReadRecordsRequest,
-        ReadRecordsResponse,
+        ReadRecordsResponse, StreamWatch,
     },
 };
 use tokio::{
@@ -95,6 +99,7 @@ use tokio::{
     task::AbortHandle,
     time::Instant,
 };
+use tokio_util::sync::CancellationToken;
 use tracing::{Span, warn};
 
 /// The id of the next task. Ids are unique within the process, so a run can ignore a late result
@@ -138,8 +143,9 @@ pub(in crate::worker::workflow) struct ReadCall {
     pub(in crate::worker::workflow) request: ReadRecordsRequest,
     /// When the task makes the call, or now.
     pub(in crate::worker::workflow) not_before: Option<std::time::Instant>,
-    /// Until when the Store waits for a Record.
-    pub(in crate::worker::workflow) until: std::time::Instant,
+    /// Until when the Store waits for a Record. With `None` it's the last read of the Workflow
+    /// Task, which leaves a watch in place of a wait.
+    pub(in crate::worker::workflow) until: Option<std::time::Instant>,
 }
 
 /// A call that the run sends to its task, in command order.
@@ -168,6 +174,8 @@ pub(crate) enum StreamCall {
 
 /// Starts the tasks of a Worker's runs on the Worker's tokio runtime.
 pub(crate) struct StreamManager {
+    queue: Arc<NotifierQueue>,
+    pub(super) shutdown: CancellationToken,
     runtimes: StreamRuntimes,
     /// Maps the name of each Store to a cell that is set once the Store has shown that it has
     /// watches.
@@ -180,11 +188,15 @@ pub(crate) struct StreamManager {
 impl StreamManager {
     /// Must be called on the Worker's tokio runtime, which runs the tasks.
     pub(in crate::worker::workflow) fn new(
+        queue: NotifierQueue,
         runtimes: StreamRuntimes,
         local_tx: UnboundedSender<LocalInput>,
+        shutdown: CancellationToken,
     ) -> Self {
         let stores = runtimes.stores();
         Self {
+            queue: Arc::new(queue),
+            shutdown,
             watch_checks: Arc::new(stores.map(|name| (name.clone(), OnceCell::new())).collect()),
             runtimes,
             handle: Handle::current(),
@@ -192,12 +204,14 @@ impl StreamManager {
         }
     }
 
-    pub(super) fn start(&self, run_id: &str) -> RunCalls {
+    pub(super) fn start(&self, run_id: &str, workflow_id: &str) -> RunCalls {
         let id = TASK_IDS.fetch_add(1, Ordering::Relaxed);
         let (calls, received) = mpsc::unbounded_channel();
         let task = Task {
             id,
             run_id: run_id.to_string(),
+            workflow_id: workflow_id.to_string(),
+            queue: self.queue.clone(),
             runtimes: self.runtimes.clone(),
             watch_checks: self.watch_checks.clone(),
             local_tx: self.local_tx.clone(),
@@ -240,6 +254,10 @@ impl Drop for RunCalls {
         self.task.abort();
     }
 }
+
+/// How long the task waits for the response to the last read of a Workflow Task. A command of the
+/// run waits for it too.
+const LAST_READ_TIMEOUT: Duration = Duration::from_secs(1);
 
 type Response = Result<AppendRecordsResponse, AppendError>;
 
@@ -317,6 +335,8 @@ impl Line {
 struct Task {
     id: u64,
     run_id: String,
+    workflow_id: String,
+    queue: Arc<NotifierQueue>,
     runtimes: StreamRuntimes,
     watch_checks: Arc<HashMap<String, OnceCell<()>>>,
     local_tx: UnboundedSender<LocalInput>,
@@ -416,6 +436,10 @@ impl Task {
         let runtime = self.runtimes.get(&store).cloned();
         let runtime = runtime.expect("The run hands over no read from a Store with no runtime");
         let (watch_checks, run_id) = (self.watch_checks.clone(), self.run_id.clone());
+        let watch = until.is_none().then(|| StreamWatch {
+            id: watch_id(&self.run_id, &self.workflow_id),
+            notifier: self.queue.notifier(&store),
+        });
         async move {
             let made = async {
                 if let Some(at) = not_before {
@@ -430,6 +454,16 @@ impl Task {
                     runtime.poll_watches(&nothing).await.map(drop)
                 };
                 watch_checks[&store].get_or_try_init(check).await?;
+                let Some(until) = until else {
+                    request.watch = watch;
+                    let read =
+                        tokio::time::timeout(LAST_READ_TIMEOUT, runtime.read_records(&request));
+                    return read.await.unwrap_or_else(|_| {
+                        Err(StreamError::store_unavailable(format!(
+                            "The Store hasn't responded to a read for {LAST_READ_TIMEOUT:?}"
+                        )))
+                    });
+                };
                 let wait = until.saturating_duration_since(std::time::Instant::now());
                 request.wait = wait.try_into().ok();
                 runtime.read_records(&request).await
@@ -766,6 +800,8 @@ mod tests {
             let mut task = Task {
                 id: 0,
                 run_id: "r".to_string(),
+                workflow_id: "w".to_string(),
+                queue: Default::default(),
                 runtimes,
                 local_tx,
                 received,
