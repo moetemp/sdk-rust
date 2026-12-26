@@ -774,7 +774,8 @@ impl WorkflowMachines {
             jobs: jobs.into_iter().map(Into::into).collect(),
             available_internal_flags,
             history_size_bytes: self.history_size_bytes,
-            continue_as_new_suggested: self.continue_as_new_suggested,
+            continue_as_new_suggested: self.continue_as_new_suggested
+                || self.streams.reads.suggests_continue_as_new(),
             deployment_version_for_current_task: deployment_version_for_current_task
                 .map(Into::into),
             last_sdk_version: (*self.observed_internal_flags)
@@ -1013,6 +1014,9 @@ impl WorkflowMachines {
                 event.attributes
             {
                 apply_wft_complete_data!(self, wtc);
+            }
+            if let Some(data) = peeked_read_marker(event) {
+                self.streams.reads.marker_applied(&data?);
             }
             if peeked_events.peek().is_none()
                 && let Some(wtc) = self

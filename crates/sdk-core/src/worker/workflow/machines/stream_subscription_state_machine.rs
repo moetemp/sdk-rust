@@ -247,12 +247,14 @@ impl StreamSubscriptionMachine {
         };
         let stream = &self.shared_state.subscription.stream;
         let ids = stream.id.len() + stream.store.len();
-        let (bytes, message) = match page {
-            Page::Records(records) => (records.iter().map(Message::encoded_len).sum(), 0),
-            Page::Refused(failure) => (0, failure.message.len()),
-            Page::Backoff(backoff) => (0, backoff.encoded_len()),
+        let (records, message): (&[_], _) = match page {
+            Page::Records(records) => (records, 0),
+            Page::Refused(failure) => (&[], failure.message.len()),
+            Page::Backoff(backoff) => (&[], backoff.encoded_len()),
         };
+        let bytes = records.iter().map(Message::encoded_len).sum();
         Some(PageSize {
+            records: records.len(),
             bytes,
             marker_bytes: ids + message,
         })

@@ -125,6 +125,10 @@ message StreamFailure {
 message StreamReadMarkerData {
   // One entry for each subscription that received something, in the order of `seq`.
   repeated StreamReadEntry subscriptions = 1;
+  // Core suggests Continue-As-New from the next Workflow Task on, because a replay of the run reads
+  // so much. The marker records it, so a replay by a Core version with other limits gives Workflow
+  // code the same suggestion.
+  bool suggest_continue_as_new = 2;
 }
 
 message StreamReadEntry {

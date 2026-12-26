@@ -442,6 +442,7 @@ mod tests {
                 ],
                 hash: hash.finish(),
             }],
+            suggest_continue_as_new: true,
         };
 
         let details = record_read_marker(&marker).details;
@@ -459,7 +460,8 @@ mod tests {
                 r#""reason":"STREAM_ERROR_REASON_STORE_UNAVAILABLE","message":"down"}}}},"#,
                 r#"{"activation_index":4,"time":{"seconds":1700000000,"nanos":500000000},"#,
                 r#""result":{"failure":{"reason":"STREAM_ERROR_REASON_EXPIRED","#,
-                r#""message":"gone"}}}],"hash":"AYQAWQElTDVtVgEFZtgfyIk="}]}"#,
+                r#""message":"gone"}}}],"hash":"AYQAWQElTDVtVgEFZtgfyIk="}],"#,
+                r#""suggest_continue_as_new":true}"#,
             )
         );
     }

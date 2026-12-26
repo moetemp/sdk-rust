@@ -45,6 +45,12 @@ const DELIVERY_BYTES: usize = 200;
 const MAX_RETRY_TIME: Duration = Duration::from_secs(1);
 const MAX_RETRY_RECORDS: i32 = 16;
 
+/// How much the reads of a run can deliver before Core suggests Continue-As-New. A replay repeats
+/// all of it, and a cache miss makes one Record wait for that.
+const SUGGESTED_DELIVERIES: usize = 4096;
+const SUGGESTED_RECORDS: usize = 100_000;
+const SUGGESTED_BYTES: usize = 64 * 1024 * 1024;
+
 /// A valid `SubscribeStream` command.
 #[derive(Clone, Debug)]
 pub(in crate::worker::workflow) struct Subscription {
@@ -108,6 +114,10 @@ pub(in crate::worker::workflow) struct Reads {
     marker_bytes: usize,
     /// The next page doesn't fit into the Workflow Task.
     full: bool,
+    /// What the run delivered so far, also in the replayed Workflow Tasks.
+    total: ReadTotal,
+    /// A read marker in History suggests Continue-As-New.
+    suggests_continue_as_new: bool,
     /// Core made the last reads because of [`TaskEnd::Hurry`], and makes no other read in the
     /// Workflow Task until it delivers a page.
     pub(in crate::worker::workflow) made_last_reads: bool,
@@ -120,8 +130,18 @@ pub(in crate::worker::workflow) struct Reads {
     has_replay_pages: bool,
 }
 
+/// What the reads of a run delivered.
+#[derive(Default)]
+struct ReadTotal {
+    deliveries: usize,
+    records: usize,
+    bytes: usize,
+}
+
 /// How much a page adds to its Workflow Task.
 pub(in crate::worker::workflow) struct PageSize {
+    /// The number of Records.
+    pub(in crate::worker::workflow) records: usize,
     /// The size of the Records.
     pub(in crate::worker::workflow) bytes: usize,
     /// The size of the message and the ids that the read marker has for the page.
@@ -208,7 +228,35 @@ impl Reads {
         self.marker_bytes = marker_bytes;
         self.delivered = true;
         self.made_last_reads = false;
+        self.count_delivery(size.records, size.bytes);
         true
+    }
+
+    /// Counts a delivery of `records` Records with a size of `bytes`, in a first run or a replay.
+    pub(in crate::worker::workflow) fn count_delivery(&mut self, records: usize, bytes: usize) {
+        self.total.deliveries += 1;
+        self.total.records += records;
+        self.total.bytes += bytes;
+    }
+
+    /// Returns true if a replay of the run already reads so much that Core suggests
+    /// Continue-As-New.
+    pub(in crate::worker::workflow) fn reads_much(&self) -> bool {
+        let ReadTotal {
+            deliveries,
+            records,
+            bytes,
+        } = self.total;
+        deliveries > SUGGESTED_DELIVERIES || records > SUGGESTED_RECORDS || bytes > SUGGESTED_BYTES
+    }
+
+    /// Notes that the run applies the event of this read marker.
+    pub(in crate::worker::workflow) fn marker_applied(&mut self, data: &StreamReadMarkerData) {
+        self.suggests_continue_as_new |= data.suggest_continue_as_new;
+    }
+
+    pub(in crate::worker::workflow) fn suggests_continue_as_new(&self) -> bool {
+        self.suggests_continue_as_new
     }
 
     /// Lets Core wait for a Record until `until` at least.

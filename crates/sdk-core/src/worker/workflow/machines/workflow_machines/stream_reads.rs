@@ -17,6 +17,7 @@ use crate::worker::workflow::{
     nondeterminism,
     streams::{TaskEnd, recorded},
 };
+use prost::Message;
 use std::{
     collections::BTreeSet,
     time::{Duration, Instant, SystemTime},
@@ -125,6 +126,9 @@ impl WorkflowMachines {
                     "Stream subscription {seq} has ended, and History has a delivery to it"
                 ));
             };
+            let records = &delivery.records;
+            let bytes = records.iter().map(Message::encoded_len).sum();
+            self.streams.reads.count_delivery(records.len(), bytes);
             self.subscription_event(mkey, Event::Replay(delivery))?;
         }
         Ok(())
@@ -512,7 +516,10 @@ impl WorkflowMachines {
         for mkey in self.stream_subscriptions.clone().into_values() {
             subscriptions.extend(self.subscription_mut(mkey).take_marker_entry());
         }
-        let data = StreamReadMarkerData { subscriptions };
+        let data = StreamReadMarkerData {
+            subscriptions,
+            suggest_continue_as_new: self.streams.reads.reads_much(),
+        };
         (!data.subscriptions.is_empty()).then(|| stream_read_marker(&data))
     }
 

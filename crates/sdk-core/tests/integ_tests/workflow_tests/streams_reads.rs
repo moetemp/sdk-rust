@@ -1767,3 +1767,34 @@ async fn a_cancelled_timer_does_not_end_a_read() {
     let history = run.history().await;
     assert_eq!(count_of(&history, EventType::TimerStarted), 0);
 }
+
+// Core suggests Continue-As-New to a run that read more than 100,000 Records, because each replay
+// reads them again. The suggestion starts in the Workflow Task after the one that passed the limit,
+// and a replay has it in the same activations.
+#[tokio::test]
+async fn core_suggests_continue_as_new_after_many_records() {
+    let (store, run) = start_with_window("read_many", &["s"], SHORT_WINDOW, TASK_TIMEOUT).await;
+    store.append_from_client("s", 1..=100_001);
+    let suggested = |activations: &[WorkflowActivation]| {
+        let suggested = activations
+            .iter()
+            .map(|activation| activation.continue_as_new_suggested);
+        Vec::from_iter(suggested)
+    };
+    // 390 pages of 256 Records, and one more.
+    let mut code = reads_until("s", 100_003);
+    let mut live = steps_until_parked(&run, 1 + 391, 1, &mut code).await;
+    for (record, tasks) in (100_002..=100_003).zip(2..) {
+        store.append_from_client("s", [record]);
+        live.push(step(&run.lang, &mut code).await);
+        run.wait_for_events(EventType::WorkflowTaskCompleted, tasks)
+            .await;
+    }
+
+    let mut expected = vec![false; 1 + 391];
+    expected.extend([true, true]);
+    assert_eq!(suggested(&live), expected);
+    let history = run.history().await;
+    let (replayed, _) = replay(&history, &store, reads_until("s", 100_003)).await;
+    assert_eq!(suggested(&replayed), expected);
+}
