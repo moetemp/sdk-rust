@@ -108,7 +108,12 @@ impl WorkflowMachines {
     ) -> Result<()> {
         self.streams.records_read_again(seq, records)?;
         self.release_held_local_activity_resolutions_if_idle()?;
-        self.replay_stream_reads()
+        self.replay_stream_reads()?;
+        // If lang gets no activation now, no completion would find a delivery that is left over.
+        if !self.streams.waits_for_recorded_reads() && !self.activation_needed() {
+            self.streams.recorded_reads_are_delivered()?;
+        }
+        Ok(())
     }
 
     /// Repeats the deliveries that History has for the next activation. Call it after

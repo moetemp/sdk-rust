@@ -762,6 +762,15 @@ impl ManagedRun {
                 EvictionReason::Unspecified | EvictionReason::PaginationOrHistoryFetch
             );
 
+        // The Records of a replay arrive while lang has no activation, so a failure can come
+        // outside a completion. A replay Worker reports the result of its replay by this reason.
+        let reason = match cause {
+            WorkflowTaskFailedCause::NonDeterministicError if is_auto_fail => {
+                EvictionReason::Nondeterminism
+            }
+            _ => reason,
+        };
+
         // A broken run can't serve the query when the server retries it, so it leaves the cache.
         let rur = if is_no_report_query_fail && !self.am_broken {
             None

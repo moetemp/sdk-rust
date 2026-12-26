@@ -1214,6 +1214,25 @@ async fn a_replay_with_other_reads_is_nondeterministic() {
     }
 }
 
+// A replay also fails if the delivery without a subscription is all that its Workflow Task has, as
+// after a wake. Workflow code gets no activation then, so no completion can find the change.
+#[tokio::test]
+async fn a_replay_without_the_subscription_of_a_wake_is_nondeterministic() {
+    let (store, run) =
+        start_with_window("read_lost_wake", &["s"], SHORT_WINDOW, TASK_TIMEOUT).await;
+    let mut code = reads_until("s", 2);
+    steps_until_parked(&run, 1, 1, &mut code).await;
+    store.append_from_client("s", [1]);
+    steps_until_parked(&run, 1, 2, &mut code).await;
+    store.append_from_client("s", [2]);
+    drive(&run.lang, code).await;
+
+    let history = run.history().await;
+    let (replayed, reason) = replay(&history, &store, |_| Turn::default()).await;
+    assert_eq!(summaries(&replayed), [["init"]]);
+    assert_eq!(reason, EvictionReason::Nondeterminism);
+}
+
 // A query doesn't change what a run reads, whether the run is in the cache or replays for it.
 //
 // The run is parked. It answers a query, reads the next Record, leaves the cache, and answers
