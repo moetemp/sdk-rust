@@ -1,0 +1,2 @@
+`StreamStore::poll_watches` returns the watches of the Workflow runs that wait for a Record that came. A read in Workflow code needs it. Its default returns `Unsupported`, so a Store for clients and Activities works without it.
+`ReadRecordsRequest` has a `watch`. If the read finds no Record, the Store keeps the watch and sets `watched` in the response. `StreamRuntime::read_records` returns `Unsupported` if the Store does neither.

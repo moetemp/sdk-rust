@@ -1,8 +1,64 @@
-//! What a run keeps for the Stream subscriptions of its Workflow code, and the checks of the read
-//! commands.
+//! Reads a Stream for Workflow code.
 //!
-//! Each subscription has a state machine, `StreamSubscriptionMachine`. This module has the values
-//! that all subscriptions of the run share.
+//! A `SubscribeStream` command opens a subscription, which lasts across Workflow Tasks. In each
+//! completion, lang lists the subscriptions that Workflow code awaits. Core delivers the Records
+//! after the cursor of an awaited subscription, and moves the cursor.
+//!
+//! These parts work together:
+//!
+//! - `StreamSubscriptionMachine` has the lifecycle of one subscription.
+//! - `workflow_machines::stream_reads` decides when to read, when to deliver a page, and when the
+//!   Workflow Task ends.
+//! - This module keeps the values that all subscriptions of the run share, and checks the commands.
+//! - `manager` calls the Store.
+//! - `replay` reads the Records of a read marker again.
+//! - `notifier` wakes a parked run.
+//!
+//! # Example
+//!
+//! Workflow code reads Stream `orders`, which has two Records:
+//!
+//! 1. The first Workflow Task opens the subscription. Core reads and delivers both Records in an
+//!    activation of the same Workflow Task.
+//! 2. Workflow code awaits the next Record. Core reads again, and the Store waits up to 2 seconds
+//!    for a Record. That's the read window.
+//! 3. A client appends a Record after 1 second. Core delivers it, and the read window starts again.
+//! 4. The next read window ends without a Record. Core makes a last read, which leaves a watch in
+//!    the Store. Then it completes the Workflow Task with a `core_stream_read` marker. The run is
+//!    parked now, and it adds no event to History.
+//! 5. An hour later, a client appends a Record. The notifier wakes the run, and Core reads in the
+//!    new Workflow Task.
+//!
+//! # The end of a Workflow Task
+//!
+//! While Workflow code awaits a subscription, the Workflow Task stays open. It ends for one of the
+//! reasons in [`TaskEnd`]. In a read window, only these reasons end it:
+//!
+//! - The Workflow Task reached its limit, for example 8 seconds or 16 MiB of Records.
+//! - Workflow code issued a command that the server has to see now. A Timer waits until it's due.
+//! - The Worker shuts down, or the run has to leave the cache.
+//!
+//! A Local Activity or a `FlushStream` keeps the Workflow Task open too. Then only the limit ends
+//! it, as for a run without reads.
+//!
+//! # Failures
+//!
+//! - If the Store refuses a read, for example because the Stream expired, Workflow code gets the
+//!   error, and the subscription ends.
+//! - If the storage service is down, Workflow code gets a backoff. Lang starts a Timer for it and
+//!   awaits the subscription again after that.
+//! - If the setup is wrong, for example the Store has no watches, Core fails the Workflow Task. The
+//!   run goes on after a deploy.
+//!
+//! # Replay
+//!
+//! Core records one `core_stream_read` marker for each Workflow Task that delivered something. It
+//! has the activation of each delivery and a hash of the Records, but no Record.
+//!
+//! Before the run replays such a Workflow Task, Core reads the Records again and checks the hash.
+//! Workflow code then gets them in the same activations. If the Stream doesn't have the Records any
+//! more, Core fails the Workflow Task. A run whose code reads something else fails as
+//! nondeterministic.
 
 use super::{PeekedMarker, Work, WorkflowStreamState, checked, manager::StreamCall};
 use crate::worker::workflow::{WFMachinesError, WFT_HEARTBEAT_TIMEOUT_FRACTION, nondeterminism};

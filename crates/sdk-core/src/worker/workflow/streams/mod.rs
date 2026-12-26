@@ -16,6 +16,9 @@
 //! If the run has Workflow Task chunking on, Core fails the Workflow Task for both commands (see
 //! `arch_docs/workflow_task_chunking.md`).
 //!
+//! The commands that read a Stream have their docs in `reads`. The rest of these docs is about
+//! appends.
+//!
 //! The module has these parts:
 //!
 //! - [`WorkflowStreamState`] keeps the Stream state of one run. It turns the run's commands into
@@ -24,6 +27,7 @@
 //! - `manager` runs that task. The task calls the Store, and sends each result back to the run.
 //! - `marker` encodes the History markers.
 //! - `runtimes` holds the Worker's Stream runtimes and settings.
+//! - `reads`, `replay` and `notifier` are for the reads of Workflow code.
 //!
 //! # Workflow Task
 //!
