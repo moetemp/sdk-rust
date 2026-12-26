@@ -179,7 +179,7 @@ pub(crate) use marker::{
     RecordHash, append_hash, flush_job, peeked_marker, peeked_read_marker, read_failure,
     record_marker, record_read_marker,
 };
-pub(crate) use notifier::NotifierQueue;
+pub(crate) use notifier::WAKE_UPDATE;
 pub(in crate::worker::workflow) use reads::{
     Reads, RecordedDelivery, RunState, Subscription, TaskEnd,
 };

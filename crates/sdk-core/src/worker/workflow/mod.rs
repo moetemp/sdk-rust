@@ -39,7 +39,7 @@ use crate::{
             history_update::HistoryPaginator,
             machines::MachineError,
             managed_run::RunUpdateAct,
-            streams::{NotifierQueue, StreamManager, StreamResolution},
+            streams::{StreamManager, StreamResolution},
             wft_extraction::{HistoryFetchReq, WFTExtractor, WFTStreamIn},
             wft_poller::validate_wft,
             workflow_stream::{LocalInput, LocalInputs, WFStream},
@@ -128,6 +128,7 @@ type InternalFlagsRef = Rc<RefCell<InternalFlags>>;
 pub(crate) struct Workflows {
     task_queue: String,
     local_tx: UnboundedSender<LocalInput>,
+    streams: Arc<StreamManager>,
     processing_task: TakeCell<thread::JoinHandle<()>>,
     activation_poll: tokio::sync::Mutex<ActivationPollState>,
     client: Arc<dyn WorkerClient>,
@@ -193,14 +194,12 @@ impl Workflows {
         let (local_tx, local_rx) = unbounded_channel();
         let (fetch_tx, fetch_rx) = unbounded_channel();
         let streams = Arc::new(StreamManager::new(
-            NotifierQueue {
-                namespace: basics.worker_config.namespace.clone(),
-                task_queue: basics.worker_config.task_queue.clone(),
-            },
-            basics.worker_config.stream_runtimes.clone(),
+            &basics.worker_config,
+            &client,
             local_tx.clone(),
             basics.shutdown_token.clone(),
         ));
+        let run_streams = streams.clone();
         let shutdown_tok = basics.shutdown_token.clone();
         let task_queue = basics.worker_config.task_queue.clone();
         let max_eager_activity_reservations_per_workflow_task = basics
@@ -262,7 +261,7 @@ impl Workflows {
                         extracted_wft_stream,
                         locals_stream,
                         local_activity_request_sink,
-                        streams,
+                        run_streams,
                     );
 
                     while let Some(output) = stream.next().await {
@@ -292,6 +291,7 @@ impl Workflows {
         Self {
             task_queue,
             local_tx,
+            streams,
             processing_task: TakeCell::new(processing_task),
             activation_poll: tokio::sync::Mutex::new(ActivationPollState {
                 stream: UnboundedReceiverStream::new(activation_rx).boxed(),
@@ -856,6 +856,7 @@ impl Workflows {
                 anyhow!("Error joining workflow processing thread: {as_str:?}")
             })?;
         }
+        self.streams.shutdown().await;
         Ok(())
     }
 

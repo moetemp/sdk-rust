@@ -19,6 +19,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use temporalio_client::UntypedWorkflow;
 use temporalio_common::{
     protos::{
         constants::STREAM_READ_MARKER_NAME,
@@ -526,6 +527,7 @@ async fn steps_until_parked(
 #[tokio::test]
 async fn a_run_parks_on_a_quiet_stream_and_reads_again_in_its_next_workflow_task() {
     let (store, run) = start_with_window("read_parks", &["s"], SHORT_WINDOW, TASK_TIMEOUT).await;
+    store.hold_watches();
     store.append_from_client("s", [1, 2]);
     let mut workflow = reads_until("s", 3);
     let first = steps_until_parked(&run, 2, 1, &mut workflow).await;
@@ -708,6 +710,7 @@ fn read_markers(history: &History) -> Vec<Vec<StreamReadMarkerData>> {
 #[tokio::test]
 async fn history_has_a_marker_for_each_workflow_task_that_delivered() {
     let (store, run) = start_with_window("read_marker", &["s"], SHORT_WINDOW, TASK_TIMEOUT).await;
+    store.hold_watches();
     store.append_from_client("s", [1, 2, 3]);
     let two_at_a_time = SubscribeStream {
         max_records: 2,
@@ -1003,14 +1006,14 @@ async fn a_replay_repeats_the_reads_of_random_workflow_code() {
             let live = repeated(live);
             assert_eq!(live[..], last[..live.len()], "seed {seed}");
         }
-        let (calls, watches) = (store.reads().len(), store.watches());
+        let calls = store.reads().len();
         let mut code = RandomReader::new(seed);
         let (replayed, reason) = replay(&history, &store, |activation| code.turn(activation)).await;
         assert_eq!(reason, EvictionReason::LangRequested);
         assert_eq!(repeated(&replayed), last, "seed {seed}");
-        assert_eq!(store.watches(), watches);
-        let pages = pages(&replayed).len();
-        let calls = store.reads().len() - calls;
+        let calls = store.reads().split_off(calls);
+        assert!(calls.iter().all(|call| call.watch.is_none()));
+        let (pages, calls) = (pages(&replayed).len(), calls.len());
         println!(
             "seed {seed}: {} evictions, {pages} pages, {calls} calls",
             lives.len()
@@ -1175,6 +1178,7 @@ async fn a_replay_with_other_reads_is_nondeterministic() {
 #[tokio::test]
 async fn a_query_does_not_disturb_the_reads_of_a_run() {
     let (store, run) = start_with_window("read_query", &["s"], SHORT_WINDOW, TASK_TIMEOUT).await;
+    store.hold_watches();
     store.append_from_client("s", [1]);
     let mut code = answers_queries(reads_until("s", 3));
     steps_until_parked(&run, 2, 1, &mut code).await;
@@ -1240,6 +1244,7 @@ async fn a_cached_run_that_missed_a_read_replays_for_the_same_workflow_task() {
     starter.set_core_tuner(Arc::new(tuner.build()));
     let run = ReadRun::new(TestRun::start(starter).await);
     let mut cached = reads_until("s", 3);
+    store.hold_watches();
     steps_until_parked(&run, 2, 1, &mut cached).await;
 
     store.append_from_client("s", [2]);
@@ -1263,4 +1268,136 @@ async fn a_cached_run_that_missed_a_read_replays_for_the_same_workflow_task() {
         count_of(&run.history().await, EventType::WorkflowTaskFailed),
         0
     );
+}
+
+// An append to the Stream of a parked run wakes the run. The wake leaves no event in History, and
+// the Store no longer has the watch.
+#[tokio::test]
+async fn an_append_wakes_a_parked_run() {
+    let (store, run) = start_with_window("read_wake", &["s"], SHORT_WINDOW, TASK_TIMEOUT).await;
+    let mut workflow = reads_until("s", 3);
+    steps_until_parked(&run, 1, 1, &mut workflow).await;
+    store.append_from_client("s", [1]);
+    let woken = steps_until_parked(&run, 1, 2, &mut workflow).await;
+    assert_eq!(records(&woken), [1]);
+    store
+        .wait_until(|store| store.watches() == [watch_after(&run, store, "s", 0)])
+        .await;
+
+    store.append_from_client("s", [2, 3]);
+    let last = drive(&run.lang, workflow).await;
+    assert_eq!(pages(&last), [[2, 3]]);
+    store.wait_until(|store| store.watches().is_empty()).await;
+    let history = run.history().await;
+    let events = history.events.iter().map(|event| event.event_type());
+    let task = [
+        EventType::WorkflowTaskScheduled,
+        EventType::WorkflowTaskStarted,
+        EventType::WorkflowTaskCompleted,
+    ];
+    let expected = [
+        &[EventType::WorkflowExecutionStarted][..],
+        &task,
+        &task,
+        &[EventType::MarkerRecorded],
+        &task,
+        &[
+            EventType::MarkerRecorded,
+            EventType::WorkflowExecutionCompleted,
+        ],
+    ];
+    assert_eq!(Vec::from_iter(events), expected.concat());
+}
+
+// A wake for a run whose Stream has no new Record costs no event, and lang doesn't see it. The run
+// then has a watch again.
+#[tokio::test]
+async fn a_wake_for_nothing_leaves_no_event() {
+    let (store, run) = start_with_window("read_no_wake", &["s"], SHORT_WINDOW, TASK_TIMEOUT).await;
+    steps_until_parked(&run, 1, 1, reads_until("s", 1)).await;
+    let (parked, reads) = (run.history().await, store.reads().len());
+    let wake = async {
+        assert!(run.update("__temporal_stream_wake").await.is_err());
+    };
+    tokio::select! {
+        () = wake => {}
+        activation = run.lang.poll() => panic!("expected no activation, received {activation:?}"),
+    }
+
+    assert_eq!(run.history().await, parked);
+    // Core read again, and the last read left the watch.
+    let last = store.reads()[reads..].last().cloned();
+    assert!(last.is_some_and(|read| read.watch.is_some()));
+    assert_eq!(store.watches().len(), 1);
+}
+
+/// How a second Worker follows the one that ran the notifier.
+#[derive(Debug, PartialEq)]
+enum Follows {
+    Overlaps,
+    Later,
+    /// The Activity of the notifier ended between the two Workers. The second one finds it on the
+    /// server, and starts it again.
+    AfterTheActivityEnded,
+}
+
+// Another Worker of the Task Queue runs the notifier after the first one shuts down. The second
+// Worker parked no run itself.
+#[rstest::rstest]
+#[case::overlap(Follows::Overlaps)]
+#[case::gap(Follows::Later)]
+#[case::ended(Follows::AfterTheActivityEnded)]
+#[tokio::test]
+async fn another_worker_takes_the_notifier_after_a_shutdown(#[case] follows: Follows) {
+    let store = MemoryStore::with_streams(&["s"]).await;
+    let settings = StreamSettings::builder().read_window(SHORT_WINDOW).build();
+    let runtimes = runtimes([(STORE, store.clone())]).with_settings(settings);
+    let mut starter = starter("read_notifier_moves", runtimes.clone());
+    // A Worker with Activities stops only while lang polls for them.
+    starter.set_core_task_types(WorkerTaskTypes::workflow_only());
+    let mut other_starter = starter.clone_no_worker();
+    other_starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
+    let run = ReadRun::new(TestRun::start(starter).await);
+    steps_until_parked(&run, 1, 1, reads_until("s", 1)).await;
+    store.wait_until(|store| store.waiting_polls() == 1).await;
+
+    let mut other = None;
+    if follows == Follows::Overlaps {
+        other = Some(Lang::new(other_starter.get_core_worker().await));
+    }
+    run.core.initiate_shutdown();
+    assert_matches!(run.lang.poll().await, Err(PollError::ShutDown));
+    bounded(run.core.shutdown()).await;
+    if follows == Follows::AfterTheActivityEnded {
+        let polls = store.polls();
+        let poll = polls.iter().find(|poll| poll.max_watches > 0).unwrap();
+        let id = format!("temporal-sys/stream-notifier/{}", poll.notifier);
+        let client = other_starter.get_core_client().await;
+        let activity = client.get_untyped_activity_handle(id, None);
+        activity.terminate(Default::default()).await.unwrap();
+    }
+    let other = match other {
+        Some(other) => other,
+        None => Lang::new(other_starter.get_core_worker().await),
+    };
+    store.append_from_client("s", [1]);
+    let woken = drive(&other, reads_until("s", 1)).await;
+    assert_eq!(summaries(&woken), [["init"], ["read 1"]]);
+}
+
+// If a run ends while it's parked, its watch stays in the Store. After the next append, the
+// notifier finds that the run ended, and the Store removes the watch.
+#[tokio::test]
+async fn the_notifier_removes_the_watch_of_an_ended_run() {
+    let (store, run) =
+        start_with_window("read_run_ended", &["s"], SHORT_WINDOW, TASK_TIMEOUT).await;
+    steps_until_parked(&run, 1, 1, reads_until("s", 1)).await;
+    let mut starter = run.starter.clone_no_worker();
+    let client = starter.get_core_client().await;
+    let handle = client.get_workflow_handle::<UntypedWorkflow>(run.starter.get_wf_id());
+    handle.terminate(Default::default()).await.unwrap();
+    assert_eq!(store.watches().len(), 1);
+
+    store.append_from_client("s", [1]);
+    store.wait_until(|store| store.watches().is_empty()).await;
 }

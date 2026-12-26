@@ -169,6 +169,8 @@ struct State {
     held_last_reads: HashSet<String>,
     /// Whether the Store has no `poll_watches`.
     has_no_watches: bool,
+    /// Whether no `poll_watches` returns a watch.
+    holds_watches: bool,
 }
 
 /// In-memory Store that recognizes repeated Records and fences older attempts.
@@ -428,6 +430,18 @@ impl MemoryStore {
         self.state.lock().has_no_watches = true;
     }
 
+    /// Returns no due watch until [`Self::release_watches`]. A test can then start the next
+    /// Workflow Task of a parked run itself.
+    pub fn hold_watches(&self) {
+        self.state.lock().holds_watches = true;
+    }
+
+    /// Ends [`Self::hold_watches`].
+    pub fn release_watches(&self) {
+        self.state.lock().holds_watches = false;
+        self.changed();
+    }
+
     /// Returns the request of each read, oldest first. It includes the reads that still wait.
     pub fn reads(&self) -> Vec<ReadRecordsRequest> {
         self.state.lock().reads.requests.clone()
@@ -660,6 +674,9 @@ impl State {
         &mut self,
         request: &PollWatchesRequest,
     ) -> Result<Vec<DueWatch>, Option<Instant>> {
+        if self.holds_watches {
+            return Err(None);
+        }
         let redeliver_after = request.redeliver_after.unwrap_or_default().try_into();
         let redeliver_after: Duration = redeliver_after.expect("The runtime checks the time");
         let now = Instant::now();

@@ -44,8 +44,8 @@ use crate::{
             },
             nondeterminism,
             streams::{
-                PeekedMarker, StreamEffect, StreamKey, StreamResolution, WorkflowStreamState,
-                WorkflowTask, key as stream_key,
+                PeekedMarker, StreamEffect, StreamKey, StreamResolution, WAKE_UPDATE,
+                WorkflowStreamState, WorkflowTask, key as stream_key,
                 manager::{Outcome, StreamCall},
                 peeked_marker, peeked_read_marker,
             },
@@ -74,12 +74,13 @@ use temporalio_common::{
             workflow_activation::{
                 self, NotifyHasPatch, UpdateRandomSeed, WorkflowActivation, workflow_activation_job,
             },
-            workflow_commands::{ContinueAsNewWorkflowExecution, update_response},
+            workflow_commands::{ContinueAsNewWorkflowExecution, UpdateResponse, update_response},
         },
         temporal::api::{
             command::v1::{Command as ProtoCommand, command::Attributes as ProtoCmdAttrs},
             common::v1::SearchAttributes,
             enums::v1::EventType,
+            failure::v1::Failure,
             history::v1::{HistoryEvent, history_event},
             protocol::v1::{Message as ProtocolMessage, message::SequencingId},
             sdk::v1::WorkflowTaskCompletedMetadata,
@@ -200,6 +201,9 @@ pub(crate) struct WorkflowMachines {
     /// Messages generated while processing the current workflow task, which will be sent in the
     /// next WFT response. Keyed by message id.
     message_outbox: VecDeque<ProtocolMessage>,
+    /// The rejections of wakes from a Stream notifier. Unlike the messages in the outbox, they
+    /// don't end the wait for Records.
+    wake_rejections: Vec<ProtocolMessage>,
 
     /// Information about patch markers we have already seen while replaying history
     encountered_patch_markers: HashMap<String, ChangeInfo>,
@@ -394,6 +398,7 @@ impl WorkflowMachines {
             commands: Default::default(),
             current_wf_task_commands: Default::default(),
             message_outbox: Default::default(),
+            wake_rejections: vec![],
             encountered_patch_markers: Default::default(),
             local_activity_data: LocalActivityData::default(),
             streams,
@@ -685,6 +690,7 @@ impl WorkflowMachines {
     fn has_output(&self) -> bool {
         self.has_reportable_commands()
             || !self.message_outbox.is_empty()
+            || !self.wake_rejections.is_empty()
             || self.streams.needs_completion_markers()
             || self.has_read_marker()
     }
@@ -1262,8 +1268,9 @@ impl WorkflowMachines {
         self.release_held_local_activity_resolutions_if_idle()?;
         self.replay_stream_reads()?;
 
+        // The server can also drop a Workflow Task that only wakes the run.
         let pending_jobs = self.drive_me.peek_pending_jobs();
-        if !self.replaying && !pending_jobs.is_empty() {
+        if !self.replaying && !(pending_jobs.is_empty() && self.wake_rejections.is_empty()) {
             self.update_only_task = !Self::has_non_update_jobs(pending_jobs);
         }
         // Wait until marker lookahead is applied before starting LAs and Stream commands without
@@ -1574,6 +1581,7 @@ impl WorkflowMachines {
                 } else {
                     return Err(fatal!("{SEQIDERR}"));
                 };
+                let wakes = ur.name() == WAKE_UPDATE;
                 let um = UpdateMachine::init(
                     message.id,
                     message.protocol_instance_id.clone(),
@@ -1581,6 +1589,20 @@ impl WorkflowMachines {
                     ur,
                     self.replaying,
                 );
+                if wakes && let Machines::UpdateMachine(mut update) = um.machine {
+                    let why = "Core rejects each wake for a Stream, so it leaves no event";
+                    let rejected = Failure::application_failure(why.to_string(), true);
+                    let responses = update.handle_response(UpdateResponse {
+                        protocol_instance_id: message.protocol_instance_id,
+                        response: Some(update_response::Response::Rejected(rejected)),
+                    })?;
+                    let messages = responses.into_iter().filter_map(|response| match response {
+                        MachineResponse::IssueNewMessage(message) => Some(message),
+                        _ => None,
+                    });
+                    self.wake_rejections.extend(messages);
+                    return Ok(());
+                }
                 let mk = self.add_new_protocol_machine(um.machine, message.protocol_instance_id);
                 self.process_machine_responses(mk, vec![um.response])?;
             }
@@ -2474,7 +2496,11 @@ impl WFTResponsePreview<'_> {
             .expect("A new Stream marker machine takes its command");
         CommittedWFTResponse {
             commands: me.take_commands_for_report(),
-            messages: me.message_outbox.drain(..).collect(),
+            messages: me
+                .message_outbox
+                .drain(..)
+                .chain(me.wake_rejections.drain(..))
+                .collect(),
             sdk_metadata: me.get_metadata_for_wft_complete(),
         }
     }

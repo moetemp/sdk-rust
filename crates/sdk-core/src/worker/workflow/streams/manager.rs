@@ -10,8 +10,8 @@
 //! The run decides each read call, and the task sends it the response. A subscription has one read
 //! call at a time. If the run starts another one or stops the call, the task drops its future.
 //!
-//! Before the first read from a Store, the task checks with a `poll_watches` call that the Store
-//! has watches. A run with a read can't park without them. All runs of the Worker share the result.
+//! Before the first read from a Store, the task starts the notifier of the Store. A run with a read
+//! can't park without it. All runs of the Worker share the result.
 //!
 //! A replay reads the Records of each read marker again. The task keeps the last page of each
 //! Stream, because the Records of the next markers are often in it too.
@@ -63,13 +63,17 @@
 
 use super::{
     StreamKey, StreamRuntimes,
-    notifier::{NotifierQueue, watch_id},
+    notifier::{ActivityNotifier, Notifier, Notifiers, watch_id},
     recorded,
     replay::ReplayPage,
 };
-use crate::worker::workflow::{
-    LocalResolution, LocalResolutionMsg,
-    workflow_stream::{LocalInput, LocalInputs},
+use crate::worker::{
+    WorkerConfig,
+    client::WorkerClient,
+    workflow::{
+        LocalResolution, LocalResolutionMsg,
+        workflow_stream::{LocalInput, LocalInputs},
+    },
 };
 use futures_util::{
     FutureExt, StreamExt,
@@ -91,14 +95,14 @@ use temporalio_streams::{
     AppendError, AppendReason, ReadError, StreamError, StreamRuntime,
     attempt::attempt_key,
     proto::{
-        AppendRecordsRequest, AppendRecordsResponse, PollWatchesRequest, ReadRecordsRequest,
-        ReadRecordsResponse, StreamRecord, StreamWatch,
+        AppendRecordsRequest, AppendRecordsResponse, ReadRecordsRequest, ReadRecordsResponse,
+        StreamRecord, StreamWatch,
     },
 };
 use tokio::{
     runtime::Handle,
     sync::{
-        Mutex, OnceCell,
+        Mutex,
         mpsc::{self, UnboundedReceiver, UnboundedSender},
     },
     task::AbortHandle,
@@ -189,12 +193,9 @@ pub(crate) enum StreamCall {
 
 /// Starts the tasks of a Worker's runs on the Worker's tokio runtime.
 pub(crate) struct StreamManager {
-    queue: Arc<NotifierQueue>,
+    notifiers: Arc<Notifiers>,
     pub(super) shutdown: CancellationToken,
     runtimes: StreamRuntimes,
-    /// Maps the name of each Store to a cell that is set once the Store has shown that it has
-    /// watches.
-    watch_checks: Arc<HashMap<String, OnceCell<()>>>,
     handle: Handle,
     /// The local inputs of the runs, which receive the results and the heartbeat timeouts.
     pub(super) local_tx: UnboundedSender<LocalInput>,
@@ -203,20 +204,36 @@ pub(crate) struct StreamManager {
 impl StreamManager {
     /// Must be called on the Worker's tokio runtime, which runs the tasks.
     pub(in crate::worker::workflow) fn new(
-        queue: NotifierQueue,
-        runtimes: StreamRuntimes,
+        config: &WorkerConfig,
+        client: &Arc<dyn WorkerClient>,
         local_tx: UnboundedSender<LocalInput>,
         shutdown: CancellationToken,
     ) -> Self {
-        let stores = runtimes.stores();
+        let runtimes = config.stream_runtimes.clone();
+        // A replay Worker has a mock client. It reads no Stream outside History, so it needs no
+        // notifier.
+        let notifiers = runtimes.stores().filter_map(|(store, runtime)| {
+            let notifier = ActivityNotifier::new(
+                client.internal_client()?,
+                config.namespace.clone(),
+                config.task_queue.clone(),
+                (store.clone(), runtime.clone()),
+                shutdown.clone(),
+            );
+            Some((store.clone(), Arc::new(notifier) as Arc<dyn Notifier>))
+        });
         Self {
-            queue: Arc::new(queue),
-            shutdown,
-            watch_checks: Arc::new(stores.map(|name| (name.clone(), OnceCell::new())).collect()),
-            runtimes,
+            notifiers: Arc::new(Notifiers::serve(notifiers)),
+            shutdown: shutdown.clone(),
+            runtimes: runtimes.clone(),
             handle: Handle::current(),
             local_tx,
         }
+    }
+
+    /// Waits until the notifiers have stopped, after the Worker started its shutdown.
+    pub(in crate::worker::workflow) async fn shutdown(&self) {
+        self.notifiers.join().await;
     }
 
     pub(super) fn start(&self, run_id: &str, workflow_id: &str) -> RunCalls {
@@ -226,9 +243,8 @@ impl StreamManager {
             id,
             run_id: run_id.to_string(),
             workflow_id: workflow_id.to_string(),
-            queue: self.queue.clone(),
+            notifiers: self.notifiers.clone(),
             runtimes: self.runtimes.clone(),
-            watch_checks: self.watch_checks.clone(),
             local_tx: self.local_tx.clone(),
             received,
             lines: HashMap::new(),
@@ -352,9 +368,8 @@ struct Task {
     id: u64,
     run_id: String,
     workflow_id: String,
-    queue: Arc<NotifierQueue>,
+    notifiers: Arc<Notifiers>,
     runtimes: StreamRuntimes,
-    watch_checks: Arc<HashMap<String, OnceCell<()>>>,
     local_tx: UnboundedSender<LocalInput>,
     /// The calls that the run sends. The run closes the channel when it stops its Stream work.
     received: UnboundedReceiver<Vec<StreamCall>>,
@@ -479,27 +494,20 @@ impl Task {
         } = read;
         let runtime = self.runtimes.get(&store).cloned();
         let runtime = runtime.expect("The run hands over no read from a Store with no runtime");
-        let (watch_checks, run_id) = (self.watch_checks.clone(), self.run_id.clone());
-        let watch = until.is_none().then(|| StreamWatch {
-            id: watch_id(&self.run_id, &self.workflow_id),
-            notifier: self.queue.notifier(&store),
-        });
+        let run_id = self.run_id.clone();
+        let watch_id = watch_id(&self.run_id, &self.workflow_id);
+        let notifiers = self.notifiers.clone();
         async move {
             let made = async {
                 if let Some(at) = not_before {
                     tokio::time::sleep_until(at.into()).await;
                 }
-                let check = async || {
-                    // A call that wants no watch returns immediately.
-                    let nothing = PollWatchesRequest {
-                        notifier: "check".to_string(),
-                        ..Default::default()
-                    };
-                    runtime.poll_watches(&nothing).await.map(drop)
-                };
-                watch_checks[&store].get_or_try_init(check).await?;
+                let notifier = notifiers.started(&store).await?;
                 let Some(until) = until else {
-                    request.watch = watch;
+                    request.watch = Some(StreamWatch {
+                        id: watch_id,
+                        notifier,
+                    });
                     let read =
                         tokio::time::timeout(LAST_READ_TIMEOUT, runtime.read_records(&request));
                     return read.await.unwrap_or_else(|_| {
@@ -845,13 +853,12 @@ mod tests {
                 id: 0,
                 run_id: "r".to_string(),
                 workflow_id: "w".to_string(),
-                queue: Default::default(),
+                notifiers: Default::default(),
                 runtimes,
                 local_tx,
                 received,
                 lines: HashMap::new(),
                 calls: FuturesUnordered::new(),
-                watch_checks: Default::default(),
                 reads: HashMap::new(),
                 read_calls: FuturesUnordered::new(),
                 replay_pages: HashMap::new(),

@@ -131,9 +131,9 @@ impl StreamRuntimes {
         Ok(self)
     }
 
-    /// Returns the name of each Store.
-    pub(crate) fn stores(&self) -> impl Iterator<Item = &String> {
-        self.runtimes.keys()
+    /// Returns the name and the runtime of each Store.
+    pub(crate) fn stores(&self) -> impl Iterator<Item = (&String, &Arc<StreamRuntime>)> {
+        self.runtimes.iter()
     }
 
     /// Returns the runtime registered under `store`, if any.
