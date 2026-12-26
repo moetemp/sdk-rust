@@ -1,4 +1,5 @@
 mod local_acts;
+mod stream_reads;
 
 use super::{
     Machines, NewMachineWithCommand, TemporalStateMachine,
@@ -43,8 +44,10 @@ use crate::{
             },
             nondeterminism,
             streams::{
-                StreamEffect, StreamKey, WorkflowStreamState, WorkflowTask, key as stream_key,
-                manager::StreamCall, peeked_marker,
+                StreamEffect, StreamKey, StreamResolution, WorkflowStreamState, WorkflowTask,
+                key as stream_key,
+                manager::{Outcome, StreamCall},
+                peeked_marker,
             },
         },
     },
@@ -71,10 +74,7 @@ use temporalio_common::{
             workflow_activation::{
                 self, NotifyHasPatch, UpdateRandomSeed, WorkflowActivation, workflow_activation_job,
             },
-            workflow_commands::{
-                CancelStreamSubscription, ContinueAsNewWorkflowExecution, SubscribeStream,
-                update_response,
-            },
+            workflow_commands::{ContinueAsNewWorkflowExecution, update_response},
         },
         temporal::api::{
             command::v1::{Command as ProtoCommand, command::Attributes as ProtoCmdAttrs},
@@ -211,6 +211,8 @@ pub(crate) struct WorkflowMachines {
     streams: WorkflowStreamState,
     /// Maps the `seq` of each `FlushStream` that waits for its result to its machine.
     stream_flushes: BTreeMap<u32, MachineKey>,
+    /// Maps the `seq` of each Stream subscription to its machine.
+    stream_subscriptions: BTreeMap<u32, MachineKey>,
     /// Lets replay deliver each marker's result in the activation it was originally delivered in.
     activation_order: ActivationOrder,
 
@@ -396,6 +398,7 @@ impl WorkflowMachines {
             local_activity_data: LocalActivityData::default(),
             streams,
             stream_flushes: BTreeMap::new(),
+            stream_subscriptions: BTreeMap::new(),
             activation_order: Default::default(),
             have_seen_terminal_event: false,
             worker_config: basics.worker_config,
@@ -490,6 +493,15 @@ impl WorkflowMachines {
                 }
                 self.local_activity_data.done_executing(seq);
             }
+            LocalResolution::Stream(StreamResolution {
+                outcome:
+                    Outcome::Read {
+                        seq,
+                        call,
+                        response,
+                    },
+                ..
+            }) => self.stream_read_returned(seq, call, response)?,
             LocalResolution::Stream(resolution) => {
                 if let Some((stream, failure)) = self.streams.resolved(resolution) {
                     self.resolve_stream_flushes(Some(&stream), failure)?;
@@ -537,18 +549,25 @@ impl WorkflowMachines {
     }
 
     /// Returns the number of outstanding Local Activities and pending Stream flushes, plus one
-    /// while the run holds appends for `max_pending_append_bytes`. Each of them keeps the Workflow
-    /// Task open.
+    /// while the run holds appends for `max_pending_append_bytes`, and one while the Workflow Task
+    /// waits for a Stream read. Each of them keeps the Workflow Task open.
     pub(crate) fn outstanding_local_work(&self) -> usize {
         let flushes = self.stream_flushes.values();
         let pending = flushes.filter(|mk| {
             matches!(self.machine(**mk), Machines::StreamFlushMachine(m) if m.is_outstanding())
         });
-        self.outstanding_local_activity_count() + pending.count() + self.streams.outstanding()
+        self.outstanding_local_activity_count()
+            + pending.count()
+            + self.streams.outstanding()
+            + usize::from(self.stream_reads_hold_task())
     }
 
     pub(crate) fn streams(&self) -> &WorkflowStreamState {
         &self.streams
+    }
+
+    pub(crate) fn streams_mut(&mut self) -> &mut WorkflowStreamState {
+        &mut self.streams
     }
 
     /// Returns true if the run can start a Local Activity or call a Store now.
@@ -650,9 +669,17 @@ impl WorkflowMachines {
             have_pending_la_resolutions: self.has_pending_la_resolutions(),
             needs_replacement_task: !self.stream_flushes.is_empty()
                 || self.queued_flush_results() > 0
-                || self.streams.needs_next_task(),
+                || self.streams.needs_next_task()
+                || self.stream_reads_need_next_task(),
             me: self,
         }
+    }
+
+    /// Returns true if a completion now would have a command, a message or a Stream marker.
+    fn has_output(&self) -> bool {
+        self.has_reportable_commands()
+            || !self.message_outbox.is_empty()
+            || self.streams.needs_completion_markers()
     }
 
     /// Takes the prepared commands ready to send to the server. Their machine keys stay queued
@@ -1234,6 +1261,11 @@ impl WorkflowMachines {
             }
             self.stream_flushes_go_live()?;
             self.resolve_stream_flushes(None, None)?;
+        }
+        if !self.replaying {
+            let timeout = self.get_started_info();
+            let timeout = timeout.and_then(|info| info.workflow_task_timeout);
+            self.streams.reads.task_went_live(Instant::now(), timeout);
         }
 
         // Only record replay latency if we actually did replay work. This avoids recording
@@ -1869,10 +1901,10 @@ impl WorkflowMachines {
                     );
                 }
                 WFCommandVariant::CompleteWorkflow(attrs) => {
-                    self.add_terminal_command(complete_workflow(attrs), annotations);
+                    self.add_terminal_command(complete_workflow(attrs), annotations)?;
                 }
                 WFCommandVariant::FailWorkflow(attrs) => {
-                    self.add_terminal_command(fail_workflow(attrs), annotations);
+                    self.add_terminal_command(fail_workflow(attrs), annotations)?;
                 }
                 WFCommandVariant::ContinueAsNew(attrs) => {
                     let attrs = self.augment_continue_as_new_with_current_values(attrs);
@@ -1880,10 +1912,10 @@ impl WorkflowMachines {
                         attrs.versioning_intent(),
                         &attrs.task_queue,
                     );
-                    self.add_terminal_command(continue_as_new(attrs, use_compat), annotations);
+                    self.add_terminal_command(continue_as_new(attrs, use_compat), annotations)?;
                 }
                 WFCommandVariant::CancelWorkflow(attrs) => {
-                    self.add_terminal_command(cancel_workflow(attrs), annotations);
+                    self.add_terminal_command(cancel_workflow(attrs), annotations)?;
                 }
                 WFCommandVariant::SetPatchMarker(attrs) => {
                     // Do not create commands for change IDs that we have already created commands
@@ -2051,11 +2083,9 @@ impl WorkflowMachines {
                     self.stream_flushes.insert(seq, mkey);
                     self.process_machine_responses(mkey, responses)?;
                 }
-                WFCommandVariant::SubscribeStream(SubscribeStream { seq, .. })
-                | WFCommandVariant::CancelStreamSubscription(CancelStreamSubscription { seq }) => {
-                    return Err(WFMachinesError::Stream(format!(
-                        "Core can't read a Stream in Workflow code yet (subscription {seq})"
-                    )));
+                WFCommandVariant::SubscribeStream(attrs) => self.subscribe_stream(attrs)?,
+                WFCommandVariant::CancelStreamSubscription(attrs) => {
+                    self.cancel_stream_subscription(attrs.seq)?;
                 }
             }
         }
@@ -2090,7 +2120,7 @@ impl WorkflowMachines {
         &mut self,
         machine: NewMachineWithCommand,
         annotations: CommandAnnotations,
-    ) {
+    ) -> Result<()> {
         let cwfm = self.add_new_command_machine(machine, annotations);
         self.workflow_end_time = Some(SystemTime::now());
         self.current_wf_task_commands.push_back(cwfm);
@@ -2099,6 +2129,7 @@ impl WorkflowMachines {
         self.local_activity_data.indicate_terminating();
         self.streams.end_workflow();
         self.stream_flushes.clear();
+        self.end_stream_subscriptions()
     }
 
     /// Adds the markers with `seq` 0 of a completion before the command that ends the Workflow,
@@ -2358,10 +2389,12 @@ impl WorkflowMachines {
         .count()
     }
 
-    /// Stops the run's Stream work. Each pending `FlushStream` stays unresolved.
+    /// Stops the run's Stream work. Each pending `FlushStream` stays unresolved, and no
+    /// subscription receives another page.
     pub(crate) fn abandon_stream_work(&mut self) {
         self.streams.abandon();
         self.stream_flushes.clear();
+        self.stream_subscriptions.clear();
     }
 }
 
@@ -2387,10 +2420,7 @@ pub(crate) struct CommittedWFTResponse {
 
 impl WFTResponsePreview<'_> {
     pub(crate) fn has_output(&self) -> bool {
-        self.me.has_reportable_commands()
-            || !self.me.message_outbox.is_empty()
-            || self.me.streams.needs_completion_markers()
-            || self.needs_replacement_task
+        self.me.has_output() || self.needs_replacement_task
     }
 
     /// True if the response would have no commands or Stream markers, and all its messages reject

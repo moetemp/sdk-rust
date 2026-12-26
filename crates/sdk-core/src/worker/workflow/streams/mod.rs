@@ -167,12 +167,14 @@
 
 pub(super) mod manager;
 pub(super) mod marker;
+mod reads;
 mod runtimes;
 
 pub(crate) use manager::{StreamManager, StreamResolution};
 #[cfg(test)]
 pub(crate) use marker::marker_details;
-pub(crate) use marker::{append_hash, flush_job, peeked_marker, record_marker};
+pub(crate) use marker::{append_hash, flush_job, peeked_marker, read_failure, record_marker};
+pub(in crate::worker::workflow) use reads::{Reads, Subscription};
 pub use runtimes::{StreamRuntimes, StreamRuntimesError, StreamSettings};
 
 use crate::{
@@ -309,6 +311,8 @@ pub(in crate::worker::workflow) struct ReplayedAppends {
 
 /// A change to the Stream state of a run, from the state machine of a Stream command.
 #[derive(Debug)]
+// An effect is applied once, so its size costs one copy.
+#[allow(clippy::large_enum_variant)]
 pub(in crate::worker::workflow) enum StreamEffect {
     /// A `FlushStream` waits for the appends to its Stream up to `through`.
     ///
@@ -328,6 +332,8 @@ pub(in crate::worker::workflow) enum StreamEffect {
         through: u32,
         flushed: bool,
     },
+    /// A subscription starts or stops a read call.
+    Read(StreamCall),
 }
 
 /// Whether the run still does Stream work.
@@ -371,6 +377,10 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     /// Maps the event id of each marker with `seq` 0 that lookahead found to its data, until
     /// replay creates its machine.
     peeked_markers: BTreeMap<i64, StreamFlushMarkerData>,
+    pub(in crate::worker::workflow) reads: Reads,
+    /// Read calls for the task, until the run sends them. The run doesn't hold them for
+    /// `max_pending_append_bytes`.
+    read_calls: Vec<StreamCall>,
 }
 
 impl WorkflowStreamState {
@@ -399,6 +409,8 @@ impl WorkflowStreamState {
             held_for: None,
             peeked_flushes: BTreeMap::new(),
             peeked_markers: BTreeMap::new(),
+            reads: Reads::default(),
+            read_calls: vec![],
         }
     }
 
@@ -502,6 +514,8 @@ impl WorkflowStreamState {
             Outcome::Failed { flush, error } => {
                 return Some((stream, Some((flush, recorded(&error)))));
             }
+            // It's for the state machine of the subscription.
+            Outcome::Read { .. } => return None,
         };
         let progress = self.streams.get_mut(&stream)?;
         // One call can have several appends, and `seq` is the last one.
@@ -608,6 +622,7 @@ impl WorkflowStreamState {
                     progress.recorded = progress.recorded.max(through);
                 }
             }
+            StreamEffect::Read(call) => self.read_calls.push(call),
         }
         Ok(())
     }
@@ -755,6 +770,7 @@ impl WorkflowStreamState {
         self.replayed = 0;
         self.held_for = None;
         self.peeked_flushes.clear();
+        self.read_calls.clear();
     }
 
     /// Returns 1 while the run holds appends for `max_pending_append_bytes`, and 0 otherwise. The
@@ -863,6 +879,7 @@ impl WorkflowStreamState {
     /// limit, and the failed `FlushStream` tells Workflow code about the refusal.
     pub(crate) fn take_calls(&mut self) -> Vec<StreamCall> {
         let mut calls: Vec<_> = self.calls.drain(..self.replayed).collect();
+        calls.append(&mut self.read_calls);
         self.replayed = 0;
         self.held_for = self.over_limit();
         if self.held_for.is_none() {
@@ -874,16 +891,16 @@ impl WorkflowStreamState {
             .iter()
             .filter_map(|call| match call {
                 StreamCall::Append { seq, .. } => Some(*seq),
-                StreamCall::FlushWaits { .. } => None,
+                _ => None,
             })
             .collect();
         let streams = &self.streams;
         calls.extend(self.calls.extract_if(.., |call| match call {
-            StreamCall::Append { .. } => false,
             StreamCall::FlushWaits { stream, .. } => {
                 let pending = streams.get(stream).and_then(|of| of.pending.front());
                 pending.is_some_and(|(oldest, _)| !held.contains(oldest))
             }
+            _ => false,
         }));
         calls
     }
@@ -1097,7 +1114,9 @@ const MAX_FAILURE_MESSAGE_BYTES: usize = 4096;
 
 /// Converts `error` to the reason and message that a marker records. A message over
 /// [`MAX_FAILURE_MESSAGE_BYTES`] is cut on a character boundary and ends in `...`.
-fn recorded<R: Copy + Into<StreamErrorReason>>(error: &StreamError<R>) -> StreamFailure {
+pub(in crate::worker::workflow) fn recorded<R: Copy + Into<StreamErrorReason>>(
+    error: &StreamError<R>,
+) -> StreamFailure {
     let mut message = error.message.clone();
     if message.len() > MAX_FAILURE_MESSAGE_BYTES {
         let mut end = MAX_FAILURE_MESSAGE_BYTES - "...".len();

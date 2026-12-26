@@ -18,9 +18,10 @@ use temporalio_common::protos::{
     constants::STREAM_FLUSH_MARKER_NAME,
     coresdk::{
         AsJsonPayloadExt, FromJsonPayloadExt,
-        external_data::{StreamFlushMarkerData, stream_flush_marker_data},
+        external_data::{StreamFailure, StreamFlushMarkerData, stream_flush_marker_data},
         workflow_activation::{
-            ResolveStreamFlush, StreamFlushFailure, StreamFlushed, resolve_stream_flush,
+            ResolveStreamFlush, StreamFlushFailure, StreamFlushed, StreamReadFailure,
+            resolve_stream_flush,
         },
     },
     temporal::api::{
@@ -44,10 +45,8 @@ pub(crate) fn flush_job(data: &StreamFlushMarkerData) -> ResolveStreamFlush {
             })
         }
         stream_flush_marker_data::Result::Failure(failure) => {
-            let reason = StreamErrorReason::from_str_name(&failure.reason)
-                .expect("The decode of a marker checks the reason of each failure");
             resolve_stream_flush::Status::Failed(StreamFlushFailure {
-                reason: reason.into(),
+                reason: reason_of(failure).into(),
                 message: failure.message.clone(),
             })
         }
@@ -56,6 +55,19 @@ pub(crate) fn flush_job(data: &StreamFlushMarkerData) -> ResolveStreamFlush {
         seq: data.seq,
         status,
     }
+}
+
+/// Builds the failure of a read that Workflow code receives.
+pub(crate) fn read_failure(failure: &StreamFailure) -> StreamReadFailure {
+    StreamReadFailure {
+        reason: reason_of(failure).into(),
+        message: failure.message.clone(),
+    }
+}
+
+fn reason_of(failure: &StreamFailure) -> StreamErrorReason {
+    StreamErrorReason::from_str_name(&failure.reason)
+        .expect("The decode of a marker checks the reason of each failure")
 }
 
 /// Builds the marker command that records `data`.

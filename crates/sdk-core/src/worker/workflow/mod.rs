@@ -1587,6 +1587,7 @@ fn validate_completion(
                 commands,
                 used_flags: success.used_internal_flags,
                 versioning_behavior: success.versioning_behavior.try_into().unwrap_or_default(),
+                awaited_subscriptions: success.awaited_subscriptions.map(|awaited| awaited.seqs),
             })
         }
         Some(workflow_activation_completion::Status::Failed(failure)) => {
@@ -1611,6 +1612,8 @@ enum ValidatedCompletion {
         commands: Vec<WFCommand>,
         used_flags: Vec<u32>,
         versioning_behavior: VersioningBehavior,
+        /// The Stream subscriptions that Workflow code awaits. `None` keeps the last list.
+        awaited_subscriptions: Option<Vec<u32>>,
     },
     Fail {
         run_id: String,

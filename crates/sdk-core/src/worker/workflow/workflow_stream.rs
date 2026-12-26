@@ -345,11 +345,13 @@ impl WFStream {
                     commands,
                     used_flags,
                     versioning_behavior,
+                    awaited_subscriptions,
                     ..
                 } => match rh.successful_completion(
                     commands,
                     used_flags,
                     versioning_behavior,
+                    awaited_subscriptions,
                     complete.response_tx,
                     false,
                 ) {

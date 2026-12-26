@@ -76,7 +76,7 @@ use temporalio_streams::{
 use tokio::sync::Semaphore;
 use tonic::IntoRequest;
 
-const STORE: &str = "mem";
+pub(super) const STORE: &str = "mem";
 
 /// The Workflow Task timeout of most tests. It has this value for two reasons:
 ///
@@ -84,7 +84,7 @@ const STORE: &str = "mem";
 ///   the default of 10 seconds.
 /// - If a Workflow Task is lost, the server schedules it again after this timeout, which is before
 ///   [`bounded`] fails the test.
-const TASK_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const TASK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The Workflow Task timeout of the tests that wait for a Workflow Task heartbeat.
 ///
@@ -93,7 +93,7 @@ const TASK_TIMEOUT: Duration = Duration::from_secs(30);
 /// append another attempt.
 const HEARTBEAT_TASK_TIMEOUT: Duration = Duration::from_secs(20);
 
-fn append(seq: u32, id: &str) -> Command {
+pub(super) fn append(seq: u32, id: &str) -> Command {
     append_cmd(STORE, seq, id)
 }
 
@@ -111,7 +111,7 @@ fn append_bodies(bodies: Vec<Payload>) -> Command {
     command.into()
 }
 
-fn flush(seq: u32, id: &str) -> Command {
+pub(super) fn flush(seq: u32, id: &str) -> Command {
     flush_cmd(STORE, seq, id)
 }
 
@@ -120,11 +120,11 @@ fn local_activity(seq: u32) -> Command {
     schedule_local_activity_cmd(seq, &seq.to_string(), cancel, Duration::from_secs(60))
 }
 
-fn complete() -> Command {
+pub(super) fn complete() -> Command {
     CompleteWorkflowExecution { result: None }.into()
 }
 
-fn respond_to_update(id: &str, response: update_response::Response) -> Command {
+pub(super) fn respond_to_update(id: &str, response: update_response::Response) -> Command {
     UpdateResponse {
         protocol_instance_id: id.to_string(),
         response: Some(response),
@@ -132,17 +132,17 @@ fn respond_to_update(id: &str, response: update_response::Response) -> Command {
     .into()
 }
 
-fn reject(update: &str) -> Command {
+pub(super) fn reject(update: &str) -> Command {
     let rejected = update_response::Response::Rejected(Failure::default());
     respond_to_update(update, rejected)
 }
 
-fn accept(update: &str) -> Command {
+pub(super) fn accept(update: &str) -> Command {
     respond_to_update(update, update_response::Response::Accepted(()))
 }
 
 /// Completes the accepted Update `update`.
-fn complete_update(update: &str) -> Command {
+pub(super) fn complete_update(update: &str) -> Command {
     let completed = update_response::Response::Completed(Payload::default());
     respond_to_update(update, completed)
 }
@@ -186,7 +186,9 @@ fn completes_after(
 }
 
 /// Returns Worker runtimes that serve each Store under its name.
-fn runtimes<const N: usize>(stores: [(&str, Arc<dyn StreamStore>); N]) -> StreamRuntimes {
+pub(super) fn runtimes<const N: usize>(
+    stores: [(&str, Arc<dyn StreamStore>); N],
+) -> StreamRuntimes {
     let stores = stores.map(|(name, store)| {
         let runtime = StreamRuntime::new(store, StoreLimits::default());
         (name.to_string(), Arc::new(runtime))
@@ -195,7 +197,7 @@ fn runtimes<const N: usize>(stores: [(&str, Arc<dyn StreamStore>); N]) -> Stream
 }
 
 /// Returns a starter for a Workflow whose Worker has `runtimes`.
-fn starter(name: &str, runtimes: StreamRuntimes) -> CoreWfStarter {
+pub(super) fn starter(name: &str, runtimes: StreamRuntimes) -> CoreWfStarter {
     let mut starter = CoreWfStarter::new(name);
     starter.workflow_options.task_timeout = Some(TASK_TIMEOUT);
     starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
@@ -207,7 +209,7 @@ async fn start(name: &str, ids: &[&str]) -> (Arc<MemoryStore>, TestRun) {
     start_with(name, ids, StreamSettings::default(), TASK_TIMEOUT).await
 }
 
-async fn start_with(
+pub(super) async fn start_with(
     name: &str,
     ids: &[&str],
     settings: StreamSettings,
@@ -221,7 +223,7 @@ async fn start_with(
 }
 
 /// Awaits `run`, and fails a stuck test after 60 seconds.
-async fn bounded<T>(run: impl Future<Output = T>) -> T {
+pub(super) async fn bounded<T>(run: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(60), run)
         .await
         .expect("The test is stuck")
@@ -229,7 +231,7 @@ async fn bounded<T>(run: impl Future<Output = T>) -> T {
 
 /// Returns the next activation of `worker`, and prints it. If a test gets stuck, its output shows
 /// how far the run got.
-async fn poll(worker: &Worker) -> WorkflowActivation {
+pub(super) async fn poll(worker: &Worker) -> WorkflowActivation {
     let activation = bounded(worker.poll_workflow_activation()).await.unwrap();
     println!("{activation}");
     activation
@@ -255,16 +257,16 @@ async fn step(
 
 /// A Workflow on the dev server, with the Worker that runs it. The test takes the place of lang, so
 /// it polls each activation and completes it with commands.
-struct TestRun {
-    starter: CoreWfStarter,
-    core: Arc<Worker>,
+pub(super) struct TestRun {
+    pub(super) starter: CoreWfStarter,
+    pub(super) core: Arc<Worker>,
     client: Client,
     handle: UntypedWorkflowHandle<Client>,
-    run_id: String,
+    pub(super) run_id: String,
 }
 
 impl TestRun {
-    async fn start(mut starter: CoreWfStarter) -> Self {
+    pub(super) async fn start(mut starter: CoreWfStarter) -> Self {
         let core = starter.get_core_worker().await;
         let client = starter.get_core_client().await;
         let run_id = starter.start_wf().await;
@@ -278,7 +280,7 @@ impl TestRun {
         }
     }
 
-    async fn poll(&self) -> WorkflowActivation {
+    pub(super) async fn poll(&self) -> WorkflowActivation {
         poll(&self.core).await
     }
 
@@ -377,7 +379,7 @@ impl TestRun {
         self.core.complete_activity_task(done).await.unwrap();
     }
 
-    async fn signal(&self, name: &str) {
+    pub(super) async fn signal(&self, name: &str) {
         let options = WorkflowSignalOptions::default();
         self.handle
             .signal(UntypedSignal::new(name), RawValue::empty(), options)
@@ -386,7 +388,7 @@ impl TestRun {
     }
 
     /// Sends Update `name`, which is also its id, and waits for its result.
-    async fn update(&self, name: &str) -> Result<RawValue, WorkflowUpdateError> {
+    pub(super) async fn update(&self, name: &str) -> Result<RawValue, WorkflowUpdateError> {
         let mut options = WorkflowExecuteUpdateOptions::default();
         options.update_id = Some(name.to_string());
         let update = UntypedUpdate::new(name);
@@ -409,20 +411,20 @@ impl TestRun {
         }
     }
 
-    async fn query(&self) {
+    pub(super) async fn query(&self) {
         let query = UntypedQuery::<UntypedWorkflow>::new("q");
         let options = WorkflowQueryOptions::default();
         let answer = self.handle.query(query, RawValue::empty(), options);
         bounded(answer).await.unwrap();
     }
 
-    async fn history(&self) -> History {
+    pub(super) async fn history(&self) -> History {
         self.starter.get_history().await
     }
 
     /// Waits until the History has `count` events of `event_type`. The fetch long-polls the server
     /// for each new event.
-    async fn wait_for_events(&self, event_type: EventType, count: usize) {
+    pub(super) async fn wait_for_events(&self, event_type: EventType, count: usize) {
         let options = WorkflowFetchHistoryOptions::builder()
             .wait_new_event(true)
             .build();
@@ -436,22 +438,23 @@ impl TestRun {
 }
 
 /// Returns the reason of the eviction in `activation`, if it has one.
-fn eviction_reason(activation: &WorkflowActivation) -> Option<EvictionReason> {
+pub(super) fn eviction_reason(activation: &WorkflowActivation) -> Option<EvictionReason> {
     match &activation.jobs[0].variant {
         Some(Job::RemoveFromCache(eviction)) => Some(eviction.reason()),
         _ => None,
     }
 }
 
-fn is_eviction(activation: &WorkflowActivation) -> bool {
+pub(super) fn is_eviction(activation: &WorkflowActivation) -> bool {
     eviction_reason(activation).is_some()
 }
 
-/// Returns a short name for `job`, such as `init`, `flush 3`, `local 2` or `signal go`.
+/// Returns a short name for `job`, such as `init`, `flush 3`, `read 1`, `local 2` or `signal go`.
 fn job_name(job: &Job) -> String {
     match job {
         Job::InitializeWorkflow(_) => "init".to_string(),
         Job::ResolveStreamFlush(flush) => format!("flush {}", flush.seq),
+        Job::ResolveStreamRead(read) => format!("read {}", read.seq),
         Job::ResolveActivity(local) => format!("local {}", local.seq),
         Job::FireTimer(timer) => format!("timer {}", timer.seq),
         Job::SignalWorkflow(signal) => format!("signal {}", signal.signal_name),
@@ -464,7 +467,7 @@ fn job_name(job: &Job) -> String {
 }
 
 /// Returns the [`job_name`] of each job of `activation`.
-fn summary(activation: &WorkflowActivation) -> Vec<String> {
+pub(super) fn summary(activation: &WorkflowActivation) -> Vec<String> {
     let jobs = activation
         .jobs
         .iter()
@@ -472,7 +475,7 @@ fn summary(activation: &WorkflowActivation) -> Vec<String> {
     jobs.map(job_name).collect()
 }
 
-fn summaries(activations: &[WorkflowActivation]) -> Vec<Vec<String>> {
+pub(super) fn summaries(activations: &[WorkflowActivation]) -> Vec<Vec<String>> {
     activations.iter().map(summary).collect()
 }
 
@@ -506,7 +509,7 @@ fn failure_of(result: &ResolveStreamFlush) -> (Reason, &str) {
     (failure.reason(), &failure.message)
 }
 
-fn count_of(history: &History, event_type: EventType) -> usize {
+pub(super) fn count_of(history: &History, event_type: EventType) -> usize {
     let events = history.events.iter();
     events
         .filter(|event| event.event_type() == event_type)
@@ -514,7 +517,7 @@ fn count_of(history: &History, event_type: EventType) -> usize {
 }
 
 /// Returns the cause and the failure message of the only failed Workflow Task in `history`.
-fn task_failure(history: &History) -> (WorkflowTaskFailedCause, String) {
+pub(super) fn task_failure(history: &History) -> (WorkflowTaskFailedCause, String) {
     let events = history.events.iter();
     let mut failures = events.filter_map(|event| match &event.attributes {
         Some(Attributes::WorkflowTaskFailedEventAttributes(failed)) => Some(failed),

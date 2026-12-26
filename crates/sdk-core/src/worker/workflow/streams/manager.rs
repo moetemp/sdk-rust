@@ -1,11 +1,19 @@
-//! Calls the Store for the Stream appends of a Worker's runs.
+//! Calls the Store for the Stream appends and reads of a Worker's runs.
 //!
-//! Each run that appends has a tokio task, so a slow Store doesn't block the thread that drives
-//! the runs. The task has a queue for each Stream, with the appends that the Store hasn't written
-//! yet. It calls [`StreamRuntime::append_records`] for the front of each queue, and tells the run
-//! which appends the Store wrote.
+//! Each run that appends or reads has a tokio task, so a slow Store doesn't block the thread that
+//! drives the runs. The task has a queue for each Stream, with the appends that the Store hasn't
+//! written yet. It calls [`StreamRuntime::append_records`] for the front of each queue, and tells
+//! the run which appends the Store wrote.
 //!
-//! # Calls
+//! # Reads
+//!
+//! The run decides each read call, and the task sends it the response. A subscription has one read
+//! call at a time. If the run starts another one or stops the call, the task drops its future.
+//!
+//! Before the first read from a Store, the task checks with a `poll_watches` call that the Store
+//! has watches. A run with a read can't park without them. All runs of the Worker share the result.
+//!
+//! # Appends
 //!
 //! The task makes one call at a time for each Stream. A call has the Records of the oldest append
 //! in the queue, and of each append after it up to the first one that doesn't fit. An append fits
@@ -55,7 +63,11 @@ use crate::worker::workflow::{
     LocalResolution, LocalResolutionMsg,
     workflow_stream::{LocalInput, LocalInputs},
 };
-use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use futures_util::{
+    FutureExt, StreamExt,
+    future::{self, Abortable, BoxFuture},
+    stream::FuturesUnordered,
+};
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     future::pending,
@@ -67,13 +79,19 @@ use std::{
     time::Duration,
 };
 use temporalio_streams::{
-    AppendError, AppendReason, StreamError, StreamRuntime,
+    AppendError, AppendReason, ReadError, StreamError, StreamRuntime,
     attempt::attempt_key,
-    proto::{AppendRecordsRequest, AppendRecordsResponse},
+    proto::{
+        AppendRecordsRequest, AppendRecordsResponse, PollWatchesRequest, ReadRecordsRequest,
+        ReadRecordsResponse,
+    },
 };
 use tokio::{
     runtime::Handle,
-    sync::mpsc::{self, UnboundedReceiver, UnboundedSender},
+    sync::{
+        OnceCell,
+        mpsc::{self, UnboundedReceiver, UnboundedSender},
+    },
     task::AbortHandle,
     time::Instant,
 };
@@ -102,6 +120,26 @@ pub(crate) enum Outcome {
     /// `FlushStream` with a higher `seq` started to wait after the failure, and it receives a
     /// separate result.
     Failed { flush: u32, error: AppendError },
+    /// The Store responded to read call `call` of subscription `seq`.
+    Read {
+        seq: u32,
+        call: u32,
+        response: Result<ReadRecordsResponse, ReadError>,
+    },
+}
+
+/// A read call of a subscription.
+#[derive(Debug)]
+pub(in crate::worker::workflow) struct ReadCall {
+    pub(in crate::worker::workflow) seq: u32,
+    /// The number of the call. The run ignores the response to an older call.
+    pub(in crate::worker::workflow) call: u32,
+    pub(in crate::worker::workflow) store: String,
+    pub(in crate::worker::workflow) request: ReadRecordsRequest,
+    /// When the task makes the call, or now.
+    pub(in crate::worker::workflow) not_before: Option<std::time::Instant>,
+    /// Until when the Store waits for a Record.
+    pub(in crate::worker::workflow) until: std::time::Instant,
 }
 
 /// A call that the run sends to its task, in command order.
@@ -122,11 +160,18 @@ pub(crate) enum StreamCall {
         flush: u32,
         through: u32,
     },
+    /// Makes a read call. It replaces the last call of the subscription.
+    Read(ReadCall),
+    /// Drops the read call of subscription `seq`.
+    StopRead { seq: u32 },
 }
 
 /// Starts the tasks of a Worker's runs on the Worker's tokio runtime.
 pub(crate) struct StreamManager {
     runtimes: StreamRuntimes,
+    /// Maps the name of each Store to a cell that is set once the Store has shown that it has
+    /// watches.
+    watch_checks: Arc<HashMap<String, OnceCell<()>>>,
     handle: Handle,
     /// The local inputs of the runs, which receive the results and the heartbeat timeouts.
     pub(super) local_tx: UnboundedSender<LocalInput>,
@@ -138,7 +183,9 @@ impl StreamManager {
         runtimes: StreamRuntimes,
         local_tx: UnboundedSender<LocalInput>,
     ) -> Self {
+        let stores = runtimes.stores();
         Self {
+            watch_checks: Arc::new(stores.map(|name| (name.clone(), OnceCell::new())).collect()),
             runtimes,
             handle: Handle::current(),
             local_tx,
@@ -152,10 +199,13 @@ impl StreamManager {
             id,
             run_id: run_id.to_string(),
             runtimes: self.runtimes.clone(),
+            watch_checks: self.watch_checks.clone(),
             local_tx: self.local_tx.clone(),
             received,
             lines: HashMap::new(),
             calls: FuturesUnordered::new(),
+            reads: HashMap::new(),
+            read_calls: FuturesUnordered::new(),
         };
         let task = self.handle.spawn(task.run());
         RunCalls {
@@ -268,6 +318,7 @@ struct Task {
     id: u64,
     run_id: String,
     runtimes: StreamRuntimes,
+    watch_checks: Arc<HashMap<String, OnceCell<()>>>,
     local_tx: UnboundedSender<LocalInput>,
     /// The calls that the run sends. The run closes the channel when it stops its Stream work.
     received: UnboundedReceiver<Vec<StreamCall>>,
@@ -275,6 +326,10 @@ struct Task {
     lines: HashMap<StreamKey, Line>,
     /// The calls that wait for a response, at most one for each Stream.
     calls: FuturesUnordered<BoxFuture<'static, (StreamKey, Response)>>,
+    /// Maps the `seq` of each subscription that read to its last read call.
+    reads: HashMap<u32, future::AbortHandle>,
+    /// The read calls that wait for a response.
+    read_calls: FuturesUnordered<Abortable<BoxFuture<'static, (StreamKey, Outcome)>>>,
 }
 
 impl Task {
@@ -291,6 +346,12 @@ impl Task {
                 biased;
                 calls = self.received.recv() => self.take(calls.unwrap_or_default()),
                 Some((stream, response)) = self.calls.next() => self.responded(&stream, response),
+                Some(read) = self.read_calls.next() => {
+                    // A read that the run stopped has no result.
+                    if let Ok((stream, outcome)) = read {
+                        send(&self.local_tx, &self.run_id, self.id, &stream, outcome);
+                    }
+                }
                 stream = retry => self.line(&stream).retry_at = None,
                 stream = outage => self.outage(&stream),
             }
@@ -325,7 +386,72 @@ impl Task {
                         line.retry_at = None;
                     }
                 }
+                StreamCall::Read(read) => {
+                    let (abort, registration) = future::AbortHandle::new_pair();
+                    if let Some(replaced) = self.reads.insert(read.seq, abort) {
+                        replaced.abort();
+                    }
+                    let read = self.read(read).boxed();
+                    self.read_calls.push(Abortable::new(read, registration));
+                }
+                StreamCall::StopRead { seq } => {
+                    if let Some(stopped) = self.reads.remove(&seq) {
+                        stopped.abort();
+                    }
+                }
             }
+        }
+    }
+
+    /// Makes a read call, and returns its result with the Stream.
+    fn read(&self, read: ReadCall) -> impl Future<Output = (StreamKey, Outcome)> + use<> {
+        let ReadCall {
+            seq,
+            call,
+            store,
+            mut request,
+            not_before,
+            until,
+        } = read;
+        let runtime = self.runtimes.get(&store).cloned();
+        let runtime = runtime.expect("The run hands over no read from a Store with no runtime");
+        let (watch_checks, run_id) = (self.watch_checks.clone(), self.run_id.clone());
+        async move {
+            let made = async {
+                if let Some(at) = not_before {
+                    tokio::time::sleep_until(at.into()).await;
+                }
+                let check = async || {
+                    // A call that wants no watch returns immediately.
+                    let nothing = PollWatchesRequest {
+                        notifier: "check".to_string(),
+                        ..Default::default()
+                    };
+                    runtime.poll_watches(&nothing).await.map(drop)
+                };
+                watch_checks[&store].get_or_try_init(check).await?;
+                let wait = until.saturating_duration_since(std::time::Instant::now());
+                request.wait = wait.try_into().ok();
+                runtime.read_records(&request).await
+            };
+            let response = AssertUnwindSafe(made).catch_unwind().await;
+            let response = response.unwrap_or_else(|_| {
+                warn!(
+                    run_id = %run_id,
+                    store = %store,
+                    stream_id = %request.stream_id,
+                    "The Store panicked in a Stream read"
+                );
+                Err(StreamError::store_corrupt(
+                    "The Store panicked in this read",
+                ))
+            });
+            let outcome = Outcome::Read {
+                seq,
+                call,
+                response,
+            };
+            ((store, request.stream_id), outcome)
         }
     }
 
@@ -645,6 +771,9 @@ mod tests {
                 received,
                 lines: HashMap::new(),
                 calls: FuturesUnordered::new(),
+                watch_checks: Default::default(),
+                reads: HashMap::new(),
+                read_calls: FuturesUnordered::new(),
             };
             let mut streams = HashMap::from(ids.map(|id| (id, Seen::default())));
             let mut requests = HashMap::new();
@@ -784,6 +913,7 @@ mod tests {
                         match resolution.outcome {
                             Outcome::Written { seq, .. } => Ok(seq),
                             Outcome::Failed { flush, error } => Err((flush, error.reason)),
+                            Outcome::Read { .. } => panic!("seed {seed}: the run reads nothing"),
                         }
                     })
                     .collect();
