@@ -61,6 +61,9 @@ pub(in crate::worker::workflow) enum TaskEnd {
     /// The Workflow Task took too long, or Core can't read at all. Core makes no last read and asks
     /// for a new Workflow Task.
     Limit,
+    /// A Timer that waits for the completion is due. It fires immediately after the completion and
+    /// starts the next Workflow Task. So Core makes no last read, and asks for nothing.
+    DueTimer,
     /// Something else waits for the completion. Core makes the last reads now. If one finds a
     /// Record, Core asks for a new Workflow Task and delivers it there.
     Hurry,

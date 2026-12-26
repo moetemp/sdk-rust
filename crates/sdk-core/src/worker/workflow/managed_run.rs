@@ -1028,10 +1028,13 @@ impl ManagedRun {
                 if let Some(waiting) = self.waiting_on_la.take() {
                     waiting.hb_timeout_handle.abort();
                 }
+                // A due Timer starts the next Workflow Task, so this completion asks for none.
+                let heartbeats =
+                    completing_heartbeat_autocomplete && !self.wfm.machines.held_timer_is_due();
                 Ok(Some(self.prepare_complete_resp(
                     completion.resp_chan,
                     data,
-                    completing_heartbeat_autocomplete,
+                    heartbeats,
                 )))
             }
             Ok(Some((deadline, wft_timeout))) => {

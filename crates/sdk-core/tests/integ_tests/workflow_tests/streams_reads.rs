@@ -17,7 +17,7 @@ use std::{
     mem,
     ops::Deref,
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use temporalio_client::UntypedWorkflow;
 use temporalio_common::{
@@ -35,8 +35,8 @@ use temporalio_common::{
                 workflow_activation_job::Variant as Job,
             },
             workflow_commands::{
-                CancelStreamSubscription, ModifyWorkflowProperties, StartTimer, SubscribeStream,
-                workflow_command::Variant as Command,
+                CancelStreamSubscription, CancelTimer, ModifyWorkflowProperties, StartTimer,
+                SubscribeStream, workflow_command::Variant as Command,
             },
             workflow_completion::{
                 AwaitedSubscriptions, Success, WorkflowActivationCompletion,
@@ -1695,4 +1695,75 @@ async fn a_page_after_a_wake_sends_the_held_appends_first() {
     let woken = drive(&run.lang, code).await;
     assert_eq!(summaries(&woken), [["init"], ["read 1"], ["flush 1"]]);
     assert_eq!(store.bodies("out"), [1, 2]);
+}
+
+fn start_timer(seq: u32, time: Duration) -> Command {
+    StartTimer {
+        seq,
+        start_to_fire_timeout: Some(time.try_into().unwrap()),
+    }
+    .into()
+}
+
+// A Timer that limits a read fires at the time that Workflow code asked for, although its command
+// waits for the read.
+//
+// The read window is longer than the Timer. When the Timer is due, Core completes the Workflow Task
+// with a Timer of 0 seconds. That Timer starts the next Workflow Task, so Core asks for no other
+// one and leaves no watch.
+#[tokio::test]
+async fn a_timer_that_limits_a_read_fires_on_time() {
+    let (store, run) = start_with_window("read_timer", &["s"], LONG_WINDOW, TASK_TIMEOUT).await;
+    let time = Duration::from_millis(1500);
+    let activations = drive(&run.lang, |activation| match &summary(activation)[0][..] {
+        "init" => turn([subscribe(1, "s"), start_timer(1, time)], [1]),
+        _ => turn([complete()], []),
+    })
+    .await;
+
+    assert_eq!(summaries(&activations), [["init"], ["timer 1"]]);
+    assert!(store.watches().is_empty());
+    let history = run.history().await;
+    let types = history.events.iter().map(|event| event.event_type());
+    let expected = [
+        EventType::WorkflowTaskStarted,
+        EventType::WorkflowTaskCompleted,
+        EventType::TimerStarted,
+        EventType::TimerFired,
+        EventType::WorkflowTaskScheduled,
+    ];
+    assert_eq!(Vec::from_iter(types)[2..7], expected);
+    let at = |index: usize| -> SystemTime {
+        let time = history.events[index].event_time.unwrap();
+        time.try_into().unwrap()
+    };
+    let held = at(3).duration_since(at(2)).unwrap();
+    // The Worker and the server measure the time from slightly different points.
+    assert!(held >= time - Duration::from_millis(100), "{held:?}");
+    let Some(Attributes::TimerStartedEventAttributes(timer)) = &history.events[4].attributes else {
+        panic!("expected a Timer, found {:?}", history.events[4]);
+    };
+    let left = timer.start_to_fire_timeout.unwrap();
+    assert_eq!(left, prost_types::Duration::default());
+}
+
+// A Timer that Workflow code cancelled in the same Workflow Task doesn't count. Otherwise the run
+// would park with no watch, and nothing would wake it.
+#[tokio::test]
+async fn a_cancelled_timer_does_not_end_a_read() {
+    let window = Duration::from_millis(1500);
+    let (store, run) = start_with_window("read_no_timer", &["s"], window, TASK_TIMEOUT).await;
+    store.append_from_client("s", [1]);
+    let code = |activation: &WorkflowActivation| match &summary(activation)[0][..] {
+        "init" => {
+            let timer = start_timer(1, Duration::from_millis(500));
+            turn([subscribe(1, "s"), timer], [1])
+        }
+        _ => turn([CancelTimer { seq: 1 }.into()], [1]),
+    };
+    steps_until_parked(&run, 2, 1, code).await;
+
+    assert_eq!(store.watches(), [watch_after(&run, &store, "s", 0)]);
+    let history = run.history().await;
+    assert_eq!(count_of(&history, EventType::TimerStarted), 0);
 }

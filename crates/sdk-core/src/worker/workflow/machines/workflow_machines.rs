@@ -204,6 +204,8 @@ pub(crate) struct WorkflowMachines {
     /// The rejections of wakes from a Stream notifier. Unlike the messages in the outbox, they
     /// don't end the wait for Records.
     wake_rejections: Vec<ProtocolMessage>,
+    /// The Timers that Workflow code started in the live Workflow Task.
+    held_timers: HashMap<MachineKey, HeldTimer>,
 
     /// Information about patch markers we have already seen while replaying history
     encountered_patch_markers: HashMap<String, ChangeInfo>,
@@ -226,6 +228,12 @@ pub(crate) struct WorkflowMachines {
     /// Metrics context
     pub(crate) metrics: MetricsContext,
     worker_config: Arc<WorkerConfig>,
+}
+
+/// A Timer whose command waits for the end of the Workflow Task.
+struct HeldTimer {
+    issued_at: Instant,
+    time: Duration,
 }
 
 #[derive(Debug)]
@@ -399,6 +407,7 @@ impl WorkflowMachines {
             current_wf_task_commands: Default::default(),
             message_outbox: Default::default(),
             wake_rejections: vec![],
+            held_timers: HashMap::new(),
             encountered_patch_markers: Default::default(),
             local_activity_data: LocalActivityData::default(),
             streams,
@@ -1851,11 +1860,18 @@ impl WorkflowMachines {
             match variant {
                 WFCommandVariant::AddTimer(attrs) => {
                     let seq = attrs.seq;
-                    self.add_cmd_to_wf_task(
+                    let time = attrs.start_to_fire_timeout;
+                    let mkey = self.add_cmd_to_wf_task(
                         new_timer(attrs, annotations.clone()),
                         annotations,
                         CommandID::Timer(seq).into(),
                     );
+                    if !self.replaying
+                        && let Some(Ok(time)) = time.map(TryInto::try_into)
+                    {
+                        let issued_at = Instant::now();
+                        self.held_timers.insert(mkey, HeldTimer { issued_at, time });
+                    }
                 }
                 WFCommandVariant::UpsertSearchAttributes(attrs) => {
                     self.drive_me
@@ -2494,6 +2510,7 @@ impl WFTResponsePreview<'_> {
         if !self.needs_replacement_task {
             me.streams.reads.end_window();
         }
+        me.shorten_held_timers();
         // `prepare_commands` runs after every activation, even when the Workflow Task stays open.
         // Only a completion that will be sent to the server needs these markers.
         let markers = me.streams.take_completion_markers();

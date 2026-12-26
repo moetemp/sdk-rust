@@ -4,7 +4,7 @@
 //! The state machine of a subscription says what Core does for it in the Store. The decisions here
 //! depend on all subscriptions of the run and on its Workflow Task.
 
-use super::{MachineKey, Machines, Result, WFMachinesError, WorkflowMachines};
+use super::{MachineKey, Machines, ProtoCmdAttrs, Result, WFMachinesError, WorkflowMachines};
 use crate::worker::workflow::{
     machines::{
         NewMachineWithCommand,
@@ -35,6 +35,9 @@ use temporalio_streams::{
 
 /// Maximum size of the pages that the read calls of a run ask for together.
 const MAX_RUN_READ_BYTES: i64 = 16 * 1024 * 1024;
+/// The least time by which Core shortens a Timer. A shorter one is just the time of a Workflow
+/// Task, and Timers aren't that exact.
+const MIN_HELD_TIME: Duration = Duration::from_millis(10);
 /// How long a run can keep its Workflow Task slot for reads, across Workflow Tasks. After that, the
 /// next Workflow Task comes through the Task Queue, so another run can use the slot first.
 const MAX_SLOT_TIME: Duration = Duration::from_secs(8);
@@ -243,7 +246,7 @@ impl WorkflowMachines {
         }
         match self.stream_task_end(now) {
             None => self.start_stream_reads(),
-            Some(TaskEnd::Limit) => Ok(()),
+            Some(TaskEnd::Limit | TaskEnd::DueTimer) => Ok(()),
             Some(TaskEnd::Quiet) => {
                 self.start_stream_reads()?;
                 self.make_last_reads(StreamSubscriptionMachine::has_caught_up)
@@ -297,7 +300,7 @@ impl WorkflowMachines {
     pub(crate) fn start_stream_reads(&mut self) -> Result<()> {
         let now = Instant::now();
         let end = self.stream_task_end(now);
-        if !self.can_read_streams() || matches!(end, Some(TaskEnd::Limit | TaskEnd::Hurry)) {
+        if !self.can_read_streams() || !matches!(end, None | Some(TaskEnd::Quiet)) {
             return Ok(());
         }
         let limit = self.streams.reads.limit().unwrap_or(now);
@@ -360,6 +363,9 @@ impl WorkflowMachines {
         if self.other_local_work() > 0 {
             return None;
         }
+        if self.next_held_timer().is_some_and(|due| due <= now) {
+            return Some(TaskEnd::DueTimer);
+        }
         if reads.run.shuts_down || reads.run.evicts || self.has_urgent_output() {
             return Some(TaskEnd::Hurry);
         }
@@ -386,7 +392,38 @@ impl WorkflowMachines {
             // Each Workflow Task that Core asked for delivers at least once. So a run makes
             // progress, even if its replay takes most of each Workflow Task or it leaves the cache
             // each time.
-            Some(TaskEnd::Limit | TaskEnd::Hurry) => !reads.delivered,
+            Some(TaskEnd::Limit | TaskEnd::DueTimer | TaskEnd::Hurry) => !reads.delivered,
+        }
+    }
+
+    /// Returns when the first Timer that waits for the completion is due. A Timer that Workflow
+    /// code cancelled in the meantime has no command any more.
+    fn next_held_timer(&self) -> Option<Instant> {
+        let commands = self.commands.iter();
+        let commands = commands.filter(|command| command.is_reportable(&self.all_machines));
+        let timers = commands.filter_map(|command| self.held_timers.get(&command.machine));
+        timers.map(|timer| timer.issued_at + timer.time).min()
+    }
+
+    /// Subtracts from each held Timer the time that the reads kept the Workflow Task open. So it
+    /// fires at the time that Workflow code asked for.
+    pub(super) fn shorten_held_timers(&mut self) {
+        let held_timers = std::mem::take(&mut self.held_timers);
+        if !self.has_stream_subscriptions() {
+            return;
+        }
+        for command in &mut self.commands {
+            let Some(timer) = held_timers.get(&command.machine) else {
+                continue;
+            };
+            let held = timer.issued_at.elapsed();
+            if held >= MIN_HELD_TIME
+                && let Some(command) = &mut command.command
+                && let Some(ProtoCmdAttrs::StartTimerCommandAttributes(start)) =
+                    &mut command.attributes
+            {
+                start.start_to_fire_timeout = timer.time.saturating_sub(held).try_into().ok();
+            }
         }
     }
 
@@ -413,8 +450,9 @@ impl WorkflowMachines {
     /// Returns true while the Workflow Task stays open for a read, or for Records that wait for the
     /// appends of the run.
     pub(crate) fn stream_reads_hold_task(&self) -> bool {
+        let end = self.stream_task_end(Instant::now());
         self.can_read_streams()
-            && self.stream_task_end(Instant::now()) != Some(TaskEnd::Limit)
+            && !matches!(end, Some(TaskEnd::Limit | TaskEnd::DueTimer))
             && self.awaited_subscriptions().into_iter().any(|mkey| {
                 let subscription = self.subscription(mkey);
                 subscription.is_reading() || subscription.has_records()
@@ -431,10 +469,16 @@ impl WorkflowMachines {
     /// wakes the run for them.
     pub(super) fn stream_reads_need_next_task(&self) -> bool {
         self.can_read_streams()
+            && !self.held_timer_is_due()
             && self
                 .awaited_subscriptions()
                 .into_iter()
                 .any(|mkey| !self.subscription(mkey).is_watched())
+    }
+
+    /// Returns true if a Timer ends the Workflow Task and starts the next one.
+    pub(crate) fn held_timer_is_due(&self) -> bool {
+        self.can_read_streams() && self.stream_task_end(Instant::now()) == Some(TaskEnd::DueTimer)
     }
 
     /// Returns true if the run asks for a new Workflow Task only because Workflow code awaits
@@ -449,8 +493,11 @@ impl WorkflowMachines {
     /// Returns when Core completes the Workflow Task at the latest because of reads. Returns `None`
     /// if Workflow code awaits no subscription.
     pub(crate) fn stream_reads_limit(&self) -> Option<Instant> {
-        let reads = self.can_read_streams() && !self.awaited_subscriptions().is_empty();
-        self.streams.reads.limit().filter(|_| reads)
+        if !self.can_read_streams() || self.awaited_subscriptions().is_empty() {
+            return None;
+        }
+        let limit = self.streams.reads.limit();
+        limit.into_iter().chain(self.next_held_timer()).min()
     }
 
     /// Returns true if the Workflow Task delivered something that no marker has yet.
