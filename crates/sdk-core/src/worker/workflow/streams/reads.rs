@@ -21,7 +21,7 @@
 //! 1. The first Workflow Task opens the subscription. Core reads and delivers both Records in an
 //!    activation of the same Workflow Task.
 //! 2. Workflow code awaits the next Record. Core reads again, and the Store waits up to 2 seconds
-//!    for a Record. That's the read window.
+//!    for a Record. This wait is the read window.
 //! 3. A client appends a Record after 1 second. Core delivers it, and the read window starts again.
 //! 4. The next read window ends without a Record. Core makes a last read, which leaves a watch in
 //!    the Store. Then it completes the Workflow Task with a `core_stream_read` marker. The run is
@@ -48,7 +48,7 @@
 //! - If the storage service is down, Workflow code gets a backoff. Lang starts a Timer for it and
 //!   awaits the subscription again after that.
 //! - If the setup is wrong, for example the Store has no watches, Core fails the Workflow Task. The
-//!   run goes on after a deploy.
+//!   run goes on after a deploy fixes it.
 //!
 //! # Replay
 //!
@@ -92,7 +92,8 @@ const MAX_TASK_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum size of the read marker of a Workflow Task. It's far below the 4 MiB that the server
 /// accepts for a completion, because the commands of Workflow code go in it too.
 const MAX_MARKER_BYTES: usize = 1024 * 1024;
-/// The size of a delivery in a read marker, without its message and the ids of the Stream.
+/// The approximate size of a delivery in a read marker, without its message and the ids of the
+/// Stream.
 const DELIVERY_BYTES: usize = 200;
 
 /// The limits of a Workflow Task whose last attempt failed or timed out. Reads can be the reason,
@@ -102,7 +103,7 @@ const MAX_RETRY_TIME: Duration = Duration::from_secs(1);
 const MAX_RETRY_RECORDS: i32 = 16;
 
 /// How much the reads of a run can deliver before Core suggests Continue-As-New. A replay repeats
-/// all of it, and a cache miss makes one Record wait for that.
+/// all of these deliveries. After a cache miss, the next Record waits for the replay.
 const SUGGESTED_DELIVERIES: usize = 4096;
 const SUGGESTED_RECORDS: usize = 100_000;
 const SUGGESTED_BYTES: usize = 64 * 1024 * 1024;
@@ -120,14 +121,16 @@ pub(in crate::worker::workflow) struct Subscription {
 /// Why a Workflow Task in which Workflow code awaits a subscription has to complete.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::worker::workflow) enum TaskEnd {
-    /// The Workflow Task took too long, or Core can't read at all. Core makes no last read and asks
-    /// for a new Workflow Task.
+    /// The Workflow Task took too long, the next page doesn't fit into it, or Core can't read at
+    /// all. Core makes no last read and asks for a new Workflow Task.
     Limit,
     /// A Timer that waits for the completion is due. It fires immediately after the completion and
-    /// starts the next Workflow Task. So Core makes no last read, and asks for nothing.
+    /// starts the next Workflow Task. So Core makes no last read and doesn't ask for a Workflow
+    /// Task.
     DueTimer,
-    /// Something else waits for the completion. Core makes the last reads now. If one finds a
-    /// Record, Core asks for a new Workflow Task and delivers it there.
+    /// A command, a response to an Update, an eviction or the shutdown of the Worker waits for the
+    /// completion. Core makes the last reads now. If one finds a Record, Core asks for a new
+    /// Workflow Task and delivers it there.
     Hurry,
     /// The Streams are quiet, so Core makes the last reads. If one finds a Record, Core delivers it
     /// and the Workflow Task goes on.
@@ -137,7 +140,8 @@ pub(in crate::worker::workflow) enum TaskEnd {
 /// What else the run has to do in its Workflow Task. It can end the wait for Records.
 #[derive(Clone, Copy, Debug, Default)]
 pub(in crate::worker::workflow) struct RunState {
-    /// A query waits for lang. Its answer completes the Workflow Task, so no page can go before it.
+    /// A query waits for lang. Its answer completes the Workflow Task, so Core delivers no page
+    /// before it.
     pub(in crate::worker::workflow) query_waits: bool,
     /// The run has to leave the cache.
     pub(in crate::worker::workflow) evicts: bool,
@@ -162,7 +166,7 @@ pub(in crate::worker::workflow) struct Reads {
     /// window goes on in the next Workflow Task if Core asked for that one. `None` means that it
     /// ended.
     window: Option<Instant>,
-    /// The Workflow Task delivered a page or a refusal.
+    /// The Workflow Task delivered at least one page, refusal or backoff.
     pub(in crate::worker::workflow) delivered: bool,
     /// The size of the Records that the Workflow Task delivered.
     bytes: usize,
@@ -220,7 +224,7 @@ pub(in crate::worker::workflow) struct RecordedDelivery {
     pub(in crate::worker::workflow) after_offset: Vec<u8>,
     pub(in crate::worker::workflow) time: Option<SystemTime>,
     pub(in crate::worker::workflow) result: stream_read_delivery::Result,
-    /// The Records of the page, if the result is one.
+    /// The Records of the delivery, or none for a backoff or a refusal.
     pub(in crate::worker::workflow) records: Vec<StreamRecord>,
 }
 
@@ -315,7 +319,7 @@ impl Reads {
         self.suggests_continue_as_new
     }
 
-    /// Lets Core wait for a Record until `until` at least.
+    /// Extends the read window to `until`, if it ends before that.
     pub(in crate::worker::workflow) fn extend_window(&mut self, until: Instant) {
         self.window = self.window.max(Some(until));
     }
@@ -335,7 +339,7 @@ impl Reads {
         self.limit
     }
 
-    /// Returns true if the live Workflow Task has to complete now, or can't read at all.
+    /// Returns true if the live Workflow Task has to end now. See [`TaskEnd::Limit`].
     pub(in crate::worker::workflow) fn at_limit(&self, now: Instant) -> bool {
         self.full || self.setup_failure.is_some() || self.limit.is_none_or(|limit| now >= limit)
     }

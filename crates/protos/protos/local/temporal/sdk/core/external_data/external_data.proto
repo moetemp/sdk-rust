@@ -125,9 +125,9 @@ message StreamFailure {
 message StreamReadMarkerData {
   // One entry for each subscription that received something, in the order of `seq`.
   repeated StreamReadEntry subscriptions = 1;
-  // Core suggests Continue-As-New from the next Workflow Task on, because a replay of the run reads
-  // so much. The marker records it, so a replay by a Core version with other limits gives Workflow
-  // code the same suggestion.
+  // Core suggests Continue-As-New from the next Workflow Task on, because the run has read a lot
+  // and a replay reads all of it again. The marker records the suggestion, so a replay by a Core
+  // version with other limits repeats it.
   bool suggest_continue_as_new = 2;
 }
 
@@ -138,9 +138,9 @@ message StreamReadEntry {
   // The Store name in the command's `stream`, empty if it has none. Replay checks it and
   // `stream_id` against the command.
   string store = 3;
-  // The cursor of the subscription before the first delivery. That's the offset of the last Record
-  // that it received before, or the `after_offset` of its command. The first delivery starts with
-  // the Record after it.
+  // The offset of the last Record that the subscription received before this Workflow Task, or the
+  // `after_offset` of its command if there is none. The first delivery starts with the Record after
+  // it.
   bytes after_offset = 4;
   repeated StreamReadDelivery deliveries = 5;
   // A hash of the Records of all deliveries, empty if there are none. The first byte is the version

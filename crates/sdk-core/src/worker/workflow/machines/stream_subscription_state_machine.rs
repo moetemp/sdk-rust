@@ -4,8 +4,8 @@
 //! and when to deliver a page, because that depends on all its subscriptions and on the Workflow
 //! Task (see `stream_reads`). A subscription has at most one read call and one page at a time.
 //!
-//! Workflow code can stop awaiting a subscription while its read waits. The read goes on, and the
-//! next time that Workflow code awaits the subscription, Core uses its result.
+//! Workflow code can stop awaiting a subscription while its read waits. The read continues, and
+//! Core uses its result the next time that Workflow code awaits the subscription.
 
 use super::{
     EventInfo, HistEventData, MachineError, OnEventWrapper, StateMachine, TransitionResult,
@@ -35,8 +35,8 @@ use temporalio_common::protos::{
 };
 use temporalio_streams::proto::{ReadRecordsRequest, StreamRecord};
 
-/// The least time between a small page and the next read. Records that come one by one then share an
-/// activation and a Store call.
+/// The minimum time between the delivery of a small page and the next read. It lets Records that
+/// come one by one share an activation and a Store call.
 const SMALL_PAGE_PAUSE: Duration = Duration::from_millis(100);
 /// The time between a read that found the storage service down and the next one. It doubles with
 /// each failure, up to the maximum.
@@ -53,7 +53,7 @@ fsm! {
     error WFMachinesError;
     shared_state SharedState;
 
-    // A replay takes each delivery from History, until a Workflow Task that isn't in History.
+    // In a replay, each delivery comes from History. The first live Workflow Task ends this state.
     Replaying --(Replay(RecordedDelivery), shared on_replay) --> Replaying;
     Replaying --(Replay(RecordedDelivery), shared on_replay) --> Ended;
     Replaying --(NewTask) --> Idle;
@@ -70,8 +70,8 @@ fsm! {
     PageReady --(Deliver(Delivery), shared on_deliver) --> Idle;
     // A refusal ends the subscription.
     PageReady --(Deliver(Delivery), shared on_deliver) --> Ended;
-    // The Workflow Task ends. The next one reads again, so it gets the Records that come until then
-    // in the same page.
+    // The Workflow Task ends before Core delivers the page. The next one reads again, so its page
+    // also has the Records that came after this read.
     PageReady --(Drop) --> Idle;
 
     // The last read before the Workflow Task ends. It leaves a watch if it finds no Record.
@@ -93,8 +93,8 @@ fsm! {
     ReadingLast --(BackOff(StreamFailure), shared on_back_off) --> PageReady;
     PageReady --(BackOff(StreamFailure), shared on_back_off) --> PageReady;
 
-    // The Store has the watch until a notifier gets it. The next Workflow Task still has to read,
-    // because the watch can be the reason for it.
+    // A new Workflow Task reads again, even if the Store still has the watch. The watch can be the
+    // reason for the Workflow Task, and then the Stream has a new Record.
     CaughtUp --(NewTask) --> Idle;
     Watched --(NewTask) --> Idle;
     ReadingLast --(NewTask, on_new_task) --> Idle;
@@ -108,7 +108,7 @@ fsm! {
     Watched --(Cancel) --> Ended;
 }
 
-/// What a read has for Workflow code.
+/// What Core delivers to a subscription.
 #[derive(Debug, Clone)]
 pub(super) enum Page {
     /// At least one Record.
@@ -126,7 +126,7 @@ pub(super) enum ReadResult {
     NoRecord,
     /// There was no Record, and the Store keeps the watch of the read.
     Watched,
-    /// The storage service was down at this time, or it didn't respond.
+    /// The storage service was down or didn't respond. The `Instant` is the time of the failure.
     Unavailable(Instant, StreamFailure),
 }
 
@@ -145,12 +145,11 @@ pub(super) struct Delivery {
 pub(super) struct ReadLimits {
     pub(super) max_records: i32,
     pub(super) max_bytes: i64,
-    /// `None` for the last read of the Workflow Task, which leaves a watch in place of a wait.
+    /// `None` for the last read of the Workflow Task, which leaves a watch and doesn't wait.
     pub(super) until: Option<Instant>,
 }
 
-/// Creates the machine of a subscription. In a Workflow Task that `replays`, its deliveries come
-/// from History.
+/// Creates the machine of a subscription. If `replays` is true, its deliveries come from History.
 pub(super) fn new_stream_subscription(
     subscription: Subscription,
     replays: bool,
@@ -184,8 +183,8 @@ impl StreamSubscriptionMachine {
         self.shared_state.awaited && !self.has_ended()
     }
 
-    /// Returns true if Workflow code starts to await the subscription for the first time since its
-    /// last page.
+    /// Sets whether Workflow code awaits the subscription. Returns true if it starts to await the
+    /// subscription for the first time since the last page.
     pub(super) fn set_awaited(&mut self, awaited: bool) -> bool {
         let shared = &mut self.shared_state;
         shared.awaited = awaited;
@@ -291,12 +290,14 @@ impl StreamSubscriptionMachine {
         self.shared_state.outage.as_ref()
     }
 
-    /// Returns true if Workflow code already waited for the storage service with a Timer.
+    /// Returns true if the subscription had a backoff since the last delivery of Records and the
+    /// last read that found none.
     pub(super) fn has_backed_off(&self) -> bool {
         self.shared_state.backoffs > 0
     }
 
-    /// Forgets what the reads of the last Workflow Task found.
+    /// Prepares the subscription for a new live Workflow Task. It keeps a page that Core hasn't
+    /// delivered, and a read that still waits for a Record.
     pub(super) fn new_task(&mut self) -> Result<Vec<MachineResponse>, WFMachinesError> {
         if matches!(
             self.state(),
@@ -338,18 +339,17 @@ pub(super) struct SharedState {
     subscription: Subscription,
     /// Workflow code awaits the subscription.
     awaited: bool,
-    /// Workflow code awaited the subscription since its last page, maybe not all the time.
+    /// Workflow code awaited the subscription at least once since its last page.
     waited: bool,
     /// The number of the last read call.
     call: u32,
     /// When the next read call can start.
     not_before: Option<Instant>,
-    /// The number of read calls since the last one that the storage service responded to, or since
-    /// the last backoff.
+    /// The number of read calls that failed in a row because of an outage. A backoff resets it.
     failures: u32,
     /// The failure of the last one of those calls.
     outage: Option<StreamFailure>,
-    /// The number of backoffs since the last read that succeeded.
+    /// The number of backoffs since the last delivery of Records and the last read that found none.
     backoffs: u32,
     /// The entry of the subscription in the next read marker, with the hash of its Records so far.
     delivered: Option<(StreamReadEntry, RecordHash)>,
@@ -409,12 +409,13 @@ impl SharedState {
         })
     }
 
-    /// Sets when the next read call can start, by the result of the last one.
+    /// Updates the outage and the time of the next read call from the `result` of the last one.
     fn read_returned(&mut self, result: &ReadResult) {
         let ReadResult::Unavailable(now, failure) = result else {
             self.failures = 0;
             self.outage = None;
-            // For Records, only the delivery resets the backoff. The run can still hold them back.
+            // Records reset the backoff only when Core delivers them. Until then, the run can hold
+            // them back.
             if matches!(result, ReadResult::NoRecord | ReadResult::Watched) {
                 self.backoffs = 0;
             }
@@ -804,7 +805,7 @@ impl WFMachinesAdapter for StreamSubscriptionMachine {
     }
 }
 
-// A subscription has no command for the server and no event in History, so no event converts.
+// A subscription has no command for the server and no event in History.
 impl TryFrom<HistEventData> for StreamSubscriptionMachineEvents {
     type Error = WFMachinesError;
 

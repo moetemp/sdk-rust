@@ -755,8 +755,8 @@ mod tests {
     }
 
     // Core stops reading after the Store kept a watch, and only the watch wakes the run then. A
-    // Store from before watches ignores the field, and its empty page must not look like a kept
-    // watch.
+    // Store that doesn't know watches ignores the field, and Core must not take its empty page for
+    // a kept watch.
     #[tokio::test]
     async fn a_read_with_a_watch_returns_a_record_or_the_store_keeps_the_watch() {
         let (store, runtime) = runtime();

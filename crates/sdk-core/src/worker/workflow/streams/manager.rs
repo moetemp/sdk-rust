@@ -8,7 +8,8 @@
 //! # Reads
 //!
 //! The run decides each read call, and the task sends it the response. A subscription has one read
-//! call at a time. If the run starts another one or stops the call, the task drops its future.
+//! call at a time. If the run starts another one or stops the call, the task drops the future of
+//! the call.
 //!
 //! Before the first read from a Store, the task starts the notifier of the Store. A run with a read
 //! can't park without it. All runs of the Worker share the result.
@@ -134,8 +135,8 @@ pub(crate) enum Outcome {
     /// `FlushStream` with a higher `seq` started to wait after the failure, and it receives a
     /// separate result.
     Failed { flush: u32, error: AppendError },
-    /// The Store returned the Records that a read marker has for subscription `seq`, or the replay
-    /// can't get them for this reason.
+    /// The task read the Records of a read marker for subscription `seq` again. The error says why
+    /// it couldn't.
     ReadAgain {
         seq: u32,
         records: Result<Vec<StreamRecord>, String>,
@@ -156,10 +157,10 @@ pub(in crate::worker::workflow) struct ReadCall {
     pub(in crate::worker::workflow) call: u32,
     pub(in crate::worker::workflow) store: String,
     pub(in crate::worker::workflow) request: ReadRecordsRequest,
-    /// When the task makes the call, or now.
+    /// When the task makes the call. With `None`, it makes the call immediately.
     pub(in crate::worker::workflow) not_before: Option<std::time::Instant>,
-    /// Until when the Store waits for a Record. With `None` it's the last read of the Workflow
-    /// Task, which leaves a watch in place of a wait.
+    /// Until when the Store waits for a Record. `None` is for the last read of the Workflow Task,
+    /// which leaves a watch and doesn't wait.
     pub(in crate::worker::workflow) until: Option<std::time::Instant>,
 }
 

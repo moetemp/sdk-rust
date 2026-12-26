@@ -208,8 +208,8 @@ pub struct StreamSettings {
     /// wakes the run with a new Workflow Task.
     ///
     /// While the Workflow Task is open, it holds a slot of the Worker, and the run handles no
-    /// Signal, Update, Activity result or Query. A shorter time gives more Workflow Tasks on a
-    /// Stream whose Records come more slowly than that.
+    /// Signal, Update, Activity result or Query. With a shorter time, the run parks more often, and
+    /// each Record that wakes it costs a Workflow Task.
     #[builder(default = Duration::from_secs(2))]
     pub read_window: Duration,
 }

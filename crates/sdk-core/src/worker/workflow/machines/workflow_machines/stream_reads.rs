@@ -36,8 +36,8 @@ use temporalio_streams::{
 
 /// Maximum size of the pages that the read calls of a run ask for together.
 const MAX_RUN_READ_BYTES: i64 = 16 * 1024 * 1024;
-/// The least time by which Core shortens a Timer. A shorter one is just the time of a Workflow
-/// Task, and Timers aren't that exact.
+/// The minimum time by which Core shortens a Timer. A shorter delay is normal for a Workflow Task
+/// without reads, and a Timer isn't that exact.
 const MIN_HELD_TIME: Duration = Duration::from_millis(10);
 /// How long a run can keep its Workflow Task slot for reads, across Workflow Tasks. After that, the
 /// next Workflow Task comes through the Task Queue, so another run can use the slot first.
@@ -91,7 +91,7 @@ impl WorkflowMachines {
             let starts = self
                 .subscription_mut(mkey)
                 .set_awaited(awaited.contains(&seq));
-            // Workflow code that waits since before a replay doesn't get a new window for it.
+            // A wait that started in a replayed Workflow Task gets no read window.
             if starts && self.can_read_streams() {
                 self.extend_read_window(mkey, Instant::now());
             }
@@ -99,8 +99,8 @@ impl WorkflowMachines {
         Ok(())
     }
 
-    /// Handles the Records of a read marker for subscription `seq`. Once the last ones are here,
-    /// the replay goes on.
+    /// Handles the Records that Core read again for subscription `seq`. The replay goes on when
+    /// Core has the Records of each subscription in the marker.
     pub(super) fn stream_records_read_again(
         &mut self,
         seq: u32,
@@ -111,7 +111,7 @@ impl WorkflowMachines {
         self.replay_stream_reads()
     }
 
-    /// Delivers what History has for the subscriptions in the next activation. Call it after
+    /// Repeats the deliveries that History has for the next activation. Call it after
     /// [`Self::await_stream_subscriptions`], because Core delivers only to an awaited subscription.
     pub(crate) fn replay_stream_reads(&mut self) -> Result<()> {
         if self.streams.waits_for_recorded_reads() {
@@ -179,8 +179,8 @@ impl WorkflowMachines {
                 ReadReason::Other(AnyReason::StoreUnavailable) => {
                     ReadResult::Unavailable(Instant::now(), recorded(&error))
                 }
-                // The setup of the Worker or the Store is wrong. A deploy can fix it, so the
-                // Workflow must not get an error that it can't undo.
+                // The setup of the Worker or the Store is wrong. A deploy can fix it, so Workflow
+                // code must not get an error for it.
                 _ => {
                     let id = &self.subscription(mkey).subscription().stream.id;
                     let failure = format!("Core can't read Stream `{id}`: {error}");
@@ -195,8 +195,9 @@ impl WorkflowMachines {
     /// Does what the subscriptions need now. Call it when lang has no outstanding activation and
     /// something changed, for example a read returned.
     ///
-    /// It queues the page of each awaited subscription for the next activation. If there's none, it
-    /// makes the last reads once the Workflow Task has to end. Otherwise it starts the next reads.
+    /// It queues the page of each awaited subscription for the next activation, and starts the next
+    /// reads. If there is no page and the Workflow Task has to end, it does what the [`TaskEnd`]
+    /// says.
     pub(crate) fn drive_stream_reads(&mut self) -> Result<()> {
         if !self.can_read_streams() {
             return Ok(());
@@ -212,8 +213,8 @@ impl WorkflowMachines {
         let end = self.stream_task_end(now);
         self.back_off_stream_reads(end)?;
         if self.delivers_stream_pages(end) {
-            // The server knows when the Workflow Task started, and the clock of the Worker can
-            // differ from the server's clock.
+            // The start time comes from the server, because the clock of the Worker can differ from
+            // it.
             let started = self.wft_start_time.unwrap_or(SystemTime::UNIX_EPOCH);
             let delivery = Delivery {
                 activation_index: self.activation_order.current_index(),
@@ -226,8 +227,8 @@ impl WorkflowMachines {
                 let Some(size) = subscription.page_size() else {
                     continue;
                 };
-                // An earlier page can still wait for the same activation, for example if the Store
-                // responds before Core reported the last one.
+                // An activation has at most one page for each subscription. The next activation can
+                // already have one that lang hasn't received.
                 if subscription.is_delivered_in(delivery.activation_index)
                     || (holds_records && subscription.has_records())
                 {
@@ -236,7 +237,8 @@ impl WorkflowMachines {
                 if !self.streams.reads.count_page(size) {
                     break;
                 }
-                // The completion will have a read marker.
+                // The completion will have a read marker, so the server can't drop the Workflow
+                // Task.
                 if self.update_only_task {
                     self.update_only_task_goes_on()?;
                 }
@@ -272,7 +274,7 @@ impl WorkflowMachines {
 
     /// Gives a backoff to each awaited subscription whose storage service has been down for too
     /// long, or whose Records had to wait too long for the appends of the run. Workflow code gets
-    /// no error, because it couldn't do more than wait either.
+    /// no error, because it could only wait too.
     ///
     /// Core tries until the limit of the Workflow Task. After a backoff, it tries for one read
     /// window.
@@ -393,23 +395,22 @@ impl WorkflowMachines {
             None | Some(TaskEnd::Quiet) => true,
             // A command doesn't wait for lang to handle a page.
             Some(TaskEnd::Hurry) if self.has_urgent_output() => false,
-            // Each Workflow Task that Core asked for delivers at least once. So a run makes
-            // progress, even if its replay takes most of each Workflow Task or it leaves the cache
-            // each time.
+            // Deliver at least once in each Workflow Task that Core asked for. Otherwise a run
+            // makes no progress if it has a long replay each time.
             Some(TaskEnd::Limit | TaskEnd::DueTimer | TaskEnd::Hurry) => !reads.delivered,
         }
     }
 
     /// Returns when the first Timer that waits for the completion is due. A Timer that Workflow
-    /// code cancelled in the meantime has no command any more.
+    /// code cancelled has no command, so it doesn't count.
     fn next_held_timer(&self) -> Option<Instant> {
         let commands = self.commands.iter();
         let timers = commands.filter_map(|command| self.held_timers.get(&command.machine));
         timers.map(|timer| timer.issued_at + timer.time).min()
     }
 
-    /// Subtracts from each held Timer the time that the reads kept the Workflow Task open. So it
-    /// fires at the time that Workflow code asked for.
+    /// Subtracts from each held Timer the time that its command waited. The Timer then fires at the
+    /// time that Workflow code asked for.
     pub(super) fn shorten_held_timers(&mut self) {
         let held_timers = std::mem::take(&mut self.held_timers);
         if !self.has_stream_subscriptions() {
@@ -468,8 +469,8 @@ impl WorkflowMachines {
         self.other_local_work() == 0 && self.stream_reads_hold_task()
     }
 
-    /// Returns true if Workflow code still awaits Records after this Workflow Task, and no watch
-    /// wakes the run for them.
+    /// Returns true if Workflow code still awaits Records after this Workflow Task, and neither a
+    /// watch nor a due Timer starts the next Workflow Task.
     pub(super) fn stream_reads_need_next_task(&self) -> bool {
         self.can_read_streams()
             && !self.held_timer_is_due()
@@ -484,8 +485,11 @@ impl WorkflowMachines {
         self.can_read_streams() && self.stream_task_end(Instant::now()) == Some(TaskEnd::DueTimer)
     }
 
-    /// Returns true if the run asks for a new Workflow Task only because Workflow code awaits
-    /// Records, and it leaves this Worker or kept its slot for a long time.
+    /// Returns true if Core must not take the next Workflow Task from the response to the
+    /// completion.
+    ///
+    /// The run then asks for that Workflow Task only because Workflow code awaits Records. It also
+    /// has to leave this Worker, or it kept its slot for `MAX_SLOT_TIME`.
     pub(crate) fn stream_reads_hand_over(&self, kept_slot: Duration) -> bool {
         let run = &self.streams.reads.run;
         (run.evicts || run.shuts_down || kept_slot >= MAX_SLOT_TIME)
@@ -493,8 +497,8 @@ impl WorkflowMachines {
             && self.stream_reads_need_next_task()
     }
 
-    /// Returns when Core completes the Workflow Task at the latest because of reads. Returns `None`
-    /// if Workflow code awaits no subscription.
+    /// Returns the latest time at which Core completes a Workflow Task that waits for Records.
+    /// Returns `None` if Workflow code awaits no subscription.
     pub(crate) fn stream_reads_limit(&self) -> Option<Instant> {
         if !self.can_read_streams() || self.awaited_subscriptions().is_empty() {
             return None;
@@ -522,8 +526,8 @@ impl WorkflowMachines {
         (!data.subscriptions.is_empty()).then(|| stream_read_marker(&data))
     }
 
-    /// Returns true if the run can read a Stream for Workflow code now. A replay takes the reads from
-    /// History, and a replay Worker has no server for the Workflow Task.
+    /// Returns true if the run can read a Stream for Workflow code now. The deliveries of a replay
+    /// come from History, and a replay Worker can't complete a live Workflow Task.
     fn can_read_streams(&self) -> bool {
         !self.replaying && !self.worker_config.replay_only && !self.workflow_is_finished()
     }

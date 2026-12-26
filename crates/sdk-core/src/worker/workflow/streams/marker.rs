@@ -168,7 +168,7 @@ impl RecordHash {
     }
 
     fn add_number(&mut self, number: usize) {
-        // Only a prefix before the bytes goes here, so a cut of a size over 4 GiB loses nothing.
+        // Truncating a size over 4 GiB is safe, because the hash still has all of the bytes.
         let number = (number as u32).to_be_bytes();
         self.0.get_or_insert_default().update(number);
     }
@@ -382,8 +382,9 @@ mod tests {
         }
     }
 
-    // Checks the exact JSON of a read marker and the hash of its Records, for the same reason. The
-    // hash comes from a separate program that follows the doc of `StreamReadEntry.hash`.
+    // Checks the exact JSON of a read marker and the hash of its Records. History keeps both, so
+    // they can't change. The hash comes from a separate program that follows the doc of
+    // `StreamReadEntry.hash`.
     #[test]
     fn the_details_of_a_known_read_marker_never_change() {
         let record = |offset: &[u8], metadata: &[(&str, &[u8])], data: &[u8]| {

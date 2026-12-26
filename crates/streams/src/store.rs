@@ -240,8 +240,9 @@ pub trait StreamStore: Send + Sync + 'static {
     /// - A client appends the Record with offset 6. The next call returns the watch.
     /// - The notifier crashes. After `redeliver_after`, a call returns the watch again.
     /// - The notifier sends the watch in `done`, and the Store removes it.
-    /// - The run leaves a watch after offset 6 while the Store still has the one after offset 5.
-    ///   The Store keeps both, because two Workers can have the same run for a short time.
+    ///
+    /// If the run leaves a watch after offset 6 before the Store removes this one, keep both,
+    /// because two Workers can have the same run for a short time.
     ///
     /// A watch that isn't due can go when its Stream expires.
     ///

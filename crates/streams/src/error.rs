@@ -123,7 +123,7 @@ pub type ReadError = StreamError<ReadReason>;
 pub type DescribeError = StreamError<DescribeReason>;
 /// An error that any call can return. `?` converts it into the error of an operation.
 pub type AnyError = StreamError<AnyReason>;
-/// The error of a poll for watches, which has no reasons of its operation.
+/// The error of a poll for watches. It has only the reasons that any call can return.
 pub type WatchError = AnyError;
 
 impl<R> StreamError<R> {

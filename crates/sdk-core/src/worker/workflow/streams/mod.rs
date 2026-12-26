@@ -395,8 +395,8 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     /// Maps `seq` to the result in History of a `FlushStream`, with the event id of its marker,
     /// until replay hands it to the flush.
     peeked_flushes: BTreeMap<u32, (i64, StreamFlushMarkerData)>,
-    /// Maps the event id of each marker of a completion that lookahead found to its data, until
-    /// replay creates its machine.
+    /// The completion markers that lookahead found, by event id, until replay creates their
+    /// machines.
     peeked_markers: BTreeMap<i64, PeekedMarker>,
     pub(in crate::worker::workflow) reads: Reads,
     /// Read calls for the task, until the run sends them. The run doesn't hold them for
@@ -535,7 +535,7 @@ impl WorkflowStreamState {
             Outcome::Failed { flush, error } => {
                 return Some((stream, Some((flush, recorded(&error)))));
             }
-            // These are for the subscriptions.
+            // `WorkflowMachines` handles the responses to reads.
             Outcome::Read { .. } | Outcome::ReadAgain { .. } => return None,
         };
         let progress = self.streams.get_mut(&stream)?;

@@ -14,10 +14,10 @@ use temporalio_streams::{
 };
 use tokio::time::Instant;
 
-/// How long a replay repeats a call that the storage service doesn't answer. Each successful call
+/// How long a replay retries a call during an outage of the storage service. Each successful call
 /// starts this time again.
 const MAX_OUTAGE: Duration = Duration::from_secs(8);
-/// The pause before the replay repeats a call. It doubles after each one.
+/// The pause before the first retry of a call. It doubles with each retry, up to the maximum.
 const FIRST_RETRY_PAUSE: Duration = Duration::from_millis(100);
 const MAX_RETRY_PAUSE: Duration = Duration::from_secs(1);
 /// Maximum number of Records that a replay asks for in one call. It's more than in a live read,

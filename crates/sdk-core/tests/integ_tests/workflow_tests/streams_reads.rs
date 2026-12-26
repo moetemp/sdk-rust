@@ -716,8 +716,8 @@ fn read_markers(history: &History) -> Vec<Vec<StreamReadMarkerData>> {
     tasks
 }
 
-// History has one marker for each Workflow Task that delivered something. The marker has the place
-// of each delivery and a hash of the Records, but no Record.
+// History has one marker for each Workflow Task that delivered something. The marker has the
+// activation of each delivery and a hash of the Records, but no Record.
 //
 // 1. The first Workflow Task delivers two pages of Stream `s`, in its second and third activation.
 // 2. The second one delivers the refusal of a read from a Stream that doesn't exist.
@@ -748,7 +748,7 @@ async fn history_has_a_marker_for_each_workflow_task_that_delivered() {
 
     let delivery = |activation: &WorkflowActivation, activation_index, result| StreamReadDelivery {
         activation_index,
-        // The delivery moves the Workflow clock.
+        // The delivery sets the Workflow time.
         time: activation.timestamp,
         result: Some(result),
     };
@@ -875,7 +875,8 @@ struct RandomReader {
     last_seq: u32,
     open: BTreeMap<u32, &'static str>,
     awaited: Vec<u32>,
-    /// A place for the next subscription to start, from each page that the Workflow received.
+    /// Where a new subscription can start. Each page that the Workflow receives adds the offset of
+    /// its last Record.
     offsets: Vec<(&'static str, Vec<u8>)>,
 }
 
@@ -1063,8 +1064,8 @@ async fn a_replay_repeats_the_reads_of_random_workflow_code() {
 }
 
 // If the Stream doesn't have the Records of the first run any more, the replay fails the Workflow
-// Task, and Workflow code doesn't run. It isn't nondeterminism, because that could fail the
-// Workflow, and its code didn't change. Once the Records are back, the run goes on.
+// Task, and Workflow code doesn't run. Core doesn't report nondeterminism, because the code didn't
+// change and that error could fail the Workflow. Once the Records are back, the run goes on.
 #[rstest::rstest]
 #[case::gone(
     |records: &mut Vec<StreamRecord>| records.clear(),
@@ -1143,8 +1144,8 @@ async fn a_replay_waits_for_the_end_of_a_short_outage() {
     );
 }
 
-// A replay fails as nondeterministic if Workflow code changed its reads, so that a delivery of the
-// first run has no place.
+// A replay fails as nondeterministic if Workflow code changed its reads and can't receive a
+// delivery of the first run.
 //
 // In the first run, Workflow code reads Records 1 and 2 of Stream `s` with subscription 1, one at a
 // time, and completes.
@@ -1313,7 +1314,7 @@ async fn a_cached_run_that_missed_a_read_replays_for_the_same_workflow_task() {
 }
 
 // An append to the Stream of a parked run wakes the run. The wake leaves no event in History, and
-// the Store no longer has the watch.
+// the Store removes the watch.
 #[tokio::test]
 async fn an_append_wakes_a_parked_run() {
     let (store, run) = start_with_window("read_wake", &["s"], SHORT_WINDOW, TASK_TIMEOUT).await;
@@ -1373,7 +1374,7 @@ async fn a_wake_for_nothing_leaves_no_event() {
     assert_eq!(store.watches().len(), 1);
 }
 
-/// How a second Worker follows the one that ran the notifier.
+/// When the second Worker starts, compared to the shutdown of the one that ran the notifier.
 #[derive(Debug, PartialEq)]
 enum Follows {
     Overlaps,
@@ -1576,7 +1577,7 @@ async fn a_workflow_task_delivers_a_limited_number_of_bytes() {
 }
 
 // If a Workflow Task failed, its retry gets smaller pages. Workflow code can fail because it takes
-// too long for one page, and then it gets further with each attempt.
+// too long for one page. With smaller pages, the retry can record some progress.
 #[tokio::test]
 async fn the_retry_of_a_workflow_task_gets_smaller_pages() {
     let (store, run) = start("read_retry", &["s"]).await;
@@ -1598,12 +1599,12 @@ async fn the_retry_of_a_workflow_task_gets_smaller_pages() {
     assert_eq!(pages(&retry), expected);
 }
 
-// A run that appends more than the Store writes gets no Records in the meantime. Otherwise Workflow
-// code that appends something for each Record would reach `max_pending_append_bytes`.
+// A run gets no Records while too many of its appends are pending. Otherwise Workflow code that
+// appends something for each Record would reach `max_pending_append_bytes`.
 //
 // The Store holds the append of the run. At the limit of the Workflow Task, Workflow code gets a
-// backoff in place of the Record. The Store writes the append during the backoff, and then the
-// Record arrives.
+// backoff and not the Record. The Store writes the append during the backoff, and then the Record
+// arrives.
 #[tokio::test]
 async fn a_run_gets_no_records_while_too_many_of_its_appends_are_pending() {
     let settings = StreamSettings::builder()

@@ -108,8 +108,8 @@ pub(super) struct ManagedRun {
     /// its own (ex: WFT heartbeats while LAs run) have no behavior from lang, so they reuse this
     /// one rather than falling back to the worker's default.
     lang_versioning_behavior: VersioningBehavior,
-    /// Since when the run has had its Workflow Task slot. A Workflow Task from the response to a
-    /// completion keeps the slot.
+    /// When the run got its Workflow Task slot. The run keeps the slot if its next Workflow Task
+    /// comes in the response to a completion.
     slot_since: Option<Instant>,
 }
 
@@ -1139,7 +1139,8 @@ impl ManagedRun {
         };
     }
 
-    /// Does what the Stream reads of the open Workflow Task need, while lang has no activation.
+    /// Starts Stream reads and queues their pages for the open Workflow Task. Call it while lang
+    /// has no activation.
     fn drive_stream_reads(&mut self) -> Result<()> {
         if let Some(wft) = &self.wft {
             let query_waits = !wft.pending_queries.is_empty();
@@ -1820,8 +1821,8 @@ fn sink_heartbeat_timeout_start(
     abort_handle
 }
 
-/// Returns when Core completes a Workflow Task that waits for local work. That's at 80% of the WFT
-/// timeout, or earlier if the Workflow Task reads a Stream.
+/// Returns when Core completes a Workflow Task that waits for local work. The time is 80% of the
+/// WFT timeout, or the limit of the Stream reads if that comes first.
 fn task_deadline(
     machines: &WorkflowMachines,
     wft_start_time: Instant,

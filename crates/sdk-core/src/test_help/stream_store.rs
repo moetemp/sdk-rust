@@ -161,7 +161,7 @@ struct State {
     reads: Calls<ReadRecordsRequest>,
     polls: Calls<PollWatchesRequest>,
     watches: Vec<Watch>,
-    /// Fails each read of a Stream.
+    /// Maps a Stream to the error of each read from it.
     read_errors: HashMap<String, ReadError>,
     /// The Streams whose reads get no response.
     held_reads: HashSet<String>,
@@ -668,8 +668,8 @@ impl State {
         Ok(Some(page))
     }
 
-    /// Returns up to `max_watches` due watches, one of each Stream in turn. If there is none,
-    /// returns when a poll can return a due watch again.
+    /// Returns up to `max_watches` due watches, one of each Stream in turn. If there is none, the
+    /// error is the time when a poll can return a due watch again.
     fn due_watches(
         &mut self,
         request: &PollWatchesRequest,
@@ -892,8 +892,8 @@ mod tests {
     // - The notifier polls. It wakes the run of each watch that it gets and puts the watch in
     //   `done`, or it crashes and forgets the watch.
     //
-    // Core and the notifier rely on this rule, and this Store stands in for a real one in their
-    // tests. A dev server test can't generate these orders in a useful time.
+    // Core and the notifier rely on this rule, and their tests use this Store. A dev server test is
+    // too slow for this many orders.
     #[tokio::test(start_paused = true)]
     async fn a_run_that_parks_with_a_watch_misses_no_record() {
         const REDELIVER_AFTER: Duration = Duration::from_secs(10);
@@ -977,7 +977,7 @@ mod tests {
                 assert_eq!(reader.cursor, last, "seed {seed}");
                 assert!(reader.parked, "seed {seed}");
             }
-            // Each parked run has the one watch that waits for its next Record.
+            // Each parked run has one watch, for its next Record.
             assert_eq!(store.watches().len(), readers.len(), "seed {seed}");
         }
         assert!(returned_again > 0 && waited > 0);

@@ -4,9 +4,9 @@
 //! Workflow Task and leaves a watch in the Store. Nothing in Temporal knows about the next Record,
 //! so a notifier asks the Store for the due watches and wakes their runs.
 //!
-//! There's one notifier for each Task Queue and Store. [`Notifier`] is all that the rest of Core
-//! knows of it. [`ActivityNotifier`] runs it in a Temporal Activity, so the server chooses one
-//! Worker for it, and another one when that Worker is gone.
+//! There's one notifier for each Task Queue and Store. The rest of Core uses it only through the
+//! [`Notifier`] trait. [`ActivityNotifier`] runs it in a Temporal Activity, so the server chooses
+//! one Worker for it, and another one when that Worker is gone.
 //!
 //! # Example
 //!
@@ -17,7 +17,7 @@
 //! 4. The notifier sends an Update with the name [`WAKE_UPDATE`] to the run. The Update starts a
 //!    Workflow Task, and Core reads Stream `orders` in it.
 //! 5. Core rejects the Update when it completes the Workflow Task. A rejected Update leaves no
-//!    event in History, so a wake for nothing costs none.
+//!    event in History, so a wake that finds no Record adds none.
 //! 6. The next `poll_watches` call has the watch in `done`, and the Store removes it.
 
 use crate::worker::{
@@ -80,15 +80,15 @@ const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
 /// The Activity runs for as long as a Worker has the Store. The server needs a limit, so this one
 /// is 10 years.
 const ACTIVITY_TIMEOUT: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
-/// How often a Worker starts the Activity again, in case that it ended.
+/// How often a Worker starts the Activity again, in case it ended.
 const RESTART_INTERVAL: Duration = Duration::from_secs(60);
 
 /// How long a `poll_watches` call waits for a due watch.
 const POLL_WAIT: Duration = Duration::from_secs(8);
 /// How long the notifier waits for the response to a `poll_watches` call.
 const POLL_TIMEOUT: Duration = Duration::from_secs(18);
-/// The pause between two `poll_watches` calls. The next call gets the watches that became due in
-/// the meantime together.
+/// The pause between two `poll_watches` calls. The next call can then return several watches that
+/// became due during the pause.
 const POLL_PAUSE: Duration = Duration::from_millis(50);
 /// The longest pause after failed `poll_watches` calls.
 const MAX_POLL_PAUSE: Duration = Duration::from_secs(10);
@@ -100,8 +100,8 @@ const REDELIVER_AFTER: Duration = Duration::from_secs(10);
 
 /// Maximum number of wakes at the same time.
 const MAX_WAKES: usize = 100;
-/// How long the server has for the response to a wake Update. It returns after 20 seconds at the
-/// latest, also if no Worker took the Update.
+/// How long the server has for the response to a wake Update. The server responds after at most 20
+/// seconds, even if no Worker handled the Update.
 const WAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Wakes the parked runs of one Task Queue that wait on one Store.
@@ -176,7 +176,7 @@ impl ActivityNotifier {
             let namespace = info.map_or(&self.namespace, |info| &info.id);
             let mut hash = Sha256::new();
             for part in [&namespace[..], &self.task_queue, &self.store] {
-                // Without its length, the end of one part could move into the next one.
+                // Without the lengths, the parts `ab` and `c` give the same hash as `a` and `bc`.
                 hash.update((part.len() as u64).to_be_bytes());
                 hash.update(part);
             }
@@ -372,7 +372,7 @@ impl ActivityNotifier {
         cancelled: &CancellationToken,
         stop: &CancellationToken,
     ) -> ActivityExecutionResult {
-        // The Worker sends fewer of these to the server.
+        // The Worker throttles these heartbeats, so the server receives fewer.
         let mut heartbeats = tokio::time::interval(HEARTBEAT_TIMEOUT / 10);
         let heartbeats = async {
             loop {
@@ -398,8 +398,8 @@ impl ActivityNotifier {
         ActivityExecutionResult::fail(Failure::application_failure(ended, false))
     }
 
-    /// Asks the Store for due watches and wakes their runs, until the Store hasn't answered for a
-    /// while.
+    /// Asks the Store for due watches and wakes their runs, until no `poll_watches` call has
+    /// succeeded for `MAX_STORE_OUTAGE`. Returns the last error.
     async fn wake_runs(&self) -> WatchError {
         let notifier = match self.id().await {
             Ok(id) => id.to_string(),
@@ -554,7 +554,7 @@ fn proto(duration: Duration) -> Option<ProtoDuration> {
 struct Wakes {
     /// Maps the `id` of the watches of each run to its wake.
     runs: HashMap<String, Wake>,
-    /// Returns the `id`, and true if the run handled the wake.
+    /// Returns the `id`, and false if the wake failed.
     calls: JoinSet<(String, bool)>,
 }
 
@@ -580,7 +580,7 @@ impl Wakes {
             }
             Entry::Occupied(mut run) => {
                 let wake = run.get_mut();
-                // A slow wake gets its watch again.
+                // The Store returns a watch again if its wake takes long.
                 if !wake.watches.contains(&watch) && !wake.later.contains(&watch) {
                     wake.later.push(watch);
                 }
@@ -589,7 +589,7 @@ impl Wakes {
     }
 
     /// Returns the watches of the wakes that ended, except for those that failed. The Store returns
-    /// the others again later.
+    /// the watches of a failed wake again.
     fn take_finished(&mut self, notifier: &ActivityNotifier) -> Vec<DueWatch> {
         let mut done = vec![];
         while let Some(finished) = self.calls.try_join_next() {
