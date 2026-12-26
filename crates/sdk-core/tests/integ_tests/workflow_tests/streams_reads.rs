@@ -108,7 +108,7 @@ fn subscribe_to(store: &str, seq: u32, id: &str) -> SubscribeStream {
 }
 
 /// Returns the command for subscription `seq` to Stream `id` in [`STORE`], from its first Record.
-fn subscribe(seq: u32, id: &str) -> Command {
+pub(super) fn subscribe(seq: u32, id: &str) -> Command {
     subscribe_to(STORE, seq, id).into()
 }
 

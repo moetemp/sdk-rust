@@ -102,7 +102,8 @@ message WorkflowActivation {
     repeated uint32 available_internal_flags = 6;
     // The history size in bytes as of the last WFT started event
     uint64 history_size_bytes = 7;
-    // Set true if the most recent WFT started event had this suggestion
+    // Set true if the most recent WFT started event had this suggestion, or if the run already read
+    // so much from Streams that a replay takes long
     bool continue_as_new_suggested = 8;
     // Set to the deployment version of the worker that processed this task,
     // which may be empty. During replay this version may not equal the version

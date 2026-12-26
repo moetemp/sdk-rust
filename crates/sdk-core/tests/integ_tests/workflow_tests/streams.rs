@@ -3,6 +3,7 @@
 //! A real server writes the History and counts the Workflow Task attempts. These tests check
 //! Producer attempts, markers and replay against what the server records.
 
+use super::streams_reads::subscribe;
 use crate::{
     common::{CoreWfStarter, integ_worker_config},
     integ_tests::update_tests::TicketedWftSlots,
@@ -1625,21 +1626,24 @@ async fn appends_handed_over_early_reach_the_store_before_the_completion() {
     assert_eq!(store.bodies("s"), [1, 2, 3]);
 }
 
-// An append fails its Workflow Task in a run with Workflow Task chunking on, because a replay of
-// such a run could deliver its flush results in other activations.
+// A Stream command fails its Workflow Task in a run with Workflow Task chunking on, because a
+// replay of such a run could deliver its flush results and its Records in other activations.
 //
 // The test completes the first two Workflow Tasks itself. The first completion leaves chunking on,
 // and that sets the mode of the run. The second one asks to turn chunking off, with no effect.
 //
-// - In the `live` case, the append comes from a new Workflow Task.
+// - In the `live` case, the command comes from a new Workflow Task.
 // - In the `in_replay` case, it comes from a replayed Workflow Task, whose Workflow code changed
 //   after the first run.
 #[rstest::rstest]
 #[case::live(["other", "go"])]
 #[case::in_replay(["go", "other"])]
 #[tokio::test]
-async fn an_append_fails_its_workflow_task_in_a_run_with_chunking_on(#[case] signals: [&str; 2]) {
-    let (store, run) = start("append_with_chunking_on", &["s"]).await;
+async fn a_stream_command_fails_its_workflow_task_in_a_run_with_chunking_on(
+    #[case] signals: [&str; 2],
+    #[values(append(1, "s"), subscribe(1, "s"))] command: Command,
+) {
+    let (store, run) = start("command_with_chunking_on", &["s"]).await;
     let mut client = run.client.clone();
     let namespace = client.namespace().to_owned();
     let task_queue = TaskQueue {
@@ -1673,8 +1677,7 @@ async fn an_append_fails_its_workflow_task_in_a_run_with_chunking_on(#[case] sig
             .unwrap();
         run.signal(name).await;
     }
-    run.drive(script([("signal go", vec![append(1, "s")])]))
-        .await;
+    run.drive(script([("signal go", vec![command])])).await;
 
     assert_eq!(store.requests(), []);
     let (_, message) = task_failure(&run.history().await);
