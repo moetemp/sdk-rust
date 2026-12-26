@@ -404,7 +404,6 @@ impl WorkflowMachines {
     /// code cancelled in the meantime has no command any more.
     fn next_held_timer(&self) -> Option<Instant> {
         let commands = self.commands.iter();
-        let commands = commands.filter(|command| command.is_reportable(&self.all_machines));
         let timers = commands.filter_map(|command| self.held_timers.get(&command.machine));
         timers.map(|timer| timer.issued_at + timer.time).min()
     }
