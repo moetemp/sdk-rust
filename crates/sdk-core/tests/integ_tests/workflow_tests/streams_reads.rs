@@ -511,30 +511,57 @@ async fn a_command_ends_the_wait_for_records_except_a_timer(
     assert_eq!(count_of(&history, EventType::WorkflowTaskScheduled), 1);
 }
 
+/// How a run leaves its Worker.
+#[derive(Debug, PartialEq)]
+enum Leaves {
+    Evicted,
+    EvictedDuringLastRead,
+    WorkerShutDown,
+}
+
 // A run that leaves its Worker while it waits for Records ends the wait with a watch, so another
 // Worker can go on. It leaves for one of these reasons:
 //
-// - An eviction. Lang gets it after Core completed the Workflow Task.
+// - An eviction. Lang gets it after Core completed the Workflow Task. The eviction can also come
+//   while Core already makes the last read.
 // - The shutdown of the Worker. It doesn't wait for the end of the read window.
 #[rstest::rstest]
-#[case::eviction(false)]
-#[case::shutdown(true)]
+#[case::eviction(Leaves::Evicted, LONG_WINDOW)]
+#[case::eviction_during_the_last_read(Leaves::EvictedDuringLastRead, SHORT_WINDOW)]
+#[case::shutdown(Leaves::WorkerShutDown, LONG_WINDOW)]
 #[tokio::test]
-async fn a_run_that_leaves_its_worker_parks_with_a_watch(#[case] shuts_down: bool) {
-    let (store, run) = start_with_window("read_leaves", &["s"], LONG_WINDOW, TASK_TIMEOUT).await;
+async fn a_run_that_leaves_its_worker_parks_with_a_watch(
+    #[case] leaves: Leaves,
+    #[case] window: Duration,
+) {
+    let (store, run) = start_with_window("read_leaves", &["s"], window, TASK_TIMEOUT).await;
     store.append_from_client("s", [1]);
+    store.hold_last_reads("s");
     let mut workflow = reads_until("s", 2);
     step(&run, &mut workflow).await;
     step(&run, &mut workflow).await;
+    // The first read got Record 1. The second one waits for the next Record, and with the short
+    // window a last read follows it.
+    let last = leaves == Leaves::EvictedDuringLastRead;
     store
-        .wait_until(|store| store.waiting_reads() == 1 && store.reads().len() == 2)
+        .wait_until(|store| {
+            let reads = store.reads();
+            let current = reads
+                .last()
+                .is_some_and(|read| read.watch.is_some() == last);
+            store.waiting_reads() == 1 && reads.len() >= 2 && current
+        })
         .await;
-    if shuts_down {
+    if leaves == Leaves::WorkerShutDown {
+        store.accept_reads("s");
         run.core.initiate_shutdown();
         let error = bounded(run.core.poll_workflow_activation()).await;
         assert_matches!(error, Err(PollError::ShutDown));
     } else {
         run.core.request_workflow_eviction(&run.run_id);
+        // Core returns this number after it handled the request for the eviction.
+        run.core.cached_workflows().await;
+        store.accept_reads("s");
         let evicted = step(&run, |_| Turn::default()).await;
         assert!(is_eviction(&evicted), "{evicted}");
     }

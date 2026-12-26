@@ -171,7 +171,7 @@ impl WorkflowMachines {
                     return Ok(());
                 }
                 self.streams.reads.made_last_reads = true;
-                self.make_last_reads(|subscription| !subscription.is_watched())
+                self.make_last_reads(StreamSubscriptionMachine::needs_last_read)
             }
         }
     }
@@ -210,7 +210,7 @@ impl WorkflowMachines {
     /// Makes the last read of the Workflow Task for each awaited subscription that `needs_read`.
     fn make_last_reads(
         &mut self,
-        needs_read: impl Fn(&StreamSubscriptionMachine) -> bool,
+        needs_read: fn(&StreamSubscriptionMachine) -> bool,
     ) -> Result<()> {
         let max_bytes = self.read_bytes();
         for mkey in self.awaited_subscriptions() {

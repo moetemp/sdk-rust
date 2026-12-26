@@ -167,6 +167,16 @@ impl StreamSubscriptionMachine {
         matches!(self.state(), StreamSubscriptionMachineState::CaughtUp(_))
     }
 
+    /// Returns true if Core has to make the last read before the Workflow Task can end.
+    pub(super) fn needs_last_read(&self) -> bool {
+        matches!(
+            self.state(),
+            StreamSubscriptionMachineState::Idle(_)
+                | StreamSubscriptionMachineState::CaughtUp(_)
+                | StreamSubscriptionMachineState::Reading(_)
+        )
+    }
+
     /// Returns true if the last read of this Workflow Task left a watch at the cursor.
     pub(super) fn is_watched(&self) -> bool {
         matches!(self.state(), StreamSubscriptionMachineState::Watched(_))
