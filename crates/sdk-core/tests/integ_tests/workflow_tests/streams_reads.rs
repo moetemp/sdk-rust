@@ -1360,6 +1360,43 @@ async fn a_cached_run_that_missed_a_read_replays_for_the_same_workflow_task() {
     );
 }
 
+// A query can replay the first read of a run that is in the cache.
+//
+// The first Worker has the run in its cache after Workflow Task 1, which opens no subscription.
+// Another Worker completes Workflow Task 2, in which Workflow code opens one and receives a Record.
+// The query then comes to the first Worker, with no Workflow Task.
+#[tokio::test]
+async fn a_query_replays_a_read_that_the_cached_run_missed() {
+    let (store, run, slots, other) = start_with_two_workers("read_missed_query").await;
+    store.append_from_client("s", [1]);
+    let mut code = answers_queries(|activation| match &summary(activation)[0][..] {
+        "init" => Turn::default(),
+        "signal other" => turn([subscribe(1, "s")], [1]),
+        "signal end" => turn([complete()], []),
+        _ => turn([], [1]),
+    });
+    steps_until_parked(&run, 1, 1, &mut code).await;
+    run.signal("other").await;
+    let taken = take_a_workflow_task(other, &mut code).await;
+    let expected = [["init"], ["signal other"], ["read 1"]];
+    assert_eq!(summaries(&taken), expected);
+
+    slots.grant_all();
+    let replayed = async {
+        let mut activations = vec![];
+        for _ in 0..3 {
+            activations.push(step(&run.lang, &mut code).await);
+        }
+        activations
+    };
+    let ((), replayed) = tokio::join!(run.query(), replayed);
+    let expected = [["signal other"], ["read 1"], ["query"]];
+    assert_eq!(summaries(&replayed), expected);
+    run.signal("end").await;
+    let last = drive(&run.lang, code).await;
+    assert_eq!(summaries(&last), [["signal end"]]);
+}
+
 // An append to the Stream of a parked run wakes the run. The wake leaves no event in History, and
 // the Store removes the watch.
 #[tokio::test]

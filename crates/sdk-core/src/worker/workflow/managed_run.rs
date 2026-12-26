@@ -15,7 +15,7 @@ use crate::{
             WftFailureKind, WorkflowTaskInfo, fatal,
             history_update::HistoryPaginator,
             machines::WorkflowMachines,
-            streams::{RunState, RunStreams, StreamManager},
+            streams::{RunState, RunStreams, StreamManager, manager::Outcome},
         },
     },
 };
@@ -1919,7 +1919,11 @@ impl WorkflowManager {
     /// Let this workflow know that something we've been waiting locally on has resolved, like a
     /// local activity or side effect
     fn notify_of_local_result(&mut self, resolved: LocalResolution) -> Result<()> {
-        if self.awaiting_activation_completion || self.awaiting_next_wft {
+        // A replay waits for these Records with no activation. The replay for a legacy query also
+        // does that before the next WFT.
+        let replays = matches!(&resolved, LocalResolution::Stream(resolution)
+            if matches!(resolution.outcome, Outcome::ReadAgain { .. }));
+        if !replays && (self.awaiting_activation_completion || self.awaiting_next_wft) {
             debug!(
                 resolution = ?resolved,
                 awaiting_activation_completion = self.awaiting_activation_completion,
