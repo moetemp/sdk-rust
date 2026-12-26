@@ -71,7 +71,10 @@ use temporalio_common::{
             workflow_activation::{
                 self, NotifyHasPatch, UpdateRandomSeed, WorkflowActivation, workflow_activation_job,
             },
-            workflow_commands::{ContinueAsNewWorkflowExecution, update_response},
+            workflow_commands::{
+                CancelStreamSubscription, ContinueAsNewWorkflowExecution, SubscribeStream,
+                update_response,
+            },
         },
         temporal::api::{
             command::v1::{Command as ProtoCommand, command::Attributes as ProtoCmdAttrs},
@@ -1749,7 +1752,10 @@ impl WorkflowMachines {
             } = cmd;
             let stream_command = matches!(
                 variant,
-                WFCommandVariant::AppendToStream(_) | WFCommandVariant::FlushStream(_)
+                WFCommandVariant::AppendToStream(_)
+                    | WFCommandVariant::FlushStream(_)
+                    | WFCommandVariant::SubscribeStream(_)
+                    | WFCommandVariant::CancelStreamSubscription(_)
             );
             // Replay delivers Stream results in the activations of the first run only when it
             // applies each Workflow Task separately, which needs chunking off.
@@ -2044,6 +2050,12 @@ impl WorkflowMachines {
                     self.id_to_machine.insert(CommandID::StreamFlush(seq), mkey);
                     self.stream_flushes.insert(seq, mkey);
                     self.process_machine_responses(mkey, responses)?;
+                }
+                WFCommandVariant::SubscribeStream(SubscribeStream { seq, .. })
+                | WFCommandVariant::CancelStreamSubscription(CancelStreamSubscription { seq }) => {
+                    return Err(WFMachinesError::Stream(format!(
+                        "Core can't read a Stream in Workflow code yet (subscription {seq})"
+                    )));
                 }
             }
         }

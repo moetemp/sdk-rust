@@ -1739,6 +1739,8 @@ enum WFCommandVariant {
     RequestCancelNexusOperation(RequestCancelNexusOperation),
     AppendToStream(AppendToStream),
     FlushStream(FlushStream),
+    SubscribeStream(SubscribeStream),
+    CancelStreamSubscription(CancelStreamSubscription),
 }
 
 impl TryFrom<WorkflowCommand> for WFCommand {
@@ -1802,6 +1804,10 @@ impl TryFrom<WorkflowCommand> for WFCommand {
             }
             workflow_command::Variant::AppendToStream(s) => WFCommandVariant::AppendToStream(s),
             workflow_command::Variant::FlushStream(s) => WFCommandVariant::FlushStream(s),
+            workflow_command::Variant::SubscribeStream(s) => WFCommandVariant::SubscribeStream(s),
+            workflow_command::Variant::CancelStreamSubscription(s) => {
+                WFCommandVariant::CancelStreamSubscription(s)
+            }
         };
         Ok(Self {
             variant,
@@ -2009,8 +2015,9 @@ impl LocalActivityRequestSink for LAReqSink {
 /// 5. all others
 /// 6. local activity resolutions
 /// 7. stream flush results
-/// 8. queries
-/// 9. evictions
+/// 8. stream read results
+/// 9. queries
+/// 10. evictions
 ///
 /// See the [WorkflowActivation] docstring for more detail
 ///
@@ -2048,13 +2055,14 @@ fn prepare_to_ship_activation(wfa: &mut WorkflowActivation) {
                 workflow_activation_job::Variant::DoUpdate(_) => 3,
                 workflow_activation_job::Variant::ResolveActivity(ra) if ra.is_local => 5,
                 workflow_activation_job::Variant::ResolveStreamFlush(_) => 6,
+                workflow_activation_job::Variant::ResolveStreamRead(_) => 7,
                 // In principle we should never actually need to sort these with the others, since
                 // queries always get their own activation, but, maintaining the semantic is
                 // reasonable.
-                workflow_activation_job::Variant::QueryWorkflow(_) => 7,
+                workflow_activation_job::Variant::QueryWorkflow(_) => 8,
                 // Also shouldn't ever end up anywhere but the end by construction, but no harm in
                 // double-checking.
-                workflow_activation_job::Variant::RemoveFromCache(_) => 8,
+                workflow_activation_job::Variant::RemoveFromCache(_) => 9,
                 _ => 4,
             }
         }
