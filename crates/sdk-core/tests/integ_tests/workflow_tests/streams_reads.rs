@@ -1401,3 +1401,108 @@ async fn the_notifier_removes_the_watch_of_an_ended_run() {
     store.append_from_client("s", [1]);
     store.wait_until(|store| store.watches().is_empty()).await;
 }
+
+/// Returns Workflow code that reads Stream `s` until it receives the Record with the number `last`.
+/// For a backoff, it starts a Timer with a short time and awaits the subscription again after it.
+fn waits_out_backoffs(last: u32) -> impl FnMut(&WorkflowActivation) -> Turn {
+    let mut timers = 0;
+    let mut awaits = vec![1];
+    move |activation| {
+        let mut commands = vec![];
+        for job in summary(activation) {
+            match &job[..] {
+                "init" => commands.push(subscribe(1, "s")),
+                "read 1" if matches!(reads([activation])[0].status, Some(Status::Backoff(_))) => {
+                    timers += 1;
+                    let timer = StartTimer {
+                        seq: timers,
+                        start_to_fire_timeout: Some(prost_types::Duration {
+                            seconds: 1,
+                            nanos: 0,
+                        }),
+                    };
+                    commands.push(timer.into());
+                    awaits.clear();
+                }
+                _ => awaits = vec![1],
+            }
+        }
+        if records([activation]).contains(&last) {
+            return turn([complete()], []);
+        }
+        turn(commands, awaits.clone())
+    }
+}
+
+/// Returns the backoffs in `activations`, in seconds.
+fn backoffs<'a>(activations: impl IntoIterator<Item = &'a WorkflowActivation>) -> Vec<i64> {
+    let reads = reads(activations).into_iter();
+    reads
+        .filter_map(|read| match read.status {
+            Some(Status::Backoff(backoff)) => Some(backoff.backoff_duration.unwrap().seconds),
+            _ => None,
+        })
+        .collect()
+}
+
+// If the storage service is down, Workflow code gets no error. It gets a backoff, which doubles
+// until a read succeeds. The run parks with a Timer in the meantime, and the read goes on from its
+// cursor. A replay gives the same backoffs without an outage.
+//
+// 1. The storage service is down from the start, and it's back after two backoffs.
+// 2. It's down again after Record 1, and back after one backoff.
+#[tokio::test]
+async fn an_outage_gives_a_backoff_and_no_error() {
+    let (store, run) =
+        start_with_window("read_outage", &["s"], SHORT_WINDOW, SHORT_TASK_TIMEOUT).await;
+    store.append_from_client("s", [1]);
+    let down = || store.fail_reads("s", ReadError::store_unavailable("The storage is down"));
+    down();
+    let mut code = waits_out_backoffs(2);
+    let mut given = 0;
+    let live = drive(&run.lang, |activation| {
+        if records([activation]) == [1] {
+            down();
+        }
+        if !backoffs([activation]).is_empty() {
+            given += 1;
+            if given == 2 {
+                store.accept_reads("s");
+            }
+            if given == 3 {
+                store.accept_reads("s");
+                store.append_from_client("s", [2]);
+            }
+        }
+        code(activation)
+    })
+    .await;
+
+    assert_eq!(backoffs(&live), [10, 20, 10]);
+    assert_eq!(pages(&live), [[1], [2]]);
+    let history = run.history().await;
+    assert_eq!(count_of(&history, EventType::WorkflowTaskFailed), 0);
+    assert_eq!(count_of(&history, EventType::TimerFired), 3);
+    let (replayed, _) = replay(&history, &store, waits_out_backoffs(2)).await;
+    assert_eq!(repeated(&replayed), repeated(&live));
+}
+
+// A Store that doesn't respond counts as an outage too.
+#[tokio::test]
+async fn a_store_that_does_not_respond_gives_a_backoff() {
+    let (store, run) =
+        start_with_window("read_no_response", &["s"], SHORT_WINDOW, SHORT_TASK_TIMEOUT).await;
+    store.append_from_client("s", [1]);
+    store.hold_reads("s");
+    let mut code = waits_out_backoffs(1);
+    let activations = drive(&run.lang, |activation| {
+        if !backoffs([activation]).is_empty() {
+            store.accept_reads("s");
+        }
+        code(activation)
+    })
+    .await;
+
+    assert_eq!(backoffs(&activations), [10]);
+    assert_eq!(records(&activations), [1]);
+}

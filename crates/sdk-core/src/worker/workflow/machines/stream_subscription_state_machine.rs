@@ -23,7 +23,10 @@ use prost::Message;
 use std::time::{Duration, Instant, SystemTime};
 use temporalio_common::protos::{
     coresdk::{
-        external_data::{StreamFailure, StreamReadDelivery, StreamReadEntry, stream_read_delivery},
+        external_data::{
+            StreamFailure, StreamReadBackoffData, StreamReadDelivery, StreamReadEntry,
+            stream_read_delivery,
+        },
         workflow_activation::{
             ResolveStreamRead, StreamReadBackoff, StreamRecords, resolve_stream_read,
         },
@@ -39,6 +42,10 @@ const SMALL_PAGE_PAUSE: Duration = Duration::from_millis(100);
 /// each failure, up to the maximum.
 const FIRST_RETRY_PAUSE: Duration = Duration::from_millis(100);
 const MAX_RETRY_PAUSE: Duration = Duration::from_secs(1);
+/// The first backoff of a subscription. It doubles with each backoff until a read succeeds, up to
+/// the maximum.
+const FIRST_BACKOFF: Duration = Duration::from_secs(10);
+const MAX_BACKOFF: Duration = Duration::from_secs(5 * 60);
 
 fsm! {
     pub(super) name StreamSubscriptionMachine;
@@ -79,6 +86,12 @@ fsm! {
     // Another subscription received a page, so the Workflow Task goes on.
     Watched --(Read(ReadLimits), shared on_read) --> Reading;
 
+    // The storage service has been down for too long. Workflow code waits with a Timer, so the run
+    // can park.
+    Idle --(BackOff(StreamFailure), shared on_back_off) --> PageReady;
+    Reading --(BackOff(StreamFailure), shared on_back_off) --> PageReady;
+    ReadingLast --(BackOff(StreamFailure), shared on_back_off) --> PageReady;
+
     // The Store has the watch until a notifier gets it. The next Workflow Task still has to read,
     // because the watch can be the reason for it.
     CaughtUp --(NewTask) --> Idle;
@@ -101,6 +114,8 @@ pub(super) enum Page {
     Records(Vec<StreamRecord>),
     /// The Store refused the read.
     Refused(StreamFailure),
+    /// Workflow code has to wait before it awaits the subscription again.
+    Backoff(StreamReadBackoffData),
 }
 
 /// The result of a read call.
@@ -111,7 +126,7 @@ pub(super) enum ReadResult {
     /// There was no Record, and the Store keeps the watch of the read.
     Watched,
     /// The storage service was down at this time, or it didn't respond.
-    Unavailable(Instant),
+    Unavailable(Instant, StreamFailure),
 }
 
 /// When Core delivers a page.
@@ -149,6 +164,8 @@ pub(super) fn new_stream_subscription(
         call: 0,
         not_before: None,
         failures: 0,
+        outage: None,
+        backoffs: 0,
         delivered: None,
     };
     StreamSubscriptionMachine::from_parts(state, shared)
@@ -232,6 +249,16 @@ impl StreamSubscriptionMachine {
         self.is_reading() && self.shared_state.call == call
     }
 
+    /// Returns the last failure if the storage service was down at the last read.
+    pub(super) fn outage(&self) -> Option<&StreamFailure> {
+        self.shared_state.outage.as_ref()
+    }
+
+    /// Returns true if Workflow code already waited for the storage service with a Timer.
+    pub(super) fn has_backed_off(&self) -> bool {
+        self.shared_state.backoffs > 0
+    }
+
     /// Forgets what the reads of the last Workflow Task found.
     pub(super) fn new_task(&mut self) -> Result<Vec<MachineResponse>, WFMachinesError> {
         if matches!(
@@ -280,8 +307,13 @@ pub(super) struct SharedState {
     call: u32,
     /// When the next read call can start.
     not_before: Option<Instant>,
-    /// The number of read calls since the last one that the storage service responded to.
+    /// The number of read calls since the last one that the storage service responded to, or since
+    /// the last backoff.
     failures: u32,
+    /// The failure of the last one of those calls.
+    outage: Option<StreamFailure>,
+    /// The number of backoffs since the last read that succeeded.
+    backoffs: u32,
     /// The entry of the subscription in the next read marker, with the hash of its Records so far.
     delivered: Option<(StreamReadEntry, RecordHash)>,
 }
@@ -339,14 +371,36 @@ impl SharedState {
 
     /// Sets when the next read call can start, by the result of the last one.
     fn read_returned(&mut self, result: &ReadResult) {
-        let ReadResult::Unavailable(now) = result else {
+        let ReadResult::Unavailable(now, failure) = result else {
             self.failures = 0;
+            self.outage = None;
+            self.backoffs = 0;
             return;
         };
         let pause = FIRST_RETRY_PAUSE * (1 << self.failures.min(4));
         self.failures += 1;
+        self.outage = Some(failure.clone());
         self.not_before = Some(*now + pause.min(MAX_RETRY_PAUSE));
     }
+
+    /// Returns the next backoff.
+    fn back_off(&mut self, cause: StreamFailure) -> Page {
+        let duration = FIRST_BACKOFF * (1 << self.backoffs.min(5));
+        self.backoffs += 1;
+        self.failures = 0;
+        self.outage = None;
+        self.not_before = None;
+        Page::Backoff(StreamReadBackoffData {
+            duration: duration.min(MAX_BACKOFF).try_into().ok(),
+            cause: Some(cause),
+        })
+    }
+}
+
+fn backoff_status(backoff: &StreamReadBackoffData) -> resolve_stream_read::Status {
+    resolve_stream_read::Status::Backoff(StreamReadBackoff {
+        backoff_duration: backoff.duration,
+    })
 }
 
 #[derive(Debug, derive_more::Display)]
@@ -403,15 +457,14 @@ impl Replaying {
         }
         let (status, next) = match delivery.result {
             stream_read_delivery::Result::Records(_) => {
+                shared.backoffs = 0;
                 let records = delivery.records;
                 let records = resolve_stream_read::Status::Records(StreamRecords { records });
                 (records, Self.into())
             }
             stream_read_delivery::Result::Backoff(backoff) => {
-                let backoff = StreamReadBackoff {
-                    backoff_duration: backoff.duration,
-                };
-                (resolve_stream_read::Status::Backoff(backoff), Self.into())
+                shared.backoffs += 1;
+                (backoff_status(&backoff), Self.into())
             }
             stream_read_delivery::Result::Failure(failure) => {
                 let failed = resolve_stream_read::Status::Failed(read_failure(&failure));
@@ -444,6 +497,14 @@ impl Idle {
         max_bytes: i64,
     ) -> StreamSubscriptionMachineTransition<ReadingLast> {
         TransitionResult::commands([shared.read_call(max_bytes, None)])
+    }
+
+    fn on_back_off(
+        self,
+        shared: &mut SharedState,
+        cause: StreamFailure,
+    ) -> StreamSubscriptionMachineTransition<PageReady> {
+        TransitionResult::ok([], PageReady(shared.back_off(cause)))
     }
 }
 
@@ -481,9 +542,18 @@ impl Reading {
         let state = match result {
             ReadResult::Page(page) => PageReady(page).into(),
             ReadResult::NoRecord | ReadResult::Watched => CaughtUp.into(),
-            ReadResult::Unavailable(_) => Idle.into(),
+            ReadResult::Unavailable(..) => Idle.into(),
         };
         TransitionResult::ok([], state)
+    }
+
+    fn on_back_off(
+        self,
+        shared: &mut SharedState,
+        cause: StreamFailure,
+    ) -> StreamSubscriptionMachineTransition<PageReady> {
+        let page = PageReady(shared.back_off(cause));
+        TransitionResult::ok([StreamSubscriptionCommand::StopRead], page)
     }
 
     fn on_read_last(
@@ -512,9 +582,17 @@ impl ReadingLast {
         let state = match result {
             ReadResult::Page(page) => PageReady(page).into(),
             ReadResult::Watched => Watched.into(),
-            ReadResult::NoRecord | ReadResult::Unavailable(_) => Idle.into(),
+            ReadResult::NoRecord | ReadResult::Unavailable(..) => Idle.into(),
         };
         TransitionResult::ok([], state)
+    }
+
+    fn on_back_off(
+        self,
+        shared: &mut SharedState,
+        cause: StreamFailure,
+    ) -> StreamSubscriptionMachineTransition<PageReady> {
+        Reading.on_back_off(shared, cause)
     }
 
     // The read can still leave a watch. Core can't tell if that watch is the reason for the new
@@ -552,6 +630,7 @@ impl PageReady {
         delivery: Delivery,
     ) -> StreamSubscriptionMachineTransition<IdleOrEnded> {
         let time = Some(delivery.time);
+        shared.waited = false;
         let records = match self.0 {
             Page::Records(records) => records,
             Page::Refused(failure) => {
@@ -561,10 +640,16 @@ impl PageReady {
                 let deliver = StreamSubscriptionCommand::Deliver { status, time };
                 return TransitionResult::ok([deliver], Ended.into());
             }
+            Page::Backoff(backoff) => {
+                let status = backoff_status(&backoff);
+                let result = stream_read_delivery::Result::Backoff(backoff);
+                shared.record_delivery(delivery, &[], result);
+                let deliver = StreamSubscriptionCommand::Deliver { status, time };
+                return TransitionResult::ok([deliver], Idle.into());
+            }
         };
         let count = stream_read_delivery::Result::Records(records.len() as u32);
         shared.record_delivery(delivery, &records, count);
-        shared.waited = false;
         let subscription = &mut shared.subscription;
         let bytes: usize = records.iter().map(Message::encoded_len).sum();
         let small = records.len() * 2 < subscription.max_records as usize

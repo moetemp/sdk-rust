@@ -164,7 +164,7 @@ impl WorkflowMachines {
                     ReadResult::Page(Page::Refused(recorded(&error)))
                 }
                 ReadReason::Other(AnyReason::StoreUnavailable) => {
-                    ReadResult::Unavailable(Instant::now())
+                    ReadResult::Unavailable(Instant::now(), recorded(&error))
                 }
                 // The setup of the Worker or the Store is wrong. A deploy can fix it, so the
                 // Workflow must not get an error that it can't undo.
@@ -201,6 +201,7 @@ impl WorkflowMachines {
         }
         let now = Instant::now();
         let end = self.stream_task_end(now);
+        self.back_off_stream_reads(end)?;
         if self.delivers_stream_pages(end) {
             // The server knows when the Workflow Task started, and the clock of the Worker can
             // differ from the server's clock.
@@ -242,6 +243,26 @@ impl WorkflowMachines {
                 self.make_last_reads(StreamSubscriptionMachine::needs_last_read)
             }
         }
+    }
+
+    /// Gives a backoff to each awaited subscription whose storage service has been down for too
+    /// long. Workflow code gets no error, because it couldn't do more than wait either.
+    ///
+    /// Core tries to read until the limit of the Workflow Task. After a backoff, it tries for one
+    /// read window.
+    fn back_off_stream_reads(&mut self, end: Option<TaskEnd>) -> Result<()> {
+        for mkey in self.awaited_subscriptions() {
+            let subscription = self.subscription(mkey);
+            let gives_up = match end {
+                Some(TaskEnd::Limit) => true,
+                Some(TaskEnd::Quiet) => subscription.has_backed_off(),
+                _ => false,
+            };
+            if gives_up && let Some(cause) = subscription.outage().cloned() {
+                self.subscription_event(mkey, Event::BackOff(cause))?;
+            }
+        }
+        Ok(())
     }
 
     /// Starts a read for each awaited subscription that has no read and no page. The read waits for
