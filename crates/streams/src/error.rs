@@ -15,8 +15,8 @@ pub enum AnyReason {
     /// returns it for an answer that breaks the contract of [`StreamStore`](crate::StreamStore). An
     /// append or a create that fails this way may still have taken effect.
     StoreCorrupt,
-    /// The Store doesn't support something that the call needs. The runtime returns it for a
-    /// Record that is larger than its limits take.
+    /// The Store doesn't support something that the call needs. The runtime returns it for a read
+    /// with a watch if the Store didn't keep the watch.
     Unsupported,
     /// The Stream was written with a newer format version than this build understands.
     FormatTooNew,
@@ -123,6 +123,8 @@ pub type ReadError = StreamError<ReadReason>;
 pub type DescribeError = StreamError<DescribeReason>;
 /// An error that any call can return. `?` converts it into the error of an operation.
 pub type AnyError = StreamError<AnyReason>;
+/// The error of a poll for watches, which has no reasons of its operation.
+pub type WatchError = AnyError;
 
 impl<R> StreamError<R> {
     /// Creates an error with the given reason and message.

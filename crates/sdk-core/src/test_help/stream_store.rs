@@ -4,7 +4,7 @@
 use futures_util::future::{BoxFuture, poll_fn};
 use parking_lot::Mutex;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     mem,
     panic::Location,
     sync::{Arc, mpsc},
@@ -16,16 +16,20 @@ use temporalio_common::protos::{
     temporal::api::common::v1::Payload,
 };
 use temporalio_streams::{
-    AnyError, AppendError, AppendReason, CreateError, DescribeError, ReadError, StreamError,
-    StreamStore,
+    AnyError, AnyReason, AppendError, AppendReason, CreateError, DescribeError, ReadError,
+    ReadReason, StreamError, StreamStore, WatchError,
     attempt::{ATTEMPT_KEY_LEN, attempt_key, producer_key},
     proto::{
-        AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest, CreateStreamResponse,
-        DescribeStreamRequest, DescribeStreamResponse, ReadRecordsRequest, ReadRecordsResponse,
-        StreamRecord, sdk::StreamRef,
+        AppendRecordsRequest, AppendRecordsResponse, ClientProducer, CreateStreamRequest,
+        CreateStreamResponse, DescribeStreamRequest, DescribeStreamResponse, DueWatch,
+        PollWatchesRequest, PollWatchesResponse, Producer, ReadRecordsRequest, ReadRecordsResponse,
+        StreamRecord, producer::Kind, sdk::StreamRef,
     },
 };
-use tokio::sync::{oneshot, watch};
+use tokio::{
+    sync::{oneshot, watch},
+    time::Instant,
+};
 
 fn stream_ref(store: &str, id: &str) -> Option<StreamRef> {
     Some(StreamRef {
@@ -45,8 +49,9 @@ pub fn append_cmd(store: &str, seq: u32, id: &str) -> Variant {
     .into()
 }
 
-/// Returns the seq in the body of a Record of [`append_cmd`].
-fn seq_of(body: &Option<Payload>) -> u32 {
+/// Returns the number in the body of a Record of [`append_cmd`] or
+/// [`MemoryStore::append_from_client`].
+pub fn seq_of(body: &Option<Payload>) -> u32 {
     let body = body.clone().expect("The Record has a body");
     u32::from_be_bytes(body.data.try_into().unwrap())
 }
@@ -85,6 +90,39 @@ impl Stream {
     fn offset(&self, index: usize) -> Vec<u8> {
         (self.base + (index as u64 + 1) * 16).to_be_bytes().to_vec()
     }
+
+    /// Returns the Records after `offset`.
+    fn after(&self, offset: &[u8]) -> &[StreamRecord] {
+        let first = self
+            .records
+            .partition_point(|record| record.offset.as_slice() <= offset);
+        &self.records[first..]
+    }
+}
+
+/// A watch that a read left. See [`StreamStore::poll_watches`].
+struct Watch {
+    notifier: String,
+    watch: DueWatch,
+    /// When a poll last returned the watch.
+    returned_at: Option<Instant>,
+}
+
+/// The calls of one kind that the Store received, except the appends.
+struct Calls<Request> {
+    /// The request of each call, in the order of the calls.
+    requests: Vec<Request>,
+    /// The number of calls that haven't returned and that Core didn't drop.
+    waiting: usize,
+}
+
+impl<Request> Default for Calls<Request> {
+    fn default() -> Self {
+        Self {
+            requests: vec![],
+            waiting: 0,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -120,6 +158,15 @@ struct State {
     panics_past_the_call: bool,
     /// The channels of [`MemoryStore::block_next`].
     blocks: Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>,
+    reads: Calls<ReadRecordsRequest>,
+    polls: Calls<PollWatchesRequest>,
+    watches: Vec<Watch>,
+    /// Fails each read of a Stream.
+    read_errors: HashMap<String, ReadError>,
+    /// The Streams whose reads get no response.
+    held_reads: HashSet<String>,
+    /// Whether the Store has no `poll_watches`.
+    has_no_watches: bool,
 }
 
 /// In-memory Store that recognizes repeated Records and fences older attempts.
@@ -131,6 +178,7 @@ struct State {
 /// - Once a later attempt of the Producer writes, the Store refuses any write from an earlier
 ///   attempt as `FENCED`.
 /// - It performs the calls of each Stream one at a time, in the order of the calls.
+/// - It compares the offset of each watch with its Stream in each `poll_watches` call.
 #[derive(Default)]
 pub struct MemoryStore {
     state: Mutex<State>,
@@ -311,6 +359,93 @@ impl MemoryStore {
         self.records(id)[index].offset.clone()
     }
 
+    /// Appends one Record from a client to Stream `id` for each of `numbers`. The body of a Record
+    /// is its number, as in [`append_cmd`].
+    pub fn append_from_client(&self, id: &str, numbers: impl IntoIterator<Item = u32>) {
+        let bodies = numbers.into_iter().map(|number| number.to_be_bytes());
+        self.append_bodies(id, bodies.map(|body| Payload::from(body.to_vec())));
+    }
+
+    /// Appends one Record from a client to Stream `id` for each of `bodies`.
+    pub fn append_bodies(&self, id: &str, bodies: impl IntoIterator<Item = Payload>) {
+        let producer = Producer {
+            kind: Some(Kind::Client(ClientProducer {
+                namespace: "n".to_string(),
+                id: "client".to_string(),
+            })),
+        };
+        let mut state = self.state.lock();
+        let stream = state.streams.get_mut(id).expect("The Stream exists");
+        for body in bodies {
+            let offset = stream.offset(stream.records.len());
+            stream.records.push(StreamRecord {
+                producer: Some(producer.clone()),
+                body: Some(body),
+                offset,
+            });
+        }
+        drop(state);
+        self.changed();
+    }
+
+    /// Changes Stream `id` in a way that a Store never does. A replay has to find such a change.
+    pub fn tamper(&self, id: &str, change: impl FnOnce(&mut Vec<StreamRecord>)) {
+        let mut state = self.state.lock();
+        change(&mut state.streams.get_mut(id).unwrap().records);
+    }
+
+    /// Fails each read of Stream `id` with `error`, until [`Self::accept_reads`].
+    pub fn fail_reads(&self, id: &str, error: ReadError) {
+        self.state.lock().read_errors.insert(id.to_string(), error);
+        self.changed();
+    }
+
+    /// Ends [`Self::fail_reads`] and [`Self::hold_reads`] for Stream `id`.
+    pub fn accept_reads(&self, id: &str) {
+        let mut state = self.state.lock();
+        state.read_errors.remove(id);
+        state.held_reads.remove(id);
+        drop(state);
+        self.changed();
+    }
+
+    /// Gives no response to the reads of Stream `id`, until [`Self::accept_reads`].
+    pub fn hold_reads(&self, id: &str) {
+        self.state.lock().held_reads.insert(id.to_string());
+    }
+
+    /// Makes the Store refuse each `poll_watches`, as a Store without this method does.
+    pub fn have_no_watches(&self) {
+        self.state.lock().has_no_watches = true;
+    }
+
+    /// Returns the request of each read, oldest first. It includes the reads that still wait.
+    pub fn reads(&self) -> Vec<ReadRecordsRequest> {
+        self.state.lock().reads.requests.clone()
+    }
+
+    /// The number of reads that haven't returned. A read that Core dropped doesn't count.
+    pub fn waiting_reads(&self) -> usize {
+        self.state.lock().reads.waiting
+    }
+
+    /// Returns the request of each `poll_watches`, oldest first.
+    pub fn polls(&self) -> Vec<PollWatchesRequest> {
+        self.state.lock().polls.requests.clone()
+    }
+
+    /// The number of `poll_watches` calls that haven't returned.
+    pub fn waiting_polls(&self) -> usize {
+        self.state.lock().polls.waiting
+    }
+
+    /// Returns each watch that the Store has, also if it's not due.
+    pub fn watches(&self) -> Vec<DueWatch> {
+        let state = self.state.lock();
+        let watches = state.watches.iter();
+        watches.map(|watch| watch.watch.clone()).collect()
+    }
+
     fn changed(&self) {
         self.changes.send_modify(|count| *count += 1);
     }
@@ -343,6 +478,43 @@ impl Drop for Leave<'_> {
         drop(state);
         self.store.changed();
     }
+}
+
+/// Counts a read or a `poll_watches` as waiting until it returns or the caller drops it.
+struct Waits<'a, Request> {
+    store: &'a MemoryStore,
+    calls: fn(&mut State) -> &mut Calls<Request>,
+}
+
+impl<'a, Request> Waits<'a, Request> {
+    fn new(
+        store: &'a MemoryStore,
+        request: Request,
+        calls: fn(&mut State) -> &mut Calls<Request>,
+    ) -> Self {
+        let mut state = store.state.lock();
+        let made = calls(&mut state);
+        made.requests.push(request);
+        made.waiting += 1;
+        drop(state);
+        store.changed();
+        Self { store, calls }
+    }
+}
+
+impl<Request> Drop for Waits<'_, Request> {
+    fn drop(&mut self) {
+        let mut state = self.store.state.lock();
+        (self.calls)(&mut state).waiting -= 1;
+        drop(state);
+        self.store.changed();
+    }
+}
+
+/// Returns when a call that waits up to `wait` ends.
+fn ends_at(wait: Option<prost_types::Duration>) -> Instant {
+    let wait = wait.unwrap_or_default().try_into();
+    Instant::now() + wait.expect("The runtime checks the wait")
 }
 
 const NOT_CREATED: &str = "Nobody created the Stream";
@@ -418,6 +590,101 @@ impl State {
         };
         stream.producers.insert(id, latest);
         Ok(AppendRecordsResponse { last_offset })
+    }
+
+    /// Reads one page, or keeps the watch of `request`. Returns `None` if the read has to wait.
+    fn read(
+        &mut self,
+        request: &ReadRecordsRequest,
+        ends: bool,
+    ) -> Result<Option<ReadRecordsResponse>, ReadError> {
+        let id = &request.stream_id;
+        if self.held_reads.contains(id) {
+            return Ok(None);
+        }
+        if let Some(error) = self.read_errors.get(id) {
+            return Err(error.clone());
+        }
+        let stream = self.streams.get(id);
+        let stream =
+            stream.ok_or_else(|| ReadError::operation(ReadReason::NotFound, NOT_CREATED))?;
+        let end = stream.records.last().map_or(&[][..], |last| &last.offset);
+        if request.after_offset.as_slice() > end {
+            let message = "The offset is after the last Record";
+            return Err(ReadError::operation(ReadReason::OffsetTooHigh, message));
+        }
+        let mut page = ReadRecordsResponse::default();
+        let max = match request.max_records {
+            0 => usize::MAX,
+            max => max as usize,
+        };
+        let records = stream.after(&request.after_offset);
+        // The runtime trims the page to `max_bytes`.
+        page.records = records[..records.len().min(max)].to_vec();
+        if !page.records.is_empty() {
+            return Ok(Some(page));
+        }
+        let Some(watch) = &request.watch else {
+            return Ok(ends.then_some(page));
+        };
+        let due = DueWatch {
+            id: watch.id.clone(),
+            stream_id: id.clone(),
+            after_offset: request.after_offset.clone(),
+        };
+        let mut watches = self.watches.iter();
+        if !watches.any(|kept| kept.watch == due && kept.notifier == watch.notifier) {
+            self.watches.push(Watch {
+                notifier: watch.notifier.clone(),
+                watch: due,
+                returned_at: None,
+            });
+        }
+        page.watched = true;
+        Ok(Some(page))
+    }
+
+    /// Returns up to `max_watches` due watches, one of each Stream in turn. If there is none,
+    /// returns when a poll can return a due watch again.
+    fn due_watches(
+        &mut self,
+        request: &PollWatchesRequest,
+    ) -> Result<Vec<DueWatch>, Option<Instant>> {
+        let redeliver_after = request.redeliver_after.unwrap_or_default().try_into();
+        let redeliver_after: Duration = redeliver_after.expect("The runtime checks the time");
+        let now = Instant::now();
+        let mut due: BTreeMap<&str, VecDeque<usize>> = BTreeMap::new();
+        let mut again: Option<Instant> = None;
+        for (index, kept) in self.watches.iter().enumerate() {
+            let DueWatch {
+                stream_id,
+                after_offset,
+                ..
+            } = &kept.watch;
+            let is_due = kept.notifier == request.notifier
+                && !self.streams[stream_id].after(after_offset).is_empty();
+            if !is_due {
+                continue;
+            }
+            match kept.returned_at.map(|at| at + redeliver_after) {
+                Some(at) if at > now => again = Some(again.map_or(at, |again| again.min(at))),
+                _ => due.entry(stream_id).or_default().push_back(index),
+            }
+        }
+        let mut turns = vec![];
+        while due.values().any(|watches| !watches.is_empty()) {
+            turns.extend(due.values_mut().filter_map(VecDeque::pop_front));
+        }
+        turns.truncate(request.max_watches as usize);
+        if turns.is_empty() {
+            return Err(again);
+        }
+        let watches = turns.into_iter().map(|index| {
+            let kept = &mut self.watches[index];
+            kept.returned_at = Some(now);
+            kept.watch.clone()
+        });
+        Ok(watches.collect())
     }
 }
 
@@ -513,9 +780,25 @@ impl StreamStore for MemoryStore {
 
     fn read_records<'a>(
         &'a self,
-        _: &'a ReadRecordsRequest,
+        request: &'a ReadRecordsRequest,
     ) -> BoxFuture<'a, Result<ReadRecordsResponse, ReadError>> {
-        unimplemented!("No test reads this Store")
+        Box::pin(async move {
+            let mut changes = self.changes.subscribe();
+            let _waits = Waits::new(self, request.clone(), |state| &mut state.reads);
+            let ends_at = ends_at(request.wait);
+            loop {
+                let ends = Instant::now() >= ends_at;
+                if let Some(page) = self.state.lock().read(request, ends)? {
+                    return Ok(page);
+                }
+                if ends {
+                    // The Store holds the read, so it gets no response at all.
+                    let _ = changes.changed().await;
+                } else {
+                    let _ = tokio::time::timeout_at(ends_at, changes.changed()).await;
+                }
+            }
+        })
     }
 
     fn describe_stream<'a>(
@@ -523,5 +806,153 @@ impl StreamStore for MemoryStore {
         _: &'a DescribeStreamRequest,
     ) -> BoxFuture<'a, Result<DescribeStreamResponse, DescribeError>> {
         unimplemented!("No test describes a Stream of this Store")
+    }
+
+    fn poll_watches<'a>(
+        &'a self,
+        request: &'a PollWatchesRequest,
+    ) -> BoxFuture<'a, Result<PollWatchesResponse, WatchError>> {
+        Box::pin(async move {
+            let mut changes = self.changes.subscribe();
+            let _waits = Waits::new(self, request.clone(), |state| &mut state.polls);
+            {
+                let mut state = self.state.lock();
+                if state.has_no_watches {
+                    let message = "The Store has no watches";
+                    return Err(StreamError::new(AnyReason::Unsupported, message));
+                }
+                let kept = |watch: &Watch| {
+                    watch.notifier != request.notifier || !request.done.contains(&watch.watch)
+                };
+                state.watches.retain(kept);
+            }
+            self.changed();
+            let ends_at = ends_at(request.wait);
+            loop {
+                let again = match self.state.lock().due_watches(request) {
+                    Ok(watches) => return Ok(PollWatchesResponse { watches }),
+                    Err(again) => again,
+                };
+                if Instant::now() >= ends_at {
+                    return Ok(PollWatchesResponse::default());
+                }
+                let until = again.map_or(ends_at, |again| again.min(ends_at));
+                let _ = tokio::time::timeout_at(until, changes.changed()).await;
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+    use temporalio_streams::{StreamRuntime, proto::StreamWatch, record::StoreLimits};
+
+    /// A run that reads one Stream and leaves a watch when it finds no Record.
+    struct Reader {
+        stream: &'static str,
+        cursor: Vec<u8>,
+        /// The run left a watch and stopped reading.
+        parked: bool,
+    }
+
+    // A run that parks with a watch gets each Record of its Stream, for any order of these steps:
+    //
+    // - A client appends a Record.
+    // - A run reads after its cursor. If there is no Record, the read leaves a watch and the run
+    //   parks.
+    // - The notifier polls. It wakes the run of each watch that it gets and puts the watch in
+    //   `done`, or it crashes and forgets the watch.
+    //
+    // Core and the notifier rely on this rule, and this Store stands in for a real one in their
+    // tests. A dev server test can't generate these orders in a useful time.
+    #[tokio::test(start_paused = true)]
+    async fn a_run_that_parks_with_a_watch_misses_no_record() {
+        const REDELIVER_AFTER: Duration = Duration::from_secs(10);
+        let ids = ["s", "t"];
+        let (mut returned_again, mut waited) = (0, 0);
+        for seed in 0..300 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let store = MemoryStore::with_streams(&ids).await;
+            let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
+            let reader = |stream| Reader {
+                stream,
+                cursor: vec![],
+                parked: false,
+            };
+            let mut readers = [reader("s"), reader("s"), reader("t")];
+            let mut done = vec![];
+            let mut returned: HashMap<Vec<u8>, Instant> = HashMap::new();
+            let steps = rng.random_range(10..60);
+            // The last polls get every due watch, and the notifier doesn't crash any more.
+            for step in 0..steps + 10 {
+                let ends = step >= steps;
+                if !ends && rng.random_bool(0.5) {
+                    store.append_from_client(ids[rng.random_range(0..2)], [step]);
+                }
+                for (index, reader) in readers.iter_mut().enumerate() {
+                    while !reader.parked && (ends || rng.random_bool(0.6)) {
+                        let read = ReadRecordsRequest {
+                            stream_id: reader.stream.to_string(),
+                            after_offset: reader.cursor.clone(),
+                            max_records: rng.random_range(0..3),
+                            watch: Some(StreamWatch {
+                                id: index.to_string(),
+                                notifier: "n".to_string(),
+                            }),
+                            ..Default::default()
+                        };
+                        let page = runtime.read_records(&read).await.unwrap();
+                        match page.records.last() {
+                            Some(last) => reader.cursor = last.offset.clone(),
+                            None => reader.parked = true,
+                        }
+                    }
+                }
+                if ends {
+                    tokio::time::advance(REDELIVER_AFTER).await;
+                } else if rng.random_bool(0.5) {
+                    continue;
+                }
+                let poll = PollWatchesRequest {
+                    notifier: "n".to_string(),
+                    done: mem::take(&mut done),
+                    max_watches: if ends { 10 } else { rng.random_range(0..3) },
+                    wait: Some(
+                        Duration::from_secs(rng.random_range(0..15))
+                            .try_into()
+                            .unwrap(),
+                    ),
+                    redeliver_after: Some(REDELIVER_AFTER.try_into().unwrap()),
+                };
+                let before = Instant::now();
+                let polled = runtime.poll_watches(&poll).await.unwrap();
+                waited += i32::from(before.elapsed() > Duration::ZERO);
+                for watch in polled.watches {
+                    let last = store.records(&watch.stream_id).pop();
+                    let last = last.expect("Only a Stream with a Record has a due watch");
+                    assert!(last.offset > watch.after_offset, "seed {seed}: {watch:?}");
+                    let key = [watch.id.as_bytes(), b"/", &watch.after_offset].concat();
+                    if let Some(at) = returned.insert(key, Instant::now()) {
+                        assert!(at.elapsed() >= REDELIVER_AFTER, "seed {seed}: {watch:?}");
+                        returned_again += 1;
+                    }
+                    if ends || rng.random_bool(0.7) {
+                        readers[watch.id.parse::<usize>().unwrap()].parked = false;
+                        done.push(watch);
+                    }
+                }
+            }
+            for reader in &readers {
+                let last = store.records(reader.stream).pop();
+                let last = last.map_or(vec![], |last| last.offset);
+                assert_eq!(reader.cursor, last, "seed {seed}");
+                assert!(reader.parked, "seed {seed}");
+            }
+            // Each parked run has the one watch that waits for its next Record.
+            assert_eq!(store.watches().len(), readers.len(), "seed {seed}");
+        }
+        assert!(returned_again > 0 && waited > 0);
     }
 }

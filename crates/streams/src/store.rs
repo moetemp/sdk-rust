@@ -1,11 +1,12 @@
 use crate::{
-    AppendError, CreateError, DescribeError, ReadError,
+    AnyReason, AppendError, CreateError, DescribeError, ReadError, StreamError, WatchError,
     proto::{
         AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest, CreateStreamResponse,
-        DescribeStreamRequest, DescribeStreamResponse, ReadRecordsRequest, ReadRecordsResponse,
+        DescribeStreamRequest, DescribeStreamResponse, PollWatchesRequest, PollWatchesResponse,
+        ReadRecordsRequest, ReadRecordsResponse,
     },
 };
-use futures_util::future::BoxFuture;
+use futures_util::future::{BoxFuture, ready};
 
 /// A Store for Temporal Streams. The SDK resolves a Stream ref to a Store and passes it the
 /// Stream id. A Nexus operation carries the create or append request id in its envelope. These
@@ -38,9 +39,9 @@ use futures_util::future::BoxFuture;
 /// connection only after consuming its pending response.
 ///
 /// Return [`AnyReason::StoreUnavailable`](crate::AnyReason::StoreUnavailable) from a create, a
-/// describe or a read for an outage that a retry may resolve. A Store retries an append through an
-/// outage instead (see [`Self::append_records`]). A read outage at the read limit or final check
-/// fails the Workflow Task.
+/// describe, a read or a poll for watches for an outage that a retry may resolve. The caller tries
+/// the call again. A Store retries an append through an outage instead (see
+/// [`Self::append_records`]).
 ///
 /// # Runtime checks
 ///
@@ -49,7 +50,9 @@ use futures_util::future::BoxFuture;
 ///
 /// - A Stream id has 1 to [`MAX_STREAM_ID_BYTES`](crate::ids::MAX_STREAM_ID_BYTES) bytes.
 ///   Request ids have no length limit.
-/// - A read has a valid offset length, nonnegative page limits and a nonnegative wait.
+/// - A read has a valid offset length, nonnegative page limits and a nonnegative wait. A read with
+///   a watch has no wait.
+/// - A poll for watches has a notifier, a nonnegative maximum and nonnegative times.
 /// - A create has a known conflict policy.
 /// - An append has a complete Producer, at least one Record and a body for each Record. A
 ///   Workflow Producer has a `sequence` of 1 or more, and any other Producer has 0.
@@ -58,7 +61,8 @@ use futures_util::future::BoxFuture;
 ///
 /// The runtime checks response offsets and the presence of a body and Producer on each Record
 /// it returns. A malformed response gives [`StoreCorrupt`](crate::AnyReason::StoreCorrupt).
-/// A Record over the caller's limit gives [`Unsupported`](crate::AnyReason::Unsupported).
+/// If a read with a watch returns no Record and the Store didn't keep the watch, the read gives
+/// [`Unsupported`](crate::AnyReason::Unsupported).
 /// The Store remains responsible for guarantees that span calls, including resend detection
 /// and returning every Record in order.
 pub trait StreamStore: Send + Sync + 'static {
@@ -186,6 +190,9 @@ pub trait StreamStore: Send + Sync + 'static {
     ///
     /// If no Record is ready, wait for a Record or until `wait` expires. With zero or no wait,
     /// return immediately.
+    ///
+    /// If no Record is ready and the request has a `watch`, keep the watch, set `watched` and
+    /// return immediately. See [`Self::poll_watches`].
     fn read_records<'a>(
         &'a self,
         request: &'a ReadRecordsRequest,
@@ -197,4 +204,59 @@ pub trait StreamStore: Send + Sync + 'static {
         &'a self,
         request: &'a DescribeStreamRequest,
     ) -> BoxFuture<'a, Result<DescribeStreamResponse, DescribeError>>;
+
+    /// Remove the watches in `done`. Then return the due watches of one notifier. If there is none,
+    /// wait for one or until `wait` expires.
+    ///
+    /// A watch says that a Workflow run waits for the next Record of a Stream. Core leaves one with
+    /// its last read before the run stops waiting in the Worker. A watch is due when its Stream has
+    /// a Record after the offset of that read. The notifier then wakes the run.
+    ///
+    /// Only a read in Workflow code needs this method. The default returns
+    /// [`Unsupported`](crate::AnyReason::Unsupported), and clients and Activities can still use the
+    /// Store.
+    ///
+    /// # No lost wake
+    ///
+    /// A read that keeps a watch and an append can't miss each other. Either the read returns the
+    /// Record, or this method returns the watch. A Store has two ways to do that:
+    ///
+    /// - This method compares the offsets of the watches with their Streams in each call. Then a
+    ///   read can check for a Record and write the watch in two steps, in either order.
+    /// - An append marks its Stream as due, in one atomic step with its Records. Then a read checks
+    ///   for a Record and writes the watch in one atomic step too. So the append finds the watch,
+    ///   or the read finds the Record.
+    ///
+    /// A read finds the Records of each append that returned before the read started.
+    ///
+    /// # How long a Store keeps a watch
+    ///
+    /// The `id`, the Stream and the offset together identify a watch. Keep it until a request has
+    /// it in `done`, because a notifier can crash after it received the watch. Return the watch
+    /// again after `redeliver_after`.
+    ///
+    /// For example, a run left a watch on Stream `orders` after offset 5:
+    ///
+    /// - A client appends the Record with offset 6. The next call returns the watch.
+    /// - The notifier crashes. After `redeliver_after`, a call returns the watch again.
+    /// - The notifier sends the watch in `done`, and the Store removes it.
+    /// - The run leaves a watch after offset 6 while the Store still has the one after offset 5.
+    ///   The Store keeps both, because two Workers can have the same run for a short time.
+    ///
+    /// A watch that isn't due can go when its Stream expires.
+    ///
+    /// # Many watches and failures
+    ///
+    /// If more watches are due than `max_watches`, the Streams take turns. If one Stream or a part
+    /// of the storage service fails, return the watches of the others. Return an error only if no
+    /// part responds.
+    fn poll_watches<'a>(
+        &'a self,
+        _request: &'a PollWatchesRequest,
+    ) -> BoxFuture<'a, Result<PollWatchesResponse, WatchError>> {
+        Box::pin(ready(Err(StreamError::new(
+            AnyReason::Unsupported,
+            "This Store has no poll_watches, which a read in Workflow code needs",
+        ))))
+    }
 }
