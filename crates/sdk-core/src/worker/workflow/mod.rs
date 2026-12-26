@@ -2061,6 +2061,14 @@ fn prepare_to_ship_activation(wfa: &mut WorkflowActivation) {
         // Unwrapping is fine here since we'll never issue empty variants
         let j1v = j1.variant.as_ref().unwrap();
         let j2v = j2.variant.as_ref().unwrap();
+        // Two reads can get their pages in either order, and only the `seq` is the same in a
+        // replay.
+        fn read_seq(v: &workflow_activation_job::Variant) -> u32 {
+            match v {
+                workflow_activation_job::Variant::ResolveStreamRead(read) => read.seq,
+                _ => 0,
+            }
+        }
         fn variant_ordinal(v: &workflow_activation_job::Variant) -> u8 {
             match v {
                 workflow_activation_job::Variant::InitializeWorkflow(_) => 0,
@@ -2081,7 +2089,8 @@ fn prepare_to_ship_activation(wfa: &mut WorkflowActivation) {
                 _ => 4,
             }
         }
-        variant_ordinal(j1v).cmp(&variant_ordinal(j2v))
+        let order = |v| (variant_ordinal(v), read_seq(v));
+        order(j1v).cmp(&order(j2v))
     });
 }
 

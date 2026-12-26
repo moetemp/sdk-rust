@@ -879,13 +879,7 @@ impl WorkflowMachines {
                     if matches!(response.response, Some(update_response::Response::Accepted(_))))
             });
             if accepts_update {
-                self.update_only_task = false;
-                // Start the held Stream commands first, so a later command of the same Stream in
-                // this completion can't reach the Store before them.
-                if self.can_execute_local_work() {
-                    self.streams.start_unrecorded_operations()?;
-                    self.stream_flushes_go_live()?;
-                }
+                self.update_only_task_goes_on()?;
             } else if results.iter().any(|cmd| {
                 !matches!(
                     &cmd.variant,
@@ -910,6 +904,19 @@ impl WorkflowMachines {
             && let Some(rt) = self.total_runtime()
         {
             self.metrics.wf_e2e_latency(rt);
+        }
+        Ok(())
+    }
+
+    /// Makes a Workflow Task with only Updates a normal one, because the server can't drop it any
+    /// more.
+    fn update_only_task_goes_on(&mut self) -> Result<()> {
+        self.update_only_task = false;
+        // Start the held Stream commands first, so a later command of the same Stream can't reach
+        // the Store before them.
+        if self.can_execute_local_work() {
+            self.streams.start_unrecorded_operations()?;
+            self.stream_flushes_go_live()?;
         }
         Ok(())
     }

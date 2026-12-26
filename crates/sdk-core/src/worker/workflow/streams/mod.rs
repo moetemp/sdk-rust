@@ -181,7 +181,7 @@ pub(crate) use marker::{
 };
 pub(crate) use notifier::WAKE_UPDATE;
 pub(in crate::worker::workflow) use reads::{
-    Reads, RecordedDelivery, RunState, Subscription, TaskEnd,
+    PageSize, Reads, RecordedDelivery, RunState, Subscription, TaskEnd,
 };
 pub use runtimes::{StreamRuntimes, StreamRuntimesError, StreamSettings};
 

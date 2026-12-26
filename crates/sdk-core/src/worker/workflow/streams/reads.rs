@@ -30,6 +30,20 @@ const MAX_PAGE_BYTES: u64 = 4 * 1024 * 1024;
 /// A Signal, an Update, an Activity result and a Query of the run wait for the end of the Workflow
 /// Task, so this is also the longest delay that a busy Stream causes for them.
 const MAX_TASK_TIME: Duration = Duration::from_secs(8);
+/// Maximum size of the Records that a Workflow Task delivers, except for its first page. A replay
+/// needs them all in memory at the same time.
+const MAX_TASK_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum size of the read marker of a Workflow Task. It's far below the 4 MiB that the server
+/// accepts for a completion, because the commands of Workflow code go in it too.
+const MAX_MARKER_BYTES: usize = 1024 * 1024;
+/// The size of a delivery in a read marker, without its message and the ids of the Stream.
+const DELIVERY_BYTES: usize = 200;
+
+/// The limits of a Workflow Task whose last attempt failed or timed out. Reads can be the reason,
+/// for example if Workflow code needs too long for a page. So the retry records its progress
+/// sooner.
+const MAX_RETRY_TIME: Duration = Duration::from_secs(1);
+const MAX_RETRY_RECORDS: i32 = 16;
 
 /// A valid `SubscribeStream` command.
 #[derive(Clone, Debug)]
@@ -74,6 +88,8 @@ pub(in crate::worker::workflow) struct Reads {
     pub(in crate::worker::workflow) run: RunState,
     /// When Core received the last Workflow Task.
     received_at: Option<Instant>,
+    /// The number of the attempt of that Workflow Task.
+    attempt: u32,
     /// When the live Workflow Task has to complete, if Workflow code awaits a subscription. `None`
     /// until the replay before it ends.
     limit: Option<Instant>,
@@ -83,6 +99,12 @@ pub(in crate::worker::workflow) struct Reads {
     window: Option<Instant>,
     /// The Workflow Task delivered a page or a refusal.
     pub(in crate::worker::workflow) delivered: bool,
+    /// The size of the Records that the Workflow Task delivered.
+    bytes: usize,
+    /// The approximate size of its read marker.
+    marker_bytes: usize,
+    /// The next page doesn't fit into the Workflow Task.
+    full: bool,
     /// Core made the last reads because of [`TaskEnd::Hurry`], and makes no other read in the
     /// Workflow Task until it delivers a page.
     pub(in crate::worker::workflow) made_last_reads: bool,
@@ -93,6 +115,14 @@ pub(in crate::worker::workflow) struct Reads {
     recorded: BTreeMap<u32, RecordedReads>,
     /// The run's task has pages in memory from the replay.
     has_replay_pages: bool,
+}
+
+/// How much a page adds to its Workflow Task.
+pub(in crate::worker::workflow) struct PageSize {
+    /// The size of the Records.
+    pub(in crate::worker::workflow) bytes: usize,
+    /// The size of the message and the ids that the read marker has for the page.
+    pub(in crate::worker::workflow) marker_bytes: usize,
 }
 
 /// What a read marker says about one subscription, without the deliveries that the replay made.
@@ -116,9 +146,19 @@ pub(in crate::worker::workflow) struct RecordedDelivery {
 }
 
 impl Reads {
-    pub(in crate::worker::workflow) fn task_received(&mut self, at: Instant) {
+    pub(in crate::worker::workflow) fn task_received(&mut self, at: Instant, attempt: u32) {
         self.received_at = Some(at);
+        self.attempt = attempt;
         self.limit = None;
+    }
+
+    /// Returns the maximum number of Records in the next page.
+    pub(in crate::worker::workflow) fn max_records(&self) -> i32 {
+        if self.attempt > 1 {
+            MAX_RETRY_RECORDS
+        } else {
+            MAX_PAGE_RECORDS as i32
+        }
     }
 
     /// Returns the time since Core received the Workflow Task.
@@ -136,19 +176,36 @@ impl Reads {
         let (Some(received_at), None) = (self.received_at, self.limit) else {
             return false;
         };
-        let limit = now + MAX_TASK_TIME;
+        let limit = if self.attempt > 1 {
+            now + MAX_RETRY_TIME
+        } else {
+            now + MAX_TASK_TIME
+        };
         let heartbeat =
             timeout.map(|timeout| received_at + timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION));
         self.limit = Some(heartbeat.map_or(limit, |heartbeat| heartbeat.min(limit)));
         self.delivered = false;
+        self.bytes = 0;
+        self.marker_bytes = 0;
+        self.full = false;
         self.made_last_reads = false;
         true
     }
 
-    /// Notes that Core delivered a page.
-    pub(in crate::worker::workflow) fn page_delivered(&mut self) {
+    /// Counts a page with this size for the Workflow Task. Returns false if the page doesn't fit.
+    /// The Workflow Task then ends, and the next one delivers the page.
+    pub(in crate::worker::workflow) fn count_page(&mut self, size: PageSize) -> bool {
+        let bytes = self.bytes + size.bytes;
+        let marker_bytes = self.marker_bytes + size.marker_bytes + DELIVERY_BYTES;
+        if self.delivered && (bytes > MAX_TASK_BYTES || marker_bytes > MAX_MARKER_BYTES) {
+            self.full = true;
+            return false;
+        }
+        self.bytes = bytes;
+        self.marker_bytes = marker_bytes;
         self.delivered = true;
         self.made_last_reads = false;
+        true
     }
 
     /// Lets Core wait for a Record until `until` at least.
@@ -169,6 +226,11 @@ impl Reads {
     /// Returns when the live Workflow Task has to complete.
     pub(in crate::worker::workflow) fn limit(&self) -> Option<Instant> {
         self.limit
+    }
+
+    /// Returns true if the live Workflow Task has to complete now, or can't read at all.
+    pub(in crate::worker::workflow) fn at_limit(&self, now: Instant) -> bool {
+        self.full || self.setup_failure.is_some() || self.limit.is_none_or(|limit| now >= limit)
     }
 
     /// Fails if Workflow code never opened subscription `seq`.
@@ -307,6 +369,22 @@ impl WorkflowStreamState {
         if mem::take(&mut self.reads.has_replay_pages) {
             self.read_calls.push(StreamCall::EndReplay);
         }
+    }
+
+    /// Returns a Store whose pending appends hold the Records of the run back, if there is one.
+    ///
+    /// Workflow code often appends something for each Record that it reads. If it got more Records
+    /// while the Store is slow, the run would reach `max_pending_append_bytes`, and an append that
+    /// has no room at the Workflow Task heartbeat fails the Workflow Task.
+    pub(in crate::worker::workflow) fn store_behind(&self) -> Option<&str> {
+        let mut pending: BTreeMap<&str, usize> = BTreeMap::new();
+        for ((store, _), progress) in &self.streams {
+            *pending.entry(store).or_default() += progress.pending_bytes;
+        }
+        let behind = |(store, bytes): &(&str, usize)| {
+            *bytes > self.runtimes.settings(store).max_pending_append_bytes / 2
+        };
+        pending.into_iter().find(behind).map(|(store, _)| store)
     }
 
     /// Returns the length of the read window of `store`.

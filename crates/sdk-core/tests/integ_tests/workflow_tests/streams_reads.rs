@@ -307,24 +307,40 @@ fn records<'a>(activations: impl IntoIterator<Item = &'a WorkflowActivation>) ->
 //
 // The Stream starts with more Records than fit in two pages. After that, a client appends one Record
 // each time that the run waits at the end of the Stream in a new Workflow Task.
+//
+// Core completes each Workflow Task at its limit and asks for a new one. The new one comes in the
+// response to the completion, until the run has had its slot for 8 seconds. Then it comes from a
+// poll, so another run can use the slot first.
 #[tokio::test]
 async fn workflow_code_gets_the_records_in_order_across_pages_and_workflow_tasks() {
     let (store, run) =
         start_with_window("reads_in_order", &["s"], LONG_WINDOW, SHORT_TASK_TIMEOUT).await;
     store.append_from_client("s", 1..=600);
     let appends = async {
-        for (number, tasks) in (601..=605).zip(2..) {
+        for (number, tasks) in (601..=606).zip(2..) {
             run.wait_for_events(EventType::WorkflowTaskCompleted, tasks)
                 .await;
             store.append_from_client("s", [number]);
         }
     };
-    let ((), activations) = tokio::join!(appends, drive(&run.lang, reads_until("s", 605)));
+    let ((), activations) = tokio::join!(appends, drive(&run.lang, reads_until("s", 606)));
 
     let pages = pages(&activations);
-    assert_eq!(pages.concat(), Vec::from_iter(1..=605));
+    assert_eq!(pages.concat(), Vec::from_iter(1..=606));
     let sizes: Vec<_> = pages.iter().map(Vec::len).collect();
-    assert_eq!(sizes, [256, 256, 88, 1, 1, 1, 1, 1]);
+    assert_eq!(sizes, [256, 256, 88, 1, 1, 1, 1, 1, 1]);
+    let history = run.history().await;
+    let started = history.events.iter().filter_map(|event| {
+        let Some(Attributes::WorkflowTaskStartedEventAttributes(task)) = &event.attributes else {
+            return None;
+        };
+        let from_response = task.request_id == "request-from-RespondWorkflowTaskCompleted";
+        Some((event.event_time.unwrap(), from_response))
+    });
+    let started = Vec::from_iter(started);
+    // Each Workflow Task has 1.6 seconds, so the slot is kept for five of them.
+    let from_response = Vec::from_iter(started.iter().map(|(_, from_response)| *from_response));
+    assert_eq!(from_response[..6], [false, true, true, true, true, false]);
 }
 
 // A page has at most `max_records` Records and `max_bytes` bytes. A larger Record comes alone, so
@@ -810,6 +826,14 @@ fn repeated(activations: &[WorkflowActivation]) -> Vec<Repeated> {
     activations.filter(|(jobs, ..)| !jobs.is_empty()).collect()
 }
 
+/// Asserts that two runs have the same activations. A failure shows the first one that differs.
+fn assert_repeats(run: &[Repeated], other: &[Repeated]) {
+    for (index, (activation, other)) in run.iter().zip(other).enumerate() {
+        assert_eq!(activation, other, "activation {index}");
+    }
+    assert_eq!(run.len(), other.len());
+}
+
 /// Replays `history` with `workflow` on a Worker that has `store`. Returns the activations before
 /// the eviction, and its reason.
 async fn replay(
@@ -976,19 +1000,23 @@ async fn a_replay_repeats_the_reads_of_random_workflow_code() {
         };
         let lang = async {
             let mut lives = vec![];
+            let mut appends_again = false;
             loop {
                 let mut code = RandomReader::new(seed);
                 let (activations, reason) =
                     until_evicted(&run.lang, |activation| code.turn(activation)).await;
                 let history = run.history().await;
                 if count_of(&history, EventType::WorkflowExecutionCompleted) == 1 {
+                    if !appends_again {
+                        assert!(store.bodies("out").is_sorted(), "{:?}", store.bodies("out"));
+                    }
                     return (lives, activations, history);
                 }
                 match reason {
                     EvictionReason::LangRequested => lives.push(activations),
                     // The server refuses the last completion if an Update came in the meantime. Its
-                    // Workflow Task then isn't in History.
-                    EvictionReason::UnhandledCommand => {}
+                    // Workflow Task then isn't in History, and the retry appends again.
+                    EvictionReason::UnhandledCommand => appends_again = true,
                     // The server can drop the first Workflow Task if it only rejects an Update, so
                     // Core evicts the run after it.
                     EvictionReason::Unspecified => assert_eq!(activations.len(), 1),
@@ -1001,16 +1029,22 @@ async fn a_replay_repeats_the_reads_of_random_workflow_code() {
             () = clients => unreachable!(),
         };
 
+        for activation in lives.iter().flatten().chain(&last) {
+            let jobs = summary(activation);
+            let has = |kind| jobs.iter().any(|job| job.starts_with(kind));
+            assert!(!(has("update") && has("read")), "{jobs:?}");
+        }
         let last = repeated(&last);
         for live in &lives {
+            // An eviction can come before the end.
             let live = repeated(live);
-            assert_eq!(live[..], last[..live.len()], "seed {seed}");
+            assert_repeats(&live, &last[..live.len()]);
         }
         let calls = store.reads().len();
         let mut code = RandomReader::new(seed);
         let (replayed, reason) = replay(&history, &store, |activation| code.turn(activation)).await;
         assert_eq!(reason, EvictionReason::LangRequested);
-        assert_eq!(repeated(&replayed), last, "seed {seed}");
+        assert_repeats(&repeated(&replayed), &last);
         let calls = store.reads().split_off(calls);
         assert!(calls.iter().all(|call| call.watch.is_none()));
         let (pages, calls) = (pages(&replayed).len(), calls.len());
@@ -1505,4 +1539,160 @@ async fn a_store_that_does_not_respond_gives_a_backoff() {
 
     assert_eq!(backoffs(&activations), [10]);
     assert_eq!(records(&activations), [1]);
+}
+
+// A Workflow Task delivers at most 16 MiB of Records, because a replay needs them all in memory.
+// The next Workflow Task delivers the rest.
+#[tokio::test]
+async fn a_workflow_task_delivers_a_limited_number_of_bytes() {
+    let (store, run) = start("read_task_bytes", &["s"]).await;
+    let body = |number: u32| Payload {
+        metadata: HashMap::from([("padding".to_string(), vec![0; 1_500_000])]),
+        data: number.to_be_bytes().to_vec(),
+        ..Default::default()
+    };
+    store.append_bodies("s", (1..=14).map(body));
+    let activations = drive(&run.lang, reads_until("s", 14)).await;
+
+    // Two Records fit in a page of 4 MiB, and five pages in a Workflow Task.
+    let expected: Vec<Vec<u32>> = (0..7)
+        .map(|page| vec![2 * page + 1, 2 * page + 2])
+        .collect();
+    assert_eq!(pages(&activations), expected);
+    let markers = read_markers(&run.history().await);
+    let delivered = markers.iter().map(|task| {
+        let entries = task.iter().flat_map(|marker| &marker.subscriptions);
+        entries.map(|entry| entry.deliveries.len()).sum()
+    });
+    assert_eq!(Vec::<usize>::from_iter(delivered), [5, 2]);
+}
+
+// If a Workflow Task failed, its retry gets smaller pages. Workflow code can fail because it takes
+// too long for one page, and then it gets further with each attempt.
+#[tokio::test]
+async fn the_retry_of_a_workflow_task_gets_smaller_pages() {
+    let (store, run) = start("read_retry", &["s"]).await;
+    store.append_from_client("s", 1..=40);
+    step(&run.lang, |_| turn([subscribe(1, "s")], [1])).await;
+    let page = run.lang.poll().await.unwrap();
+    assert_eq!(pages([&page]), [Vec::from_iter(1..=40)]);
+    let cause = Some(WorkflowTaskFailedCause::WorkflowWorkerUnhandledFailure);
+    run.fail("Too slow", cause).await;
+    let evicted = step(&run.lang, |_| Turn::default()).await;
+    assert!(is_eviction(&evicted), "{evicted}");
+
+    let retry = drive(&run.lang, reads_until("s", 40)).await;
+    let expected = [
+        Vec::from_iter(1..=16),
+        Vec::from_iter(17..=32),
+        Vec::from_iter(33..=40),
+    ];
+    assert_eq!(pages(&retry), expected);
+}
+
+// A run that appends more than the Store writes gets no Records in the meantime. Otherwise Workflow
+// code that appends something for each Record would reach `max_pending_append_bytes`.
+//
+// The Store holds the append of the run. At the limit of the Workflow Task, Workflow code gets a
+// backoff in place of the Record. The Store writes the append during the backoff, and then the
+// Record arrives.
+#[tokio::test]
+async fn a_run_gets_no_records_while_too_many_of_its_appends_are_pending() {
+    let settings = StreamSettings::builder()
+        .read_window(SHORT_WINDOW)
+        .max_pending_append_bytes(16)
+        .build();
+    let ids = ["s", "out"];
+    let (store, run) = start_with("read_held", &ids, settings, SHORT_TASK_TIMEOUT).await;
+    let run = ReadRun::new(run);
+    store.append_from_client("s", [1]);
+    store.hold_stream("out");
+    let mut code = waits_out_backoffs(1);
+    let activations = drive(&run.lang, |activation| {
+        if !backoffs([activation]).is_empty() {
+            assert!(store.reads().iter().all(|read| read.stream_id == "s"));
+            store.release_stream("out");
+        }
+        let mut turn = code(activation);
+        if summary(activation) == ["init"] {
+            turn.commands.push(append(1, "out"));
+        }
+        turn
+    })
+    .await;
+
+    let expected = [["init"], ["read 1"], ["timer 1"], ["read 1"]];
+    assert_eq!(summaries(&activations), expected);
+    assert_eq!(backoffs(&activations), [10]);
+    assert_eq!(records(&activations), [1]);
+    let markers = read_markers(&run.history().await);
+    let Some(ReadResult::Backoff(backoff)) = &markers[0][0].subscriptions[0].deliveries[0].result
+    else {
+        panic!("expected a backoff, found {markers:?}");
+    };
+    let cause = backoff.cause.as_ref().unwrap();
+    assert!(
+        cause.message.contains("max_pending_append_bytes"),
+        "{cause:?}"
+    );
+}
+
+// Once the Store wrote enough appends, the Record that waited for them arrives in the same Workflow
+// Task.
+#[tokio::test]
+async fn a_record_arrives_after_the_pending_appends_are_written() {
+    let settings = StreamSettings::builder()
+        .max_pending_append_bytes(16)
+        .build();
+    let (store, run) = start_with("read_released", &["s", "out"], settings, TASK_TIMEOUT).await;
+    let run = ReadRun::new(run);
+    store.append_from_client("s", [1]);
+    store.hold_stream("out");
+    let releases = async {
+        // The Store returned the Record of the first read.
+        store
+            .wait_until(|store| store.reads().len() == 1 && store.waiting_reads() == 0)
+            .await;
+        store.release_stream("out");
+    };
+    let mut code = reads_until("s", 1);
+    let appends = |activation: &WorkflowActivation| {
+        let mut turn = code(activation);
+        if summary(activation) == ["init"] {
+            turn.commands.push(append(1, "out"));
+        } else {
+            assert_eq!(store.bodies("out"), [1]);
+        }
+        turn
+    };
+    let ((), activations) = tokio::join!(releases, drive(&run.lang, appends));
+    assert_eq!(records(&activations), [1]);
+    let completed = count_of(&run.history().await, EventType::WorkflowTaskCompleted);
+    assert_eq!(completed, 1);
+}
+
+// A run keeps the order of its appends if a wake starts its Workflow Task after an eviction.
+//
+// Append 1 is still pending when the run leaves the cache. The next Workflow Task has only the
+// wake, so the server can drop it, and Core holds append 1 after the replay. Then a Record arrives,
+// and Workflow code issues append 2 for it. The Store must get append 1 first.
+#[tokio::test]
+async fn a_page_after_a_wake_sends_the_held_appends_first() {
+    let ids = ["s", "out"];
+    let (store, run) = start_with_window("read_after_wake", &ids, SHORT_WINDOW, TASK_TIMEOUT).await;
+    store.hold_stream("out");
+    let code = |activation: &WorkflowActivation| match &summary(activation)[0][..] {
+        "init" => turn([append(1, "out"), subscribe(1, "s")], [1]),
+        "read 1" => turn([append(2, "out"), flush(1, "out")], []),
+        _ => turn([complete()], []),
+    };
+    steps_until_parked(&run, 1, 1, code).await;
+    run.evict().await;
+    assert!(store.bodies("out").is_empty());
+    store.release_stream("out");
+
+    store.append_from_client("s", [1]);
+    let woken = drive(&run.lang, code).await;
+    assert_eq!(summaries(&woken), [["init"], ["read 1"], ["flush 1"]]);
+    assert_eq!(store.bodies("out"), [1, 2]);
 }

@@ -108,6 +108,9 @@ pub(super) struct ManagedRun {
     /// its own (ex: WFT heartbeats while LAs run) have no behavior from lang, so they reuse this
     /// one rather than falling back to the worker's default.
     lang_versioning_behavior: VersioningBehavior,
+    /// Since when the run has had its Workflow Task slot. A Workflow Task from the response to a
+    /// completion keeps the slot.
+    slot_since: Option<Instant>,
 }
 
 /// The Stream commands that lang sent before it completed the outstanding activation.
@@ -149,6 +152,7 @@ impl ManagedRun {
             completion_waiting_on_page_fetch: None,
             config,
             lang_versioning_behavior: VersioningBehavior::Unspecified,
+            slot_since: None,
         };
         let rua = me.incoming_wft(wft);
         (me, rua)
@@ -252,8 +256,10 @@ impl ManagedRun {
             "Applying new workflow task from server"
         );
         let is_incremental = work.is_incremental();
+        let attempt = work.attempt;
+        self.slot_since.get_or_insert(start_time);
         let wft_info = WorkflowTaskInfo {
-            attempt: work.attempt,
+            attempt,
             started_event_id: work.update.wft_started_id,
             started_time: work.started_time,
             previous_started_event_id: work.update.previous_wft_started_id,
@@ -307,7 +313,7 @@ impl ManagedRun {
         }
 
         let reads = &mut self.wfm.machines.streams_mut().reads;
-        reads.task_received(start_time);
+        reads.task_received(start_time, attempt);
         // The update field is only populated in the event we hit the cache
         let activation = if work.update.is_real() {
             if is_incremental {
@@ -416,6 +422,11 @@ impl ManagedRun {
         retme
     }
 
+    /// Notes that the run gave its Workflow Task slot back.
+    pub(super) fn slot_released(&mut self) {
+        self.slot_since = None;
+    }
+
     /// Checks if any further activations need to go out for this run and produces them if so.
     pub(super) fn check_more_activations(&mut self) -> RunUpdateAct {
         let res = self._check_more_activations();
@@ -436,6 +447,11 @@ impl ManagedRun {
         if self.wfm.machines.streams().waits_for_recorded_reads() {
             // The replay goes on once the Store returned the Records.
             return Ok(None);
+        }
+
+        // The Store can have responded to a read while the last activation was outstanding.
+        if !self.am_broken {
+            self.drive_stream_reads()?;
         }
 
         if self.wfm.machines.activation_needed() && !self.am_broken {
@@ -1104,7 +1120,7 @@ impl ManagedRun {
         if self.activation.is_none() {
             // A result can make room under `max_pending_append_bytes` for appends that the run
             // holds.
-            self.drive_stream_reads()?;
+            self.dispatch_store_requests();
             self._check_more_activations()
         } else {
             Ok(None)
@@ -1137,14 +1153,6 @@ impl ManagedRun {
             && self.activation.is_none()
             && !self.am_broken
             && self.wfm.machines.stream_reads_limit().is_some()
-    }
-
-    /// Ends the wait for Records in the open Workflow Task, because the run leaves this Worker.
-    pub(super) fn end_stream_wait(&mut self) -> RunUpdateAct {
-        let res = self.drive_stream_reads();
-        let res = res.map_err(RunUpdateErr::from);
-        let res = res.and_then(|()| self._check_more_activations());
-        self.update_to_acts(res.map(Into::into))
     }
 
     fn eviction_waits_for_reads(&self) -> bool {
@@ -1264,12 +1272,7 @@ impl ManagedRun {
             }
 
             self.trying_to_evict = Some(info);
-            let act = if self.waits_for_records() {
-                self.end_stream_wait()
-            } else {
-                self.check_more_activations()
-            };
-            EvictionRequestResult::EvictionRequested(act)
+            EvictionRequestResult::EvictionRequested(self.check_more_activations())
         } else {
             // Always store the most recent eviction reason
             self.trying_to_evict = Some(info);
@@ -1481,7 +1484,8 @@ impl ManagedRun {
     ) -> FulfillableActivationComplete {
         let outstanding_las = self.wfm.machines.outstanding_local_activity_count() > 0;
         let workflow_id = self.wfm.machines.workflow_id.clone();
-        let hands_over = self.wfm.machines.stream_reads_hand_over();
+        let kept_slot = self.slot_since.map_or(Duration::ZERO, |at| at.elapsed());
+        let hands_over = self.wfm.machines.stream_reads_hand_over(kept_slot);
         let broken_eviction = data.activation_was_eviction && self.am_broken;
         let eviction_may_report =
             data.activation_was_eviction && self.wft.is_some() && !broken_eviction;

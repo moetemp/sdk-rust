@@ -14,7 +14,7 @@ use super::{
 use crate::worker::workflow::{
     WFMachinesError, fatal, nondeterminism,
     streams::{
-        RecordHash, RecordedDelivery, StreamEffect, Subscription,
+        PageSize, RecordHash, RecordedDelivery, StreamEffect, Subscription,
         manager::{ReadCall, StreamCall},
         read_failure,
     },
@@ -75,9 +75,9 @@ fsm! {
     PageReady --(Drop) --> Idle;
 
     // The last read before the Workflow Task ends. It leaves a watch if it finds no Record.
-    Idle --(ReadLast(i64), shared on_read_last) --> ReadingLast;
-    CaughtUp --(ReadLast(i64), shared on_read_last) --> ReadingLast;
-    Reading --(ReadLast(i64), shared on_read_last) --> ReadingLast;
+    Idle --(ReadLast(ReadLimits), shared on_read_last) --> ReadingLast;
+    CaughtUp --(ReadLast(ReadLimits), shared on_read_last) --> ReadingLast;
+    Reading --(ReadLast(ReadLimits), shared on_read_last) --> ReadingLast;
 
     ReadingLast --(Returned(ReadResult), shared on_returned) --> PageReady;
     ReadingLast --(Returned(ReadResult), shared on_returned) --> Watched;
@@ -86,11 +86,12 @@ fsm! {
     // Another subscription received a page, so the Workflow Task goes on.
     Watched --(Read(ReadLimits), shared on_read) --> Reading;
 
-    // The storage service has been down for too long. Workflow code waits with a Timer, so the run
-    // can park.
+    // The storage service has been down for too long, or the Store is behind with the appends of
+    // the run. Workflow code waits with a Timer, so the run can park.
     Idle --(BackOff(StreamFailure), shared on_back_off) --> PageReady;
     Reading --(BackOff(StreamFailure), shared on_back_off) --> PageReady;
     ReadingLast --(BackOff(StreamFailure), shared on_back_off) --> PageReady;
+    PageReady --(BackOff(StreamFailure), shared on_back_off) --> PageReady;
 
     // The Store has the watch until a notifier gets it. The next Workflow Task still has to read,
     // because the watch can be the reason for it.
@@ -142,8 +143,10 @@ pub(super) struct Delivery {
 /// How much the next read call reads, and until when it waits for a Record.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ReadLimits {
+    pub(super) max_records: i32,
     pub(super) max_bytes: i64,
-    pub(super) until: Instant,
+    /// `None` for the last read of the Workflow Task, which leaves a watch in place of a wait.
+    pub(super) until: Option<Instant>,
 }
 
 /// Creates the machine of a subscription. In a Workflow Task that `replays`, its deliveries come
@@ -197,6 +200,13 @@ impl StreamSubscriptionMachine {
         self.shared_state.delivered.is_some()
     }
 
+    /// Returns true if the activation with this index already has a page of the subscription.
+    pub(super) fn is_delivered_in(&self, activation_index: u64) -> bool {
+        let entry = self.shared_state.delivered.as_ref();
+        let last = entry.and_then(|(entry, _)| entry.deliveries.last());
+        last.is_some_and(|last| last.activation_index == activation_index)
+    }
+
     /// Takes the entry of the subscription for the read marker of the Workflow Task.
     pub(super) fn take_marker_entry(&mut self) -> Option<StreamReadEntry> {
         let (entry, hash) = self.shared_state.delivered.take()?;
@@ -221,6 +231,31 @@ impl StreamSubscriptionMachine {
 
     pub(super) fn has_page(&self) -> bool {
         matches!(self.state(), StreamSubscriptionMachineState::PageReady(_))
+    }
+
+    pub(super) fn has_records(&self) -> bool {
+        matches!(
+            self.state(),
+            StreamSubscriptionMachineState::PageReady(PageReady(Page::Records(_)))
+        )
+    }
+
+    /// Returns the size of the page that Core can deliver next, or `None` if there is none.
+    pub(super) fn page_size(&self) -> Option<PageSize> {
+        let StreamSubscriptionMachineState::PageReady(PageReady(page)) = self.state() else {
+            return None;
+        };
+        let stream = &self.shared_state.subscription.stream;
+        let ids = stream.id.len() + stream.store.len();
+        let (bytes, message) = match page {
+            Page::Records(records) => (records.iter().map(Message::encoded_len).sum(), 0),
+            Page::Refused(failure) => (0, failure.message.len()),
+            Page::Backoff(backoff) => (0, backoff.encoded_len()),
+        };
+        Some(PageSize {
+            bytes,
+            marker_bytes: ids + message,
+        })
     }
 
     /// Returns true if a read of this Workflow Task found no Record after the cursor.
@@ -346,9 +381,12 @@ impl SharedState {
         });
     }
 
-    /// Returns the next read call. It waits for a Record until `until`, or it's the last read of
-    /// the Workflow Task with `None`.
-    fn read_call(&mut self, max_bytes: i64, until: Option<Instant>) -> StreamSubscriptionCommand {
+    fn read_call(&mut self, limits: ReadLimits) -> StreamSubscriptionCommand {
+        let ReadLimits {
+            max_records,
+            max_bytes,
+            until,
+        } = limits;
         self.call += 1;
         let subscription = &self.subscription;
         // The last read doesn't wait for more Records after a small page.
@@ -362,7 +400,7 @@ impl SharedState {
             request: ReadRecordsRequest {
                 stream_id: subscription.stream.id.clone(),
                 after_offset: subscription.after_offset.clone(),
-                max_records: subscription.max_records,
+                max_records: max_records.min(subscription.max_records),
                 max_bytes: max_bytes.min(subscription.max_bytes),
                 ..Default::default()
             },
@@ -374,7 +412,10 @@ impl SharedState {
         let ReadResult::Unavailable(now, failure) = result else {
             self.failures = 0;
             self.outage = None;
-            self.backoffs = 0;
+            // For Records, only the delivery resets the backoff. The run can still hold them back.
+            if matches!(result, ReadResult::NoRecord | ReadResult::Watched) {
+                self.backoffs = 0;
+            }
             return;
         };
         let pause = FIRST_RETRY_PAUSE * (1 << self.failures.min(4));
@@ -488,15 +529,15 @@ impl Idle {
         shared: &mut SharedState,
         limits: ReadLimits,
     ) -> StreamSubscriptionMachineTransition<Reading> {
-        TransitionResult::commands([shared.read_call(limits.max_bytes, Some(limits.until))])
+        TransitionResult::commands([shared.read_call(limits)])
     }
 
     fn on_read_last(
         self,
         shared: &mut SharedState,
-        max_bytes: i64,
+        limits: ReadLimits,
     ) -> StreamSubscriptionMachineTransition<ReadingLast> {
-        TransitionResult::commands([shared.read_call(max_bytes, None)])
+        TransitionResult::commands([shared.read_call(limits)])
     }
 
     fn on_back_off(
@@ -523,9 +564,9 @@ impl CaughtUp {
     fn on_read_last(
         self,
         shared: &mut SharedState,
-        max_bytes: i64,
+        limits: ReadLimits,
     ) -> StreamSubscriptionMachineTransition<ReadingLast> {
-        Idle.on_read_last(shared, max_bytes)
+        Idle.on_read_last(shared, limits)
     }
 }
 
@@ -559,9 +600,9 @@ impl Reading {
     fn on_read_last(
         self,
         shared: &mut SharedState,
-        max_bytes: i64,
+        limits: ReadLimits,
     ) -> StreamSubscriptionMachineTransition<ReadingLast> {
-        Idle.on_read_last(shared, max_bytes)
+        Idle.on_read_last(shared, limits)
     }
 
     fn on_cancel(self) -> StreamSubscriptionMachineTransition<Ended> {
@@ -624,6 +665,14 @@ impl Watched {
 pub(super) struct PageReady(Page);
 
 impl PageReady {
+    fn on_back_off(
+        self,
+        shared: &mut SharedState,
+        cause: StreamFailure,
+    ) -> StreamSubscriptionMachineTransition<PageReady> {
+        Idle.on_back_off(shared, cause)
+    }
+
     fn on_deliver(
         self,
         shared: &mut SharedState,
@@ -648,6 +697,7 @@ impl PageReady {
                 return TransitionResult::ok([deliver], Idle.into());
             }
         };
+        shared.backoffs = 0;
         let count = stream_read_delivery::Result::Records(records.len() as u32);
         shared.record_delivery(delivery, &records, count);
         let subscription = &mut shared.subscription;

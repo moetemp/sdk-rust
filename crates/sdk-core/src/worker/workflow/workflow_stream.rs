@@ -432,6 +432,12 @@ impl WFStream {
             report.wft_report_status,
             &report.task_storage_metrics,
         );
+        if maybe_t.is_some()
+            && wft_from_complete.is_none()
+            && let Some(rh) = self.runs.get_mut(run_id)
+        {
+            rh.slot_released();
+        }
         // Augment the WFT from complete with the permit if both exist
         let wft_from_complete = wft_from_complete.and_then(|wft| {
             maybe_t.map(|t| PermittedWFT {
@@ -697,7 +703,7 @@ impl WFStream {
         self.ended_stream_waits = true;
         let runs = self.runs.handles_mut();
         runs.filter(|run| run.waits_for_records())
-            .filter_map(ManagedRun::end_stream_wait)
+            .filter_map(ManagedRun::check_more_activations)
             .collect()
     }
 

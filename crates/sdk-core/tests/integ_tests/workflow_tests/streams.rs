@@ -289,7 +289,7 @@ impl TestRun {
     }
 
     /// Fails the outstanding activation.
-    async fn fail(&self, message: &str, cause: Option<WorkflowTaskFailedCause>) {
+    pub(super) async fn fail(&self, message: &str, cause: Option<WorkflowTaskFailedCause>) {
         let failed = WorkflowActivationCompletion::fail(&self.run_id, message.into(), cause);
         self.core
             .complete_workflow_activation(failed)
