@@ -6,15 +6,25 @@
 
 use super::{MachineKey, Machines, Result, WFMachinesError, WorkflowMachines};
 use crate::worker::workflow::{
-    machines::stream_subscription_state_machine::{
-        Page, ReadLimits, ReadResult, StreamSubscriptionMachine,
-        StreamSubscriptionMachineEvents as Event, new_stream_subscription,
+    machines::{
+        NewMachineWithCommand,
+        stream_marker_state_machine::stream_read_marker,
+        stream_subscription_state_machine::{
+            Delivery, Page, ReadLimits, ReadResult, StreamSubscriptionMachine,
+            StreamSubscriptionMachineEvents as Event, new_stream_subscription,
+        },
     },
     streams::{TaskEnd, recorded},
 };
-use std::{collections::BTreeSet, time::Instant};
+use std::{
+    collections::BTreeSet,
+    time::{Instant, SystemTime},
+};
 use temporalio_common::protos::{
-    coresdk::{workflow_activation::workflow_activation_job, workflow_commands::SubscribeStream},
+    coresdk::{
+        external_data::StreamReadMarkerData, workflow_activation::workflow_activation_job,
+        workflow_commands::SubscribeStream,
+    },
     temporal::api::{command::v1::Command as ProtoCommand, enums::v1::CommandType},
 };
 use temporalio_streams::{AnyReason, ReadError, ReadReason, proto::ReadRecordsResponse};
@@ -58,6 +68,11 @@ impl WorkflowMachines {
         }
         let awaited = BTreeSet::from_iter(seqs);
         for (seq, mkey) in self.stream_subscriptions.clone() {
+            let subscription = self.subscription(mkey);
+            if subscription.has_ended() && !subscription.has_marker_entry() {
+                self.stream_subscriptions.remove(&seq);
+                continue;
+            }
             let starts = self
                 .subscription_mut(mkey)
                 .set_awaited(awaited.contains(&seq));
@@ -142,9 +157,17 @@ impl WorkflowMachines {
         let now = Instant::now();
         let end = self.stream_task_end(now);
         if self.delivers_stream_pages(end) {
+            // The server knows when the Workflow Task started, and the clock of the Worker can
+            // differ from the server's clock.
+            let started = self.wft_start_time.unwrap_or(SystemTime::UNIX_EPOCH);
+            let delivery = Delivery {
+                activation_index: self.activation_order.current_index(),
+                time: started + self.streams.reads.time_since_received(now),
+                now,
+            };
             for mkey in self.awaited_subscriptions() {
                 if self.subscription(mkey).has_page() {
-                    self.subscription_event(mkey, Event::Deliver(now))?;
+                    self.subscription_event(mkey, Event::Deliver(delivery))?;
                     self.streams.reads.page_delivered();
                     self.extend_read_window(mkey, now);
                 }
@@ -333,6 +356,22 @@ impl WorkflowMachines {
     pub(crate) fn stream_reads_limit(&self) -> Option<Instant> {
         let reads = self.can_read_streams() && !self.awaited_subscriptions().is_empty();
         self.streams.reads.limit().filter(|_| reads)
+    }
+
+    /// Returns true if the Workflow Task delivered something that no marker has yet.
+    pub(super) fn has_read_marker(&self) -> bool {
+        let mut subscriptions = self.stream_subscriptions.values();
+        subscriptions.any(|mkey| self.subscription(*mkey).has_marker_entry())
+    }
+
+    /// Takes the read marker of the completed Workflow Task, if it delivered something.
+    pub(super) fn take_read_marker(&mut self) -> Option<NewMachineWithCommand> {
+        let mut subscriptions = vec![];
+        for mkey in self.stream_subscriptions.clone().into_values() {
+            subscriptions.extend(self.subscription_mut(mkey).take_marker_entry());
+        }
+        let data = StreamReadMarkerData { subscriptions };
+        (!data.subscriptions.is_empty()).then(|| stream_read_marker(&data))
     }
 
     /// Returns true if the run can read a Stream for Workflow code now. A replay takes the reads from

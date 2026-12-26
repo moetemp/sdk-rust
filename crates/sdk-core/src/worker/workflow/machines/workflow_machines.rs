@@ -682,6 +682,7 @@ impl WorkflowMachines {
         self.has_reportable_commands()
             || !self.message_outbox.is_empty()
             || self.streams.needs_completion_markers()
+            || self.has_read_marker()
     }
 
     /// Takes the prepared commands ready to send to the server. Their machine keys stay queued
@@ -2428,6 +2429,7 @@ impl WFTResponsePreview<'_> {
     pub(crate) fn only_rejects_updates(&self) -> bool {
         !self.me.has_reportable_commands()
             && !self.me.streams.needs_completion_markers()
+            && !self.me.has_read_marker()
             && !self.me.message_outbox.is_empty()
             && self.me.message_outbox.iter().all(|m| {
                 m.body
@@ -2445,7 +2447,8 @@ impl WFTResponsePreview<'_> {
         // Only a completion that will be sent to the server needs these markers.
         let markers = me.streams.take_completion_markers();
         let markers = markers.into_iter().map(|data| stream_marker(data, None));
-        me.add_completion_markers(markers)
+        let reads = me.take_read_marker();
+        me.add_completion_markers(markers.chain(reads))
             .expect("A new Stream marker machine takes its command");
         CommittedWFTResponse {
             commands: me.take_commands_for_report(),

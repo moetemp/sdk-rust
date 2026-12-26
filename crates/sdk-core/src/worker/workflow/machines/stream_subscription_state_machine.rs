@@ -14,16 +14,16 @@ use super::{
 use crate::worker::workflow::{
     WFMachinesError, fatal, nondeterminism,
     streams::{
-        StreamEffect, Subscription,
+        RecordHash, StreamEffect, Subscription,
         manager::{ReadCall, StreamCall},
         read_failure,
     },
 };
 use prost::Message;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use temporalio_common::protos::{
     coresdk::{
-        external_data::StreamFailure,
+        external_data::{StreamFailure, StreamReadDelivery, StreamReadEntry, stream_read_delivery},
         workflow_activation::{ResolveStreamRead, StreamRecords, resolve_stream_read},
     },
     temporal::api::enums::v1::CommandType,
@@ -53,9 +53,9 @@ fsm! {
     Reading --(Returned(ReadResult), shared on_returned) --> CaughtUp;
     Reading --(Returned(ReadResult), shared on_returned) --> Idle;
 
-    PageReady --(Deliver(Instant), shared on_deliver) --> Idle;
+    PageReady --(Deliver(Delivery), shared on_deliver) --> Idle;
     // A refusal ends the subscription.
-    PageReady --(Deliver(Instant), shared on_deliver) --> Ended;
+    PageReady --(Deliver(Delivery), shared on_deliver) --> Ended;
     // The Workflow Task ends. The next one reads again, so it gets the Records that come until then
     // in the same page.
     PageReady --(Drop) --> Idle;
@@ -106,6 +106,16 @@ pub(super) enum ReadResult {
     Unavailable(Instant),
 }
 
+/// When Core delivers a page.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Delivery {
+    /// The index of the activation with the page.
+    pub(super) activation_index: u64,
+    /// The Workflow time of the delivery.
+    pub(super) time: SystemTime,
+    pub(super) now: Instant,
+}
+
 /// How much the next read call reads, and until when it waits for a Record.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ReadLimits {
@@ -121,6 +131,7 @@ pub(super) fn new_stream_subscription(subscription: Subscription) -> StreamSubsc
         call: 0,
         not_before: None,
         failures: 0,
+        delivered: None,
     };
     StreamSubscriptionMachine::from_parts(Idle.into(), shared)
 }
@@ -143,6 +154,21 @@ impl StreamSubscriptionMachine {
         let starts = awaited && !shared.waited;
         shared.waited |= awaited;
         starts
+    }
+
+    /// Returns true if the subscription received something since the last
+    /// [`Self::take_marker_entry`].
+    pub(super) fn has_marker_entry(&self) -> bool {
+        self.shared_state.delivered.is_some()
+    }
+
+    /// Takes the entry of the subscription for the read marker of the Workflow Task.
+    pub(super) fn take_marker_entry(&mut self) -> Option<StreamReadEntry> {
+        let (entry, hash) = self.shared_state.delivered.take()?;
+        Some(StreamReadEntry {
+            hash: hash.finish(),
+            ..entry
+        })
     }
 
     pub(super) fn has_ended(&self) -> bool {
@@ -237,9 +263,38 @@ pub(super) struct SharedState {
     not_before: Option<Instant>,
     /// The number of read calls since the last one that the storage service responded to.
     failures: u32,
+    /// The entry of the subscription in the next read marker, with the hash of its Records so far.
+    delivered: Option<(StreamReadEntry, RecordHash)>,
 }
 
 impl SharedState {
+    /// Adds a delivery to the entry of the subscription for the read marker. Call it before the
+    /// cursor moves.
+    fn record_delivery(
+        &mut self,
+        delivery: Delivery,
+        records: &[StreamRecord],
+        result: stream_read_delivery::Result,
+    ) {
+        let subscription = &self.subscription;
+        let (entry, hash) = self.delivered.get_or_insert_with(|| {
+            let entry = StreamReadEntry {
+                seq: subscription.seq,
+                stream_id: subscription.stream.id.clone(),
+                store: subscription.stream.store.clone(),
+                after_offset: subscription.after_offset.clone(),
+                ..Default::default()
+            };
+            (entry, RecordHash::default())
+        });
+        records.iter().for_each(|record| hash.add(record));
+        entry.deliveries.push(StreamReadDelivery {
+            activation_index: delivery.activation_index,
+            time: Some(delivery.time.into()),
+            result: Some(result),
+        });
+    }
+
     /// Returns the next read call. It waits for a Record until `until`, or it's the last read of
     /// the Workflow Task with `None`.
     fn read_call(&mut self, max_bytes: i64, until: Option<Instant>) -> StreamSubscriptionCommand {
@@ -282,7 +337,11 @@ pub(super) enum StreamSubscriptionCommand {
     #[display("StopRead")]
     StopRead,
     #[display("Deliver")]
-    Deliver(resolve_stream_read::Status),
+    Deliver {
+        status: resolve_stream_read::Status,
+        /// The Workflow time of the delivery.
+        time: SystemTime,
+    },
 }
 
 #[derive(Debug, Default, Clone, derive_more::Display)]
@@ -408,27 +467,33 @@ impl PageReady {
     fn on_deliver(
         self,
         shared: &mut SharedState,
-        now: Instant,
+        delivery: Delivery,
     ) -> StreamSubscriptionMachineTransition<IdleOrEnded> {
+        let time = delivery.time;
         let records = match self.0 {
             Page::Records(records) => records,
             Page::Refused(failure) => {
-                let failed = resolve_stream_read::Status::Failed(read_failure(&failure));
-                let deliver = StreamSubscriptionCommand::Deliver(failed);
+                let status = resolve_stream_read::Status::Failed(read_failure(&failure));
+                let result = stream_read_delivery::Result::Failure(failure);
+                shared.record_delivery(delivery, &[], result);
+                let deliver = StreamSubscriptionCommand::Deliver { status, time };
                 return TransitionResult::ok([deliver], Ended.into());
             }
         };
+        let count = stream_read_delivery::Result::Records(records.len() as u32);
+        shared.record_delivery(delivery, &records, count);
         shared.waited = false;
         let subscription = &mut shared.subscription;
         let bytes: usize = records.iter().map(Message::encoded_len).sum();
         let small = records.len() * 2 < subscription.max_records as usize
             && bytes as i64 * 2 < subscription.max_bytes;
-        shared.not_before = small.then(|| now + SMALL_PAGE_PAUSE);
+        shared.not_before = small.then(|| delivery.now + SMALL_PAGE_PAUSE);
         if let Some(last) = records.last() {
             subscription.after_offset = last.offset.clone();
         }
-        let records = resolve_stream_read::Status::Records(StreamRecords { records });
-        TransitionResult::ok([StreamSubscriptionCommand::Deliver(records)], Idle.into())
+        let status = resolve_stream_read::Status::Records(StreamRecords { records });
+        let deliver = StreamSubscriptionCommand::Deliver { status, time };
+        TransitionResult::ok([deliver], Idle.into())
     }
 }
 
@@ -484,19 +549,27 @@ impl WFMachinesAdapter for StreamSubscriptionMachine {
         _event_info: Option<EventInfo>,
     ) -> Result<Vec<MachineResponse>, WFMachinesError> {
         let seq = self.shared_state.subscription.seq;
-        Ok(vec![match my_command {
+        Ok(match my_command {
             StreamSubscriptionCommand::Read(call) => {
-                MachineResponse::Stream(StreamEffect::Read(StreamCall::Read(call)))
+                let call = StreamCall::Read(call);
+                vec![MachineResponse::Stream(StreamEffect::Read(call))]
             }
             StreamSubscriptionCommand::StopRead => {
-                MachineResponse::Stream(StreamEffect::Read(StreamCall::StopRead { seq }))
+                let call = StreamCall::StopRead { seq };
+                vec![MachineResponse::Stream(StreamEffect::Read(call))]
             }
-            StreamSubscriptionCommand::Deliver(status) => ResolveStreamRead {
-                seq,
-                status: Some(status),
+            StreamSubscriptionCommand::Deliver { status, time } => {
+                let read = ResolveStreamRead {
+                    seq,
+                    status: Some(status),
+                };
+                vec![
+                    read.into(),
+                    // Workflow code measures the wait for a Record with the Workflow time.
+                    MachineResponse::UpdateWFTime(Some(time)),
+                ]
             }
-            .into(),
-        }])
+        })
     }
 }
 

@@ -174,7 +174,10 @@ mod runtimes;
 pub(crate) use manager::{StreamManager, StreamResolution};
 #[cfg(test)]
 pub(crate) use marker::marker_details;
-pub(crate) use marker::{append_hash, flush_job, peeked_marker, read_failure, record_marker};
+pub(crate) use marker::{
+    RecordHash, append_hash, flush_job, peeked_marker, peeked_read_marker, read_failure,
+    record_marker, record_read_marker,
+};
 pub(crate) use notifier::NotifierQueue;
 pub(in crate::worker::workflow) use reads::{Reads, RunState, Subscription, TaskEnd};
 pub use runtimes::{StreamRuntimes, StreamRuntimesError, StreamSettings};

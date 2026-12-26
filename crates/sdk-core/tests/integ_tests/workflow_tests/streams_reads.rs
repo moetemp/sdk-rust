@@ -8,9 +8,15 @@ use super::streams::{
     summaries, summary, task_failure,
 };
 use assert_matches::assert_matches;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, mem, sync::Arc, time::Duration};
 use temporalio_common::protos::{
+    constants::STREAM_READ_MARKER_NAME,
     coresdk::{
+        FromJsonPayloadExt,
+        external_data::{
+            StreamFailure, StreamReadDelivery, StreamReadEntry, StreamReadMarkerData,
+            stream_read_delivery::Result as ReadResult,
+        },
         workflow_activation::{
             ResolveStreamRead, WorkflowActivation, resolve_stream_read::Status,
             workflow_activation_job::Variant as Job,
@@ -27,6 +33,7 @@ use temporalio_common::protos::{
     temporal::api::{
         common::v1::{Memo, Payload},
         enums::v1::{EventType, WorkflowTaskFailedCause},
+        history::v1::{History, history_event::Attributes},
         sdk::v1::StreamRef,
     },
 };
@@ -570,4 +577,107 @@ async fn a_run_that_leaves_its_worker_parks_with_a_watch(
     let history = run.history().await;
     assert_eq!(count_of(&history, EventType::WorkflowTaskCompleted), 1);
     assert_eq!(count_of(&history, EventType::WorkflowTaskScheduled), 1);
+}
+
+/// Returns the data of the read markers of each completed Workflow Task in `history`.
+fn read_markers(history: &History) -> Vec<Vec<StreamReadMarkerData>> {
+    let mut tasks: Vec<Vec<StreamReadMarkerData>> = vec![];
+    for event in &history.events {
+        match &event.attributes {
+            Some(Attributes::WorkflowTaskCompletedEventAttributes(_)) => tasks.push(vec![]),
+            Some(Attributes::MarkerRecordedEventAttributes(marker))
+                if marker.marker_name == STREAM_READ_MARKER_NAME =>
+            {
+                let data = &marker.details["data"].payloads[0];
+                let marker = StreamReadMarkerData::from_json_payload(data).unwrap();
+                tasks.last_mut().unwrap().push(marker);
+            }
+            _ => {}
+        }
+    }
+    tasks
+}
+
+// History has one marker for each Workflow Task that delivered something. The marker has the place
+// of each delivery and a hash of the Records, but no Record.
+//
+// 1. The first Workflow Task delivers two pages of Stream `s`, in its second and third activation.
+// 2. The second one delivers the refusal of a read from a Stream that doesn't exist.
+// 3. The third one delivers nothing.
+// 4. The last one delivers one more page of Stream `s`.
+#[tokio::test]
+async fn history_has_a_marker_for_each_workflow_task_that_delivered() {
+    let (store, run) = start_with_window("read_marker", &["s"], SHORT_WINDOW, TASK_TIMEOUT).await;
+    store.append_from_client("s", [1, 2, 3]);
+    let two_at_a_time = SubscribeStream {
+        max_records: 2,
+        ..subscribe_to(STORE, 1, "s")
+    };
+    let mut workflow = |activation: &WorkflowActivation| match &summary(activation)[0][..] {
+        "init" => turn([two_at_a_time.clone().into()], [1]),
+        "signal missing" => turn([subscribe(2, "missing")], [2]),
+        _ => turn([], [1]),
+    };
+    let one = steps_until_parked(&run, 3, 1, &mut workflow).await;
+    run.signal("missing").await;
+    let two = steps_until_parked(&run, 2, 2, &mut workflow).await;
+    run.signal("nothing").await;
+    steps_until_parked(&run, 1, 3, &mut workflow).await;
+    store.append_from_client("s", [4]);
+    run.signal("record").await;
+    let four = steps_until_parked(&run, 2, 4, &mut workflow).await;
+
+    let delivery = |activation: &WorkflowActivation, activation_index, result| StreamReadDelivery {
+        activation_index,
+        // The delivery moves the Workflow clock.
+        time: activation.timestamp,
+        result: Some(result),
+    };
+    let [
+        ResolveStreamRead {
+            status: Some(Status::Failed(refusal)),
+            ..
+        },
+    ] = &reads(&two)[..]
+    else {
+        panic!("expected a refusal, received {two:?}");
+    };
+    let refusal = StreamFailure {
+        reason: refusal.reason().as_str_name().to_string(),
+        message: refusal.message.clone(),
+    };
+    let entry = |seq, stream_id: &str, after_offset, deliveries| StreamReadEntry {
+        seq,
+        stream_id: stream_id.to_string(),
+        store: STORE.to_string(),
+        after_offset,
+        deliveries,
+        hash: vec![],
+    };
+    let pages = vec![
+        delivery(&one[1], 1, ReadResult::Records(2)),
+        delivery(&one[2], 2, ReadResult::Records(1)),
+    ];
+    let refused = vec![delivery(&two[1], 1, ReadResult::Failure(refusal))];
+    let last_page = vec![delivery(&four[1], 1, ReadResult::Records(1))];
+    let mut hashes = vec![];
+    let entries = read_markers(&run.history().await).into_iter().map(|task| {
+        let entries = task.into_iter().flat_map(|marker| marker.subscriptions);
+        let entries = entries.map(|mut entry| {
+            hashes.push(mem::take(&mut entry.hash).len());
+            entry
+        });
+        entries.collect::<Vec<_>>()
+    });
+    assert_eq!(
+        Vec::from_iter(entries),
+        [
+            vec![entry(1, "s", vec![], pages)],
+            vec![entry(2, "missing", vec![], refused)],
+            vec![],
+            vec![entry(1, "s", store.offset("s", 2), last_page)],
+        ]
+    );
+    // The hash has one version byte and 16 bytes, for any number of Records.
+    assert_eq!(hashes, [17, 0, 17]);
 }

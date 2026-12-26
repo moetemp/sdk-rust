@@ -61,9 +61,10 @@ pub(in crate::worker::workflow) struct Reads {
     /// The `seq` of the last `SubscribeStream` command. A new subscription's `seq` must be greater.
     last_seq: u32,
     pub(in crate::worker::workflow) run: RunState,
-    /// When Core received the Workflow Task, until the replay before it ends.
+    /// When Core received the last Workflow Task.
     received_at: Option<Instant>,
-    /// When the Workflow Task has to complete, if Workflow code awaits a subscription.
+    /// When the live Workflow Task has to complete, if Workflow code awaits a subscription. `None`
+    /// until the replay before it ends.
     limit: Option<Instant>,
     /// The end of the read window. Until then, Core waits for a Record of a quiet Stream. The
     /// window goes on in the next Workflow Task if Core asked for that one. `None` means that it
@@ -81,6 +82,12 @@ pub(in crate::worker::workflow) struct Reads {
 impl Reads {
     pub(in crate::worker::workflow) fn task_received(&mut self, at: Instant) {
         self.received_at = Some(at);
+        self.limit = None;
+    }
+
+    /// Returns the time since Core received the Workflow Task.
+    pub(in crate::worker::workflow) fn time_since_received(&self, now: Instant) -> Duration {
+        self.received_at.map_or(Duration::ZERO, |at| now - at)
     }
 
     /// Starts the time for reads in a Workflow Task with this `timeout`, once the replay before it
@@ -90,7 +97,7 @@ impl Reads {
         now: Instant,
         timeout: Option<Duration>,
     ) -> bool {
-        let Some(received_at) = self.received_at.take() else {
+        let (Some(received_at), None) = (self.received_at, self.limit) else {
             return false;
         };
         let limit = now + MAX_TASK_TIME;
