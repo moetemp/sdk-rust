@@ -116,7 +116,7 @@ pub(super) fn flush(seq: u32, id: &str) -> Command {
     flush_cmd(STORE, seq, id)
 }
 
-fn local_activity(seq: u32) -> Command {
+pub(super) fn local_activity(seq: u32) -> Command {
     let cancel = ActivityCancellationType::TryCancel;
     schedule_local_activity_cmd(seq, &seq.to_string(), cancel, Duration::from_secs(60))
 }
@@ -364,7 +364,7 @@ impl TestRun {
     }
 
     /// Returns the activity id and the task token of the next Local Activity that starts.
-    async fn next_local_activity(&self) -> (String, Vec<u8>) {
+    pub(super) async fn next_local_activity(&self) -> (String, Vec<u8>) {
         let task = bounded(self.core.poll_activity_task()).await.unwrap();
         let Some(activity_task::Variant::Start(start)) = task.variant else {
             panic!("expected a Local Activity start, received {task:?}");
@@ -372,7 +372,11 @@ impl TestRun {
         (start.activity_id, task.task_token)
     }
 
-    async fn end_local_activity(&self, task_token: Vec<u8>, result: ActivityExecutionResult) {
+    pub(super) async fn end_local_activity(
+        &self,
+        task_token: Vec<u8>,
+        result: ActivityExecutionResult,
+    ) {
         let done = ActivityTaskCompletion {
             task_token,
             result: Some(result),

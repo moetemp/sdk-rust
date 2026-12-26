@@ -5,10 +5,10 @@
 
 use super::streams::{
     STORE, TASK_TIMEOUT, TestRun, accept, append, bounded, complete, complete_update, count_of,
-    eviction_reason, flush, flush_results, is_eviction, reject, replay_worker, runtimes,
-    start_with, starter, summaries, summary, task_failure,
+    eviction_reason, flush, flush_results, is_eviction, local_activity, reject, replay_worker,
+    runtimes, start_with, starter, summaries, summary, task_failure,
 };
-use crate::integ_tests::update_tests::TicketedWftSlots;
+use crate::{common::CoreWfStarter, integ_tests::update_tests::TicketedWftSlots};
 use assert_matches::assert_matches;
 use futures_util::future;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -19,12 +19,13 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime},
 };
-use temporalio_client::UntypedWorkflow;
+use temporalio_client::{NamespacedClient, UntypedWorkflow, grpc::WorkflowService};
 use temporalio_common::{
     protos::{
         constants::STREAM_READ_MARKER_NAME,
         coresdk::{
             FromJsonPayloadExt,
+            activity_result::ActivityExecutionResult,
             external_data::{
                 StreamFailure, StreamReadDelivery, StreamReadEntry, StreamReadMarkerData,
                 stream_read_delivery::Result as ReadResult,
@@ -44,10 +45,12 @@ use temporalio_common::{
             },
         },
         temporal::api::{
-            common::v1::{Memo, Payload},
+            common::v1::{Memo, Payload, WorkflowExecution},
             enums::v1::{EventType, WorkflowTaskFailedCause},
             history::v1::{History, history_event::Attributes},
             sdk::v1::StreamRef,
+            update::v1::UpdateRef,
+            workflowservice::v1::PollWorkflowExecutionUpdateRequest,
         },
     },
     worker::WorkerTaskTypes,
@@ -67,6 +70,7 @@ use tokio::sync::{
     Mutex, Semaphore,
     mpsc::{self, UnboundedReceiver},
 };
+use tonic::IntoRequest;
 
 /// The Workflow Task timeout of the tests that need several Workflow Tasks in one wait. Core completes
 /// a Workflow Task at 80% of it.
@@ -1275,20 +1279,26 @@ async fn a_query_does_not_disturb_the_reads_of_a_run() {
     assert_eq!(records(&last), [3]);
 }
 
-// If another Worker completed a Workflow Task of a cached run with a subscription, the cached run
-// can't go on with its old cursor. Core evicts it and replays it for the same Workflow Task, and no
-// Workflow Task fails.
-#[tokio::test]
-async fn a_cached_run_that_missed_a_read_replays_for_the_same_workflow_task() {
+/// Starts a Workflow with the Stream `s` on a Worker that can take one Workflow Task only, until
+/// the test grants more tickets. That Worker keeps the run in its cache. Also returns the starter
+/// of another Worker with the same Task Queue and no cache.
+async fn start_with_two_workers(
+    name: &str,
+) -> (
+    Arc<MemoryStore>,
+    ReadRun,
+    Arc<TicketedWftSlots>,
+    CoreWfStarter,
+) {
     let store = MemoryStore::with_streams(&["s"]).await;
-    store.append_from_client("s", [1]);
     let settings = StreamSettings::builder().read_window(SHORT_WINDOW).build();
     let runtimes = runtimes([(STORE, store.clone())]).with_settings(settings);
-    let mut starter = starter("read_missed_task", runtimes.clone());
-    starter.set_core_task_types(WorkerTaskTypes::workflow_only());
-    let mut other_starter = starter.clone_no_worker();
+    let mut starter = starter(name, runtimes.clone());
+    let mut other = starter.clone_no_worker();
+    // A Worker with Activities stops only while lang polls for them.
+    other.set_core_task_types(WorkerTaskTypes::workflow_only());
     let other_runtimes = runtimes.clone();
-    other_starter.set_core_cfg_mutator(move |config| {
+    other.set_core_cfg_mutator(move |config| {
         config.stream_runtimes = other_runtimes.clone();
         config.max_cached_workflows = 0;
     });
@@ -1296,7 +1306,6 @@ async fn a_cached_run_that_missed_a_read_replays_for_the_same_workflow_task() {
         config.stream_runtimes = runtimes.clone();
         config.sticky_queue_schedule_to_start_timeout = Duration::from_secs(1);
     });
-    // The first Worker can take Workflow Task 1 only, until the test grants more tickets.
     let slots = Arc::new(TicketedWftSlots {
         nonsticky: Semaphore::new(1),
         sticky: Semaphore::new(0),
@@ -1305,19 +1314,38 @@ async fn a_cached_run_that_missed_a_read_replays_for_the_same_workflow_task() {
     tuner.workflow_slot_supplier(slots.clone());
     starter.set_core_tuner(Arc::new(tuner.build()));
     let run = ReadRun::new(TestRun::start(starter).await);
+    (store, run, slots, other)
+}
+
+/// Completes one Workflow Task on the Worker of `other`, which then shuts down. Returns the
+/// activations. The Worker has no cache, so the run leaves it after the Workflow Task.
+async fn take_a_workflow_task(
+    mut other: CoreWfStarter,
+    workflow: impl FnMut(&WorkflowActivation) -> Turn,
+) -> Vec<WorkflowActivation> {
+    let lang = Lang::new(other.get_core_worker().await);
+    let (activations, _) = until_evicted(&lang, workflow).await;
+    lang.worker.initiate_shutdown();
+    assert_matches!(lang.poll().await, Err(PollError::ShutDown));
+    lang.worker.shutdown().await;
+    activations
+}
+
+// If another Worker completed a Workflow Task of a cached run with a subscription, the cached run
+// can't go on with its old cursor. Core evicts it and replays it for the same Workflow Task, and no
+// Workflow Task fails.
+#[tokio::test]
+async fn a_cached_run_that_missed_a_read_replays_for_the_same_workflow_task() {
+    let (store, run, slots, other) = start_with_two_workers("read_missed_task").await;
+    store.append_from_client("s", [1]);
     let mut cached = reads_until("s", 3);
     store.hold_watches();
     steps_until_parked(&run, 2, 1, &mut cached).await;
 
     store.append_from_client("s", [2]);
     run.signal("other").await;
-    let other = Lang::new(other_starter.get_core_worker().await);
-    // With no cache, the run leaves this Worker after each Workflow Task.
-    let (taken, _) = until_evicted(&other, reads_until("s", 3)).await;
+    let taken = take_a_workflow_task(other, reads_until("s", 3)).await;
     assert_eq!(pages(&taken), [[1], [2]]);
-    other.worker.initiate_shutdown();
-    assert_matches!(other.poll().await, Err(PollError::ShutDown));
-    other.worker.shutdown().await;
 
     store.append_from_client("s", [3]);
     slots.grant_all();
@@ -1723,6 +1751,74 @@ async fn a_page_after_a_wake_sends_the_held_appends_first() {
     let woken = drive(&run.lang, code).await;
     assert_eq!(summaries(&woken), [["init"], ["read 1"], ["flush 1"]]);
     assert_eq!(store.bodies("out"), [1, 2]);
+}
+
+// A Local Activity that waits since a replay starts in a Workflow Task that has only a wake.
+//
+// 1. The run leaves the cache while the Local Activity runs, so Core completes Workflow Task 1 and
+//    asks for another one.
+// 2. Lang fails the replay in Workflow Task 2. The Worker takes the retry only after the server has
+//    the wake, so the retry has nothing else.
+// 3. The server could drop a Workflow Task that only wakes the run. If it delivers a Record, the
+//    Local Activity starts in it. If there's no Record, Core asks for another Workflow Task.
+#[rstest::rstest]
+#[case::no_record(&[], 3)]
+#[case::a_record(&[1], 2)]
+#[tokio::test]
+async fn a_wake_starts_the_local_activity_that_waits_since_the_replay(
+    #[case] records: &[u32],
+    #[case] tasks: usize,
+) {
+    let (store, run, slots, mut other) = start_with_two_workers("read_wake_local").await;
+    let code = |activation: &WorkflowActivation| {
+        let jobs = summary(activation);
+        if jobs == ["init"] {
+            return turn([subscribe(1, "s"), local_activity(1)], [1]);
+        }
+        match jobs.contains(&"local 1".to_string()) {
+            true => turn([complete()], []),
+            false => turn([], [1]),
+        }
+    };
+    step(&run.lang, code).await;
+    run.evict().await;
+    run.lang.poll().await.unwrap();
+    run.fail("Try again", None).await;
+    assert!(is_eviction(&step(&run.lang, |_| Turn::default()).await));
+    store.append_from_client("s", records.iter().copied());
+    let mut client = other.get_core_client().await;
+    let poll = PollWorkflowExecutionUpdateRequest {
+        namespace: client.namespace(),
+        update_ref: Some(UpdateRef {
+            workflow_execution: Some(WorkflowExecution {
+                workflow_id: run.starter.get_wf_id().to_string(),
+                run_id: run.run_id.clone(),
+            }),
+            update_id: "__temporal_stream_wake".to_string(),
+        }),
+        ..Default::default()
+    };
+    let takes_the_wake = async {
+        let known = async {
+            let poll = || poll.clone().into_request();
+            while client.poll_workflow_execution_update(poll()).await.is_err() {}
+        };
+        bounded(known).await;
+        slots.grant_all();
+        let (_, task_token) = run.next_local_activity().await;
+        let result = ActivityExecutionResult::ok(vec![1].into());
+        run.end_local_activity(task_token, result).await;
+    };
+    let wake = run.update("__temporal_stream_wake");
+    let (wake, (), activations) = tokio::join!(wake, takes_the_wake, drive(&run.lang, code));
+    assert!(wake.is_err());
+    assert_eq!(pages(&activations).concat(), records);
+    let jobs = summaries(&activations).concat();
+    assert_eq!(jobs.last().unwrap(), "local 1");
+    run.wait_for_events(EventType::WorkflowExecutionCompleted, 1)
+        .await;
+    let completed = count_of(&run.history().await, EventType::WorkflowTaskCompleted);
+    assert_eq!(completed, tasks);
 }
 
 fn start_timer(seq: u32, time: Duration) -> Command {

@@ -682,6 +682,13 @@ impl WorkflowMachines {
     }
 
     pub(crate) fn preview_wft_response(&mut self) -> WFTResponsePreview<'_> {
+        // A Local Activity that waits since the replay can't start in a Workflow Task that the
+        // server can drop.
+        let local_activity_waits = self.update_only_task
+            && self.all_machines.values().any(|machine| {
+                matches!(machine, Machines::LocalActivityMachine(lam)
+                    if lam.will_accept_resolve_marker())
+            });
         WFTResponsePreview {
             replaying: self.replaying,
             activation_needed: self.activation_needed() || self.streams.waits_for_recorded_reads(),
@@ -690,7 +697,8 @@ impl WorkflowMachines {
             needs_replacement_task: !self.stream_flushes.is_empty()
                 || self.queued_flush_results() > 0
                 || self.streams.needs_next_task()
-                || self.stream_reads_need_next_task(),
+                || self.stream_reads_need_next_task()
+                || local_activity_waits,
             me: self,
         }
     }
@@ -952,6 +960,8 @@ impl WorkflowMachines {
             return Ok(0);
         }
 
+        // The run also gets here again in the same Workflow Task, after lang handled a page.
+        let old_wakes = self.wake_rejections.len();
         let last_handled_wft_started_id = self.current_started_event_id;
         let (events, has_final_event) = match self
             .last_history_from_server
@@ -1289,8 +1299,9 @@ impl WorkflowMachines {
         self.replay_stream_reads()?;
 
         // The server can also drop a Workflow Task that only wakes the run.
+        let is_woken = self.wake_rejections.len() > old_wakes;
         let pending_jobs = self.drive_me.peek_pending_jobs();
-        if !self.replaying && !(pending_jobs.is_empty() && self.wake_rejections.is_empty()) {
+        if !self.replaying && (is_woken || !pending_jobs.is_empty()) {
             self.update_only_task = !Self::has_non_update_jobs(pending_jobs);
         }
         // Wait until marker lookahead is applied before starting LAs and Stream commands without
