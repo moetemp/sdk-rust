@@ -1099,8 +1099,16 @@ async fn a_replay_without_the_records_of_the_first_run_fails_its_workflow_task(
 
     store.tamper("s", |changed| *changed = records);
     store.append_from_client("s", [3]);
-    let retry = drive(&run.lang, reads_until("s", 3)).await;
-    assert_eq!(pages(&retry), [vec![1, 2], vec![3]]);
+    // The server retries immediately, so a retry can still find the changed Records.
+    let received = bounded(async {
+        loop {
+            let received = pages(&drive(&run.lang, reads_until("s", 3)).await);
+            if !received.is_empty() {
+                return received;
+            }
+        }
+    });
+    assert_eq!(received.await, [vec![1, 2], vec![3]]);
 }
 
 // A short outage of the storage service during a replay doesn't fail the Workflow Task. Core reads
