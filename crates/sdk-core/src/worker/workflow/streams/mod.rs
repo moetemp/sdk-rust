@@ -169,6 +169,7 @@ pub(super) mod manager;
 pub(super) mod marker;
 mod notifier;
 mod reads;
+mod replay;
 mod runtimes;
 
 pub(crate) use manager::{StreamManager, StreamResolution};
@@ -179,7 +180,9 @@ pub(crate) use marker::{
     record_marker, record_read_marker,
 };
 pub(crate) use notifier::NotifierQueue;
-pub(in crate::worker::workflow) use reads::{Reads, RunState, Subscription, TaskEnd};
+pub(in crate::worker::workflow) use reads::{
+    Reads, RecordedDelivery, RunState, Subscription, TaskEnd,
+};
 pub use runtimes::{StreamRuntimes, StreamRuntimesError, StreamSettings};
 
 use crate::{
@@ -201,7 +204,8 @@ use std::{
 use temporalio_common::protos::{
     coresdk::{
         external_data::{
-            StreamFailure, StreamFlushMarkerData, StreamFlushOffset, stream_flush_marker_data,
+            StreamFailure, StreamFlushMarkerData, StreamFlushOffset, StreamReadMarkerData,
+            stream_flush_marker_data,
         },
         workflow_commands::{AppendToStream, FlushStream},
     },
@@ -314,6 +318,14 @@ pub(in crate::worker::workflow) struct ReplayedAppends {
     pub(in crate::worker::workflow) append_hash: [u8; 8],
 }
 
+/// A marker of a Workflow Task completion that lookahead found.
+#[derive(Debug)]
+pub(in crate::worker::workflow) enum PeekedMarker {
+    /// A `core_stream_flush` marker with `seq` 0.
+    Appends(StreamFlushMarkerData),
+    Reads(StreamReadMarkerData),
+}
+
 /// A change to the Stream state of a run, from the state machine of a Stream command.
 #[derive(Debug)]
 // An effect is applied once, so its size costs one copy.
@@ -379,9 +391,9 @@ pub(in crate::worker::workflow) struct WorkflowStreamState {
     /// Maps `seq` to the result in History of a `FlushStream`, with the event id of its marker,
     /// until replay hands it to the flush.
     peeked_flushes: BTreeMap<u32, (i64, StreamFlushMarkerData)>,
-    /// Maps the event id of each marker with `seq` 0 that lookahead found to its data, until
+    /// Maps the event id of each marker of a completion that lookahead found to its data, until
     /// replay creates its machine.
-    peeked_markers: BTreeMap<i64, StreamFlushMarkerData>,
+    peeked_markers: BTreeMap<i64, PeekedMarker>,
     pub(in crate::worker::workflow) reads: Reads,
     /// Read calls for the task, until the run sends them. The run doesn't hold them for
     /// `max_pending_append_bytes`.
@@ -519,8 +531,8 @@ impl WorkflowStreamState {
             Outcome::Failed { flush, error } => {
                 return Some((stream, Some((flush, recorded(&error)))));
             }
-            // It's for the state machine of the subscription.
-            Outcome::Read { .. } => return None,
+            // These are for the subscriptions.
+            Outcome::Read { .. } | Outcome::ReadAgain { .. } => return None,
         };
         let progress = self.streams.get_mut(&stream)?;
         // One call can have several appends, and `seq` is the last one.
@@ -663,25 +675,29 @@ impl WorkflowStreamState {
         if data.seq != 0 {
             self.peeked_flushes.insert(data.seq, (event_id, data));
         } else {
-            self.peeked_markers.insert(event_id, data);
+            self.peeked_markers
+                .insert(event_id, PeekedMarker::Appends(data));
         }
     }
 
-    /// Takes the markers with `seq` 0 that lookahead found after event `after` and up to event
+    /// Takes the markers of completions that lookahead found after event `after` and up to event
     /// `through`, in event order.
     ///
-    /// Each marker comes with the replayed appends that it checks. An abandoned run has no appends
-    /// to check.
+    /// A marker with `seq` 0 comes with the replayed appends that it checks. An abandoned run has
+    /// no appends to check.
     pub(in crate::worker::workflow) fn take_peeked_markers(
         &mut self,
         after: i64,
         through: i64,
-    ) -> Vec<(StreamFlushMarkerData, Option<ReplayedAppends>)> {
+    ) -> Vec<(PeekedMarker, Option<ReplayedAppends>)> {
         // A marker whose event the run already applied needs no machine.
         self.peeked_markers.retain(|event_id, _| *event_id > after);
         let later = self.peeked_markers.split_off(&(through + 1));
         let markers = mem::replace(&mut self.peeked_markers, later);
-        let markers = markers.into_values().map(|data| {
+        let markers = markers.into_values().map(|marker| {
+            let PeekedMarker::Appends(data) = &marker else {
+                return (marker, None);
+            };
             let replayed = (self.work != Work::Abandoned).then(|| {
                 let stream = (data.store.clone(), data.stream_id.clone());
                 let progress = self.streams.entry(stream).or_default();
@@ -692,7 +708,7 @@ impl WorkflowStreamState {
                     append_hash,
                 }
             });
-            (data, replayed)
+            (marker, replayed)
         });
         markers.collect()
     }
@@ -776,6 +792,7 @@ impl WorkflowStreamState {
         self.held_for = None;
         self.peeked_flushes.clear();
         self.read_calls.clear();
+        self.reads = Reads::default();
     }
 
     /// Returns 1 while the run holds appends for `max_pending_append_bytes`, and 0 otherwise. The
@@ -818,7 +835,8 @@ impl WorkflowStreamState {
     /// Returns the index of the first activation with a result from History to deliver.
     pub(crate) fn next_ready_activation(&self) -> Option<u64> {
         let issued = self.peeked_flushes.range(..=self.last_flush);
-        issued.map(|(_, (_, data))| data.activation_index).min()
+        let flushes = issued.map(|(_, (_, data))| data.activation_index);
+        flushes.chain(self.next_recorded_read()).min()
     }
 
     /// Returns true if a completion needs a marker with `seq` 0. The completion that ends the

@@ -4,44 +4,68 @@
 //! its Workflow code and the subscriptions that the code awaits.
 
 use super::streams::{
-    STORE, TASK_TIMEOUT, TestRun, append, bounded, complete, count_of, is_eviction, start_with,
-    summaries, summary, task_failure,
+    STORE, TASK_TIMEOUT, TestRun, accept, append, bounded, complete, complete_update, count_of,
+    eviction_reason, flush, flush_results, is_eviction, reject, replay_worker, runtimes,
+    start_with, starter, summaries, summary, task_failure,
 };
+use crate::integ_tests::update_tests::TicketedWftSlots;
 use assert_matches::assert_matches;
-use std::{collections::HashMap, mem, sync::Arc, time::Duration};
-use temporalio_common::protos::{
-    constants::STREAM_READ_MARKER_NAME,
-    coresdk::{
-        FromJsonPayloadExt,
-        external_data::{
-            StreamFailure, StreamReadDelivery, StreamReadEntry, StreamReadMarkerData,
-            stream_read_delivery::Result as ReadResult,
+use futures_util::future;
+use rand::{RngExt, SeedableRng, rngs::StdRng};
+use std::{
+    collections::{BTreeMap, HashMap},
+    mem,
+    ops::Deref,
+    sync::Arc,
+    time::Duration,
+};
+use temporalio_common::{
+    protos::{
+        constants::STREAM_READ_MARKER_NAME,
+        coresdk::{
+            FromJsonPayloadExt,
+            external_data::{
+                StreamFailure, StreamReadDelivery, StreamReadEntry, StreamReadMarkerData,
+                stream_read_delivery::Result as ReadResult,
+            },
+            workflow_activation::{
+                ResolveStreamFlush, ResolveStreamRead, WorkflowActivation,
+                remove_from_cache::EvictionReason, resolve_stream_read::Status,
+                workflow_activation_job::Variant as Job,
+            },
+            workflow_commands::{
+                CancelStreamSubscription, ModifyWorkflowProperties, StartTimer, SubscribeStream,
+                workflow_command::Variant as Command,
+            },
+            workflow_completion::{
+                AwaitedSubscriptions, Success, WorkflowActivationCompletion,
+                workflow_activation_completion,
+            },
         },
-        workflow_activation::{
-            ResolveStreamRead, WorkflowActivation, resolve_stream_read::Status,
-            workflow_activation_job::Variant as Job,
-        },
-        workflow_commands::{
-            CancelStreamSubscription, ModifyWorkflowProperties, StartTimer, SubscribeStream,
-            workflow_command::Variant as Command,
-        },
-        workflow_completion::{
-            AwaitedSubscriptions, Success, WorkflowActivationCompletion,
-            workflow_activation_completion,
+        temporal::api::{
+            common::v1::{Memo, Payload},
+            enums::v1::{EventType, WorkflowTaskFailedCause},
+            history::v1::{History, history_event::Attributes},
+            sdk::v1::StreamRef,
         },
     },
-    temporal::api::{
-        common::v1::{Memo, Payload},
-        enums::v1::{EventType, WorkflowTaskFailedCause},
-        history::v1::{History, history_event::Attributes},
-        sdk::v1::StreamRef,
-    },
+    worker::WorkerTaskTypes,
 };
 use temporalio_sdk_core::{
-    PollError, StreamSettings, Worker,
-    test_help::stream_store::{MemoryStore, seq_of},
+    PollError, StreamSettings, TunerBuilder, Worker,
+    test_help::{
+        query_ok,
+        stream_store::{MemoryStore, seq_of},
+    },
 };
-use temporalio_streams::proto::{DueWatch, ReadRecordsRequest, StreamErrorReason as Reason};
+use temporalio_streams::{
+    ReadError,
+    proto::{DueWatch, ReadRecordsRequest, StreamErrorReason as Reason, StreamRecord},
+};
+use tokio::sync::{
+    Mutex, Semaphore,
+    mpsc::{self, UnboundedReceiver},
+};
 
 /// The Workflow Task timeout of the tests that need several Workflow Tasks in one wait. Core completes
 /// a Workflow Task at 80% of it.
@@ -106,8 +130,85 @@ fn reads_until(id: &str, last: u32) -> impl FnMut(&WorkflowActivation) -> Turn {
     }
 }
 
-async fn start(name: &str, ids: &[&str]) -> (Arc<MemoryStore>, TestRun) {
-    start_with(name, ids, StreamSettings::default(), TASK_TIMEOUT).await
+/// Returns Workflow code that does the same as `workflow`, and also answers queries.
+fn answers_queries(
+    mut workflow: impl FnMut(&WorkflowActivation) -> Turn,
+) -> impl FnMut(&WorkflowActivation) -> Turn {
+    move |activation| match &activation.jobs[0].variant {
+        Some(Job::QueryWorkflow(query)) => {
+            turn([query_ok(&query.query_id, Payload::default())], [])
+        }
+        _ => workflow(activation),
+    }
+}
+
+/// Takes the place of lang for one Worker. A task polls all the time, as the SDKs do.
+///
+/// Core completes a Workflow Task without lang only while lang polls. If a test dropped a poll, it
+/// could lose that completion.
+struct Lang {
+    worker: Arc<Worker>,
+    activations: Mutex<UnboundedReceiver<Result<WorkflowActivation, PollError>>>,
+}
+
+impl Lang {
+    fn new(worker: Arc<Worker>) -> Self {
+        let (sender, activations) = mpsc::unbounded_channel();
+        let polled = worker.clone();
+        tokio::spawn(async move {
+            loop {
+                let polled = polled.poll_workflow_activation().await;
+                let ends = polled.is_err();
+                if sender.send(polled).is_err() || ends {
+                    return;
+                }
+            }
+        });
+        Self {
+            worker,
+            activations: Mutex::new(activations),
+        }
+    }
+
+    async fn poll(&self) -> Result<WorkflowActivation, PollError> {
+        let mut activations = self.activations.lock().await;
+        let activation = bounded(activations.recv()).await.unwrap()?;
+        println!("{activation}");
+        Ok(activation)
+    }
+}
+
+/// A Workflow on the dev server that reads Streams.
+struct ReadRun {
+    run: TestRun,
+    lang: Lang,
+}
+
+impl ReadRun {
+    fn new(run: TestRun) -> Self {
+        let lang = Lang::new(run.core.clone());
+        Self { run, lang }
+    }
+
+    /// Evicts the run, which must have no outstanding activation.
+    async fn evict(&self) {
+        self.core.request_workflow_eviction(&self.run_id);
+        let evicted = step(&self.lang, |_| Turn::default()).await;
+        assert!(is_eviction(&evicted), "{evicted}");
+    }
+}
+
+impl Deref for ReadRun {
+    type Target = TestRun;
+
+    fn deref(&self) -> &TestRun {
+        &self.run
+    }
+}
+
+async fn start(name: &str, ids: &[&str]) -> (Arc<MemoryStore>, ReadRun) {
+    let window = StreamSettings::default().read_window;
+    start_with_window(name, ids, window, TASK_TIMEOUT).await
 }
 
 /// Starts a Workflow with another read window than the default.
@@ -116,53 +217,51 @@ async fn start_with_window(
     ids: &[&str],
     read_window: Duration,
     task_timeout: Duration,
-) -> (Arc<MemoryStore>, TestRun) {
+) -> (Arc<MemoryStore>, ReadRun) {
     let settings = StreamSettings::builder().read_window(read_window).build();
-    start_with(name, ids, settings, task_timeout).await
+    let (store, run) = start_with(name, ids, settings, task_timeout).await;
+    (store, ReadRun::new(run))
 }
 
-/// Completes the outstanding activation of run `run_id`.
-async fn respond(worker: &Worker, run_id: &str, Turn { commands, awaits }: Turn) {
+/// Completes the next activation with the turn of `workflow`, and returns it.
+async fn step(
+    lang: &Lang,
+    workflow: impl FnOnce(&WorkflowActivation) -> Turn,
+) -> WorkflowActivation {
+    let activation = lang.poll().await.unwrap();
+    let Turn { commands, awaits } = workflow(&activation);
     let mut success = Success::from_variants(commands);
     success.awaited_subscriptions = Some(AwaitedSubscriptions { seqs: awaits });
     let completion = WorkflowActivationCompletion {
-        run_id: run_id.to_string(),
+        run_id: activation.run_id.clone(),
         status: Some(workflow_activation_completion::Status::Successful(success)),
         ..Default::default()
     };
-    bounded(worker.complete_workflow_activation(completion))
+    bounded(lang.worker.complete_workflow_activation(completion))
         .await
         .unwrap();
-}
-
-/// Completes the next activation of `run` with the turn of `workflow`, and returns it.
-async fn step(
-    run: &TestRun,
-    workflow: impl FnOnce(&WorkflowActivation) -> Turn,
-) -> WorkflowActivation {
-    let activation = run.poll().await;
-    let turn = workflow(&activation);
-    respond(&run.core, &run.run_id, turn).await;
     activation
 }
 
 /// Steps until `workflow` completes the Workflow or the run leaves the cache. Returns the
 /// activations.
 async fn drive(
-    run: &TestRun,
+    lang: &Lang,
     mut workflow: impl FnMut(&WorkflowActivation) -> Turn,
 ) -> Vec<WorkflowActivation> {
     let mut activations = vec![];
     loop {
-        let activation = run.poll().await;
-        let evicts = is_eviction(&activation);
-        let turn = if evicts {
-            Turn::default()
-        } else {
-            workflow(&activation)
-        };
-        let ends = evicts || turn.commands.contains(&complete());
-        respond(&run.core, &run.run_id, turn).await;
+        let mut ends = false;
+        let activation = step(lang, |activation| {
+            if is_eviction(activation) {
+                ends = true;
+                return Turn::default();
+            }
+            let turn = workflow(activation);
+            ends = turn.commands.contains(&complete());
+            turn
+        })
+        .await;
         activations.push(activation);
         if ends {
             return activations;
@@ -219,7 +318,7 @@ async fn workflow_code_gets_the_records_in_order_across_pages_and_workflow_tasks
             store.append_from_client("s", [number]);
         }
     };
-    let ((), activations) = tokio::join!(appends, drive(&run, reads_until("s", 605)));
+    let ((), activations) = tokio::join!(appends, drive(&run.lang, reads_until("s", 605)));
 
     let pages = pages(&activations);
     assert_eq!(pages.concat(), Vec::from_iter(1..=605));
@@ -244,7 +343,7 @@ async fn a_page_keeps_the_limits_of_its_subscription() {
         ..subscribe_to(STORE, 2, "t")
     };
     let mut received = 0;
-    let activations = drive(&run, |activation| {
+    let activations = drive(&run.lang, |activation| {
         received += reads([activation]).len();
         match received {
             0 => turn([by_count.clone().into(), by_size.clone().into()], [1, 2]),
@@ -281,25 +380,28 @@ async fn core_delivers_only_to_an_awaited_subscription() {
     let (store, run) = start("reads_awaited_only", &["s", "t"]).await;
     store.append_from_client("s", [1]);
     store.append_from_client("t", [2]);
-    let init = step(&run, |_| turn([subscribe(1, "s"), subscribe(2, "t")], [2])).await;
-    let second = step(&run, |_| {
+    let init = step(&run.lang, |_| {
+        turn([subscribe(1, "s"), subscribe(2, "t")], [2])
+    })
+    .await;
+    let second = step(&run.lang, |_| {
         store.append_from_client("t", [3]);
         turn([], [1, 2])
     })
     .await;
     let mut both = vec![];
     while records(&both).len() < 2 {
-        both.push(step(&run, |_| turn([], [1, 2])).await);
+        both.push(step(&run.lang, |_| turn([], [1, 2])).await);
     }
     run.signal("cancel").await;
-    let cancelled = step(&run, |_| {
+    let cancelled = step(&run.lang, |_| {
         store.append_from_client("s", [4]);
         store.append_from_client("t", [5]);
         // A second cancel of the same subscription does nothing.
         turn([cancel(1), cancel(1)], [2])
     })
     .await;
-    let last = step(&run, |_| turn([complete()], [])).await;
+    let last = step(&run.lang, |_| turn([complete()], [])).await;
 
     assert_eq!(summaries(&[init, second]), [["init"], ["read 2"]]);
     let mut received = records(&both);
@@ -315,7 +417,7 @@ async fn core_delivers_only_to_an_awaited_subscription() {
 async fn a_refused_read_ends_its_subscription() {
     let (store, run) = start("read_refused", &["s"]).await;
     store.append_from_client("s", [1]);
-    let activations = drive(&run, |activation| match &summary(activation)[0][..] {
+    let activations = drive(&run.lang, |activation| match &summary(activation)[0][..] {
         "init" => turn([subscribe(1, "missing")], [1]),
         "read 1" => turn([subscribe(2, "s"), cancel(1)], [1, 2]),
         _ => turn([complete()], []),
@@ -348,7 +450,7 @@ async fn a_store_without_watches_fails_a_workflow_task_after_its_appends() {
     let (store, run) = start("read_no_watches", &["s"]).await;
     store.have_no_watches();
     let commands = [append(1, "s"), subscribe(1, "s")];
-    let activations = drive(&run, |_| turn(commands.clone(), [1])).await;
+    let activations = drive(&run.lang, |_| turn(commands.clone(), [1])).await;
 
     assert_eq!(summaries(&activations), [["init"], ["evict"]]);
     let history = run.history().await;
@@ -379,8 +481,8 @@ async fn a_read_command_that_is_not_valid_fails_its_workflow_task(
 ) {
     let (store, run) = start("read_command_not_valid", &["s"]).await;
     let mut bad = Some(bad);
-    let failed = drive(&run, |_| bad.take().unwrap()).await;
-    step(&run, |_| turn([complete()], [])).await;
+    let failed = drive(&run.lang, |_| bad.take().unwrap()).await;
+    step(&run.lang, |_| turn([complete()], [])).await;
 
     assert_eq!(summaries(&failed), [["init"], ["evict"]]);
     let (cause, failure) = task_failure(&run.history().await);
@@ -401,19 +503,18 @@ fn watch_after(run: &TestRun, store: &MemoryStore, id: &str, index: usize) -> Du
 /// Steps through `count` activations of `run`, and then waits until the server has the completion
 /// of `tasks` Workflow Tasks. Returns the activations.
 async fn steps_until_parked(
-    run: &TestRun,
+    run: &ReadRun,
     count: usize,
     tasks: usize,
     mut workflow: impl FnMut(&WorkflowActivation) -> Turn,
 ) -> Vec<WorkflowActivation> {
     let mut activations = vec![];
     for _ in 0..count {
-        activations.push(step(run, &mut workflow).await);
+        activations.push(step(&run.lang, &mut workflow).await);
     }
-    // Core completes a Workflow Task without lang only while lang polls.
     tokio::select! {
         () = run.wait_for_events(EventType::WorkflowTaskCompleted, tasks) => activations,
-        activation = run.poll() => panic!("expected no activation, received {activation}"),
+        activation = run.lang.poll() => panic!("expected no activation, received {activation:?}"),
     }
 }
 
@@ -447,7 +548,7 @@ async fn a_run_parks_on_a_quiet_stream_and_reads_again_in_its_next_workflow_task
 
     store.append_from_client("s", [3]);
     run.signal("record").await;
-    let last = drive(&run, workflow).await;
+    let last = drive(&run.lang, workflow).await;
     assert_eq!(summaries(&last), [["signal record"], ["read 1"]]);
     assert_eq!(records(&last), [3]);
 }
@@ -466,7 +567,7 @@ async fn a_record_that_the_last_read_finds_keeps_the_workflow_task_open() {
         store.append_from_client("s", [1]);
         store.accept_reads("s");
     };
-    let ((), activations) = tokio::join!(appends, drive(&run, reads_until("s", 1)));
+    let ((), activations) = tokio::join!(appends, drive(&run.lang, reads_until("s", 1)));
 
     assert_eq!(summaries(&activations), [["init"], ["read 1"]]);
     let history = run.history().await;
@@ -545,8 +646,8 @@ async fn a_run_that_leaves_its_worker_parks_with_a_watch(
     store.append_from_client("s", [1]);
     store.hold_last_reads("s");
     let mut workflow = reads_until("s", 2);
-    step(&run, &mut workflow).await;
-    step(&run, &mut workflow).await;
+    step(&run.lang, &mut workflow).await;
+    step(&run.lang, &mut workflow).await;
     // The first read got Record 1. The second one waits for the next Record, and with the short
     // window a last read follows it.
     let last = leaves == Leaves::EvictedDuringLastRead;
@@ -562,14 +663,13 @@ async fn a_run_that_leaves_its_worker_parks_with_a_watch(
     if leaves == Leaves::WorkerShutDown {
         store.accept_reads("s");
         run.core.initiate_shutdown();
-        let error = bounded(run.core.poll_workflow_activation()).await;
-        assert_matches!(error, Err(PollError::ShutDown));
+        assert_matches!(run.lang.poll().await, Err(PollError::ShutDown));
     } else {
         run.core.request_workflow_eviction(&run.run_id);
         // Core returns this number after it handled the request for the eviction.
         run.core.cached_workflows().await;
         store.accept_reads("s");
-        let evicted = step(&run, |_| Turn::default()).await;
+        let evicted = step(&run.lang, |_| Turn::default()).await;
         assert!(is_eviction(&evicted), "{evicted}");
     }
 
@@ -680,4 +780,487 @@ async fn history_has_a_marker_for_each_workflow_task_that_delivered() {
     );
     // The hash has one version byte and 16 bytes, for any number of Records.
     assert_eq!(hashes, [17, 0, 17]);
+}
+
+/// What a replay has to repeat of an activation: its jobs, its reads, its flush results and its
+/// time.
+type Repeated = (
+    Vec<String>,
+    Vec<ResolveStreamRead>,
+    Vec<ResolveStreamFlush>,
+    Option<prost_types::Timestamp>,
+);
+
+/// Returns what a replay has to repeat of `activations`. A replay has no activation for a rejected
+/// Update, because History doesn't have the Update.
+fn repeated(activations: &[WorkflowActivation]) -> Vec<Repeated> {
+    let activations = activations.iter().map(|activation| {
+        let mut jobs = summary(activation);
+        jobs.retain(|job| !job.starts_with("update reject"));
+        (
+            jobs,
+            reads([activation]),
+            flush_results([activation]),
+            activation.timestamp,
+        )
+    });
+    activations.filter(|(jobs, ..)| !jobs.is_empty()).collect()
+}
+
+/// Replays `history` with `workflow` on a Worker that has `store`. Returns the activations before
+/// the eviction, and its reason.
+async fn replay(
+    history: &History,
+    store: &Arc<MemoryStore>,
+    workflow: impl FnMut(&WorkflowActivation) -> Turn,
+) -> (Vec<WorkflowActivation>, EvictionReason) {
+    let worker = replay_worker(history, runtimes([(STORE, store.clone())]));
+    until_evicted(&Lang::new(Arc::new(worker)), workflow).await
+}
+
+/// Completes each activation with `workflow` until the run leaves the cache. Returns
+/// the activations before the eviction, and its reason.
+async fn until_evicted(
+    lang: &Lang,
+    mut workflow: impl FnMut(&WorkflowActivation) -> Turn,
+) -> (Vec<WorkflowActivation>, EvictionReason) {
+    let mut activations = vec![];
+    loop {
+        let activation = step(lang, |activation| match is_eviction(activation) {
+            true => Turn::default(),
+            false => workflow(activation),
+        })
+        .await;
+        if let Some(reason) = eviction_reason(&activation) {
+            return (activations, reason);
+        }
+        activations.push(activation);
+    }
+}
+
+/// Workflow code that chooses its commands with a random number generator. It makes the same
+/// choices for the same activations, so a replay that delivers something else gives other commands.
+struct RandomReader {
+    rng: StdRng,
+    /// The number of activations until the Workflow completes.
+    turns: u32,
+    /// The highest `seq` of each kind of command.
+    last_seq: u32,
+    open: BTreeMap<u32, &'static str>,
+    awaited: Vec<u32>,
+    /// A place for the next subscription to start, from each page that the Workflow received.
+    offsets: Vec<(&'static str, Vec<u8>)>,
+}
+
+impl RandomReader {
+    fn new(seed: u64) -> Self {
+        Self {
+            rng: StdRng::seed_from_u64(seed),
+            turns: 40,
+            last_seq: 0,
+            open: BTreeMap::new(),
+            awaited: vec![],
+            offsets: vec![("s", vec![]), ("t", vec![]), ("missing", vec![])],
+        }
+    }
+
+    fn turn(&mut self, activation: &WorkflowActivation) -> Turn {
+        let mut commands = vec![];
+        let mut only_rejects = true;
+        for job in activation
+            .jobs
+            .iter()
+            .filter_map(|job| job.variant.as_ref())
+        {
+            match job {
+                Job::DoUpdate(update) if update.name.starts_with("reject") => {
+                    commands.push(reject(&update.protocol_instance_id));
+                    continue;
+                }
+                Job::DoUpdate(update) => {
+                    let id = &update.protocol_instance_id;
+                    commands.extend([accept(id), complete_update(id)]);
+                }
+                Job::ResolveStreamRead(read) => match &read.status {
+                    Some(Status::Records(page)) => {
+                        let last = page.records.last().unwrap().offset.clone();
+                        self.offsets.push((self.open[&read.seq], last));
+                    }
+                    _ => {
+                        self.open.remove(&read.seq);
+                    }
+                },
+                _ => {}
+            }
+            only_rejects = false;
+        }
+        // A replay doesn't have this activation, so it must not change the choices.
+        if only_rejects {
+            return turn(commands, self.awaited.clone());
+        }
+        self.turns -= 1;
+        if self.turns == 0 {
+            commands.push(complete());
+            return turn(commands, []);
+        }
+        self.last_seq += 1;
+        let seq = self.last_seq;
+        if self.open.is_empty() || (self.open.len() < 4 && self.rng.random_bool(0.3)) {
+            let from = self.rng.random_range(0..self.offsets.len());
+            let (stream, after_offset) = self.offsets[from].clone();
+            let subscribe = SubscribeStream {
+                after_offset,
+                max_records: self.rng.random_range(1..=4),
+                ..subscribe_to(STORE, seq, stream)
+            };
+            commands.push(subscribe.into());
+            self.open.insert(seq, stream);
+        }
+        if self.rng.random_bool(0.1) {
+            commands.push(cancel(self.open.pop_first().unwrap().0));
+        }
+        if self.rng.random_bool(0.2) {
+            commands.extend([append(seq, "out"), flush(seq, "out")]);
+        }
+        if self.rng.random_bool(0.2) {
+            let timer = StartTimer {
+                seq,
+                start_to_fire_timeout: Some(prost_types::Duration {
+                    seconds: 0,
+                    nanos: 1_000_000,
+                }),
+            };
+            commands.push(timer.into());
+        }
+        let rng = &mut self.rng;
+        let open = self.open.keys().copied();
+        self.awaited = open.filter(|_| rng.random_bool(0.7)).collect();
+        turn(commands, self.awaited.clone())
+    }
+}
+
+// A replay delivers the same results in the same activations as the first run, for random Workflow
+// code. The code opens and cancels subscriptions to three Streams, awaits some of them, appends,
+// flushes and starts Timers.
+//
+// - While the code runs, clients append Records and send Updates. The code rejects half of the
+//   Updates, and those leave no event.
+// - The Worker evicts the run many times. After each eviction, the replay gives the same
+//   activations as before it.
+// - A replay Worker gives them again at the end. It leaves no watch in the Store, and it reads
+//   several pages in one call.
+#[tokio::test]
+async fn a_replay_repeats_the_reads_of_random_workflow_code() {
+    let ran = (0..8).map(|seed| async move {
+        let streams = ["s", "t", "out"];
+        let name = format!("read_replay_{seed}");
+        let window = Duration::from_millis(20);
+        let (store, run) = start_with_window(&name, &streams, window, TASK_TIMEOUT).await;
+        let clients = async {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut number = 0;
+            loop {
+                number += 1;
+                let stream = ["s", "t"][rng.random_range(0..2)];
+                store.append_from_client(stream, number * 10..number * 10 + rng.random_range(0..6));
+                if rng.random_bool(0.2) {
+                    run.core.request_workflow_eviction(&run.run_id);
+                }
+                let update = ["accept", "reject"][rng.random_range(0..2)];
+                // The last one fails, because the Workflow ends.
+                let _ = run.update(&format!("{update} {number}")).await;
+            }
+        };
+        let lang = async {
+            let mut lives = vec![];
+            loop {
+                let mut code = RandomReader::new(seed);
+                let (activations, reason) =
+                    until_evicted(&run.lang, |activation| code.turn(activation)).await;
+                let history = run.history().await;
+                if count_of(&history, EventType::WorkflowExecutionCompleted) == 1 {
+                    return (lives, activations, history);
+                }
+                match reason {
+                    EvictionReason::LangRequested => lives.push(activations),
+                    // The server refuses the last completion if an Update came in the meantime. Its
+                    // Workflow Task then isn't in History.
+                    EvictionReason::UnhandledCommand => {}
+                    // The server can drop the first Workflow Task if it only rejects an Update, so
+                    // Core evicts the run after it.
+                    EvictionReason::Unspecified => assert_eq!(activations.len(), 1),
+                    other => panic!("seed {seed}: unexpected eviction {other:?}"),
+                }
+            }
+        };
+        let (lives, last, history) = tokio::select! {
+            lives = lang => lives,
+            () = clients => unreachable!(),
+        };
+
+        let last = repeated(&last);
+        for live in &lives {
+            let live = repeated(live);
+            assert_eq!(live[..], last[..live.len()], "seed {seed}");
+        }
+        let (calls, watches) = (store.reads().len(), store.watches());
+        let mut code = RandomReader::new(seed);
+        let (replayed, reason) = replay(&history, &store, |activation| code.turn(activation)).await;
+        assert_eq!(reason, EvictionReason::LangRequested);
+        assert_eq!(repeated(&replayed), last, "seed {seed}");
+        assert_eq!(store.watches(), watches);
+        let pages = pages(&replayed).len();
+        let calls = store.reads().len() - calls;
+        println!(
+            "seed {seed}: {} evictions, {pages} pages, {calls} calls",
+            lives.len()
+        );
+        (lives.len(), pages, calls)
+    });
+    let ran = future::join_all(ran).await;
+    let evictions: usize = ran.iter().map(|(evictions, ..)| evictions).sum();
+    let pages: usize = ran.iter().map(|(_, pages, _)| pages).sum();
+    let calls: usize = ran.iter().map(|(.., calls)| calls).sum();
+    assert!(evictions > 0);
+    assert!(calls < pages, "{calls} calls for {pages} pages");
+}
+
+// If the Stream doesn't have the Records of the first run any more, the replay fails the Workflow
+// Task, and Workflow code doesn't run. It isn't nondeterminism, because that could fail the
+// Workflow, and its code didn't change. Once the Records are back, the run goes on.
+#[rstest::rstest]
+#[case::gone(
+    |records: &mut Vec<StreamRecord>| records.clear(),
+    "received 2 Records in this Workflow Task, and Stream `s` has only 0 of them"
+)]
+#[case::one_gone(
+    |records: &mut Vec<StreamRecord>| drop(records.pop()),
+    "received 2 Records in this Workflow Task, and Stream `s` has only 1 of them"
+)]
+#[case::changed(
+    |records: &mut Vec<StreamRecord>| records[1].body = records[0].body.clone(),
+    "Stream `s` returned other Records than Stream subscription 1 received in the first run"
+)]
+#[tokio::test]
+async fn a_replay_without_the_records_of_the_first_run_fails_its_workflow_task(
+    #[case] change: fn(&mut Vec<StreamRecord>),
+    #[case] message: &str,
+) {
+    let (store, run) = start_with_window("read_lost", &["s"], SHORT_WINDOW, TASK_TIMEOUT).await;
+    store.append_from_client("s", [1, 2]);
+    steps_until_parked(&run, 2, 1, reads_until("s", 3)).await;
+    run.evict().await;
+
+    let records = store.records("s");
+    store.tamper("s", change);
+    run.signal("go").await;
+    let (activations, _) = until_evicted(&run.lang, |_| panic!("Workflow code ran")).await;
+    assert_eq!(activations, []);
+    let (cause, failure) = task_failure(&run.history().await);
+    assert_eq!(cause, WorkflowTaskFailedCause::StreamFailure);
+    assert!(failure.contains(message), "{failure}");
+
+    store.tamper("s", |changed| *changed = records);
+    store.append_from_client("s", [3]);
+    let retry = drive(&run.lang, reads_until("s", 3)).await;
+    assert_eq!(pages(&retry), [vec![1, 2], vec![3]]);
+}
+
+// A short outage of the storage service during a replay doesn't fail the Workflow Task. Core reads
+// again until the Store responds.
+#[tokio::test]
+async fn a_replay_waits_for_the_end_of_a_short_outage() {
+    let (store, run) =
+        start_with_window("read_outage_replay", &["s"], SHORT_WINDOW, TASK_TIMEOUT).await;
+    store.append_from_client("s", [1]);
+    steps_until_parked(&run, 2, 1, reads_until("s", 2)).await;
+    run.evict().await;
+
+    store.fail_reads(
+        "s",
+        ReadError::store_unavailable("The storage service is down"),
+    );
+    let calls = store.reads().len();
+    run.signal("go").await;
+    let outage = async {
+        store
+            .wait_until(|store| store.reads().len() == calls + 2)
+            .await;
+        store.accept_reads("s");
+        store.append_from_client("s", [2]);
+    };
+    let ((), activations) = tokio::join!(outage, drive(&run.lang, reads_until("s", 2)));
+
+    assert_eq!(records(&activations), [1, 2]);
+    assert_eq!(
+        count_of(&run.history().await, EventType::WorkflowTaskFailed),
+        0
+    );
+}
+
+// A replay fails as nondeterministic if Workflow code changed its reads, so that a delivery of the
+// first run has no place.
+//
+// In the first run, Workflow code reads Records 1 and 2 of Stream `s` with subscription 1, one at a
+// time, and completes.
+#[tokio::test]
+async fn a_replay_with_other_reads_is_nondeterministic() {
+    let (store, run) = start("read_nondeterminism", &["s", "t"]).await;
+    store.append_from_client("s", [1, 2]);
+    store.append_from_client("t", [1, 2]);
+    let one = |subscribe| SubscribeStream {
+        max_records: 1,
+        ..subscribe
+    };
+    let init = Command::from(one(subscribe_to(STORE, 1, "s")));
+    let code = |turns: [Turn; 3]| {
+        let mut turns = turns.into_iter();
+        // The changed code can get another activation than the first run.
+        move |_: &WorkflowActivation| turns.next().unwrap_or_default()
+    };
+    let first = [
+        turn([init.clone()], [1]),
+        turn([], [1]),
+        turn([complete()], []),
+    ];
+    drive(&run.lang, code(first.clone())).await;
+    let history = run.history().await;
+    let (_, reason) = replay(&history, &store, code(first.clone())).await;
+    assert_eq!(reason, EvictionReason::LangRequested);
+
+    let opens = |subscribe: SubscribeStream| turn([one(subscribe).into()], [1]);
+    let after_1 = SubscribeStream {
+        after_offset: store.offset("s", 0),
+        ..subscribe_to(STORE, 1, "s")
+    };
+    let [_, second, last] = first.clone();
+    let changes = [
+        (
+            "another Stream",
+            [
+                opens(subscribe_to(STORE, 1, "t")),
+                second.clone(),
+                last.clone(),
+            ],
+        ),
+        (
+            "another offset",
+            [opens(after_1), second.clone(), last.clone()],
+        ),
+        (
+            "no subscription",
+            [turn([], []), second.clone(), last.clone()],
+        ),
+        (
+            "not awaited",
+            [first[0].clone(), turn([], []), last.clone()],
+        ),
+        (
+            "cancelled",
+            [first[0].clone(), turn([cancel(1)], []), last.clone()],
+        ),
+        ("completes earlier", [first[0].clone(), last.clone(), last]),
+    ];
+    for (change, turns) in changes {
+        println!("Replaying with {change}");
+        let (_, reason) = replay(&history, &store, code(turns)).await;
+        assert_eq!(reason, EvictionReason::Nondeterminism, "{change}");
+    }
+}
+
+// A query doesn't change what a run reads, whether the run is in the cache or replays for it.
+//
+// The run is parked. It answers a query, reads the next Record, leaves the cache, and answers
+// another query after a replay. Then it reads one more Record.
+#[tokio::test]
+async fn a_query_does_not_disturb_the_reads_of_a_run() {
+    let (store, run) = start_with_window("read_query", &["s"], SHORT_WINDOW, TASK_TIMEOUT).await;
+    store.append_from_client("s", [1]);
+    let mut code = answers_queries(reads_until("s", 3));
+    steps_until_parked(&run, 2, 1, &mut code).await;
+    let ((), queried) = tokio::join!(run.query(), step(&run.lang, &mut code));
+    assert_eq!(summary(&queried), ["query"]);
+
+    store.append_from_client("s", [2]);
+    run.signal("go").await;
+    let live = steps_until_parked(&run, 2, 2, &mut code).await;
+    assert_eq!(summaries(&live), [["signal go"], ["read 1"]]);
+    run.evict().await;
+
+    let mut code = answers_queries(reads_until("s", 3));
+    let calls = store.reads().len();
+    let replayed = async {
+        let mut activations = vec![];
+        for _ in 0..5 {
+            activations.push(step(&run.lang, &mut code).await);
+        }
+        activations
+    };
+    let ((), replayed) = tokio::join!(run.query(), replayed);
+    let expected = [["init"], ["read 1"], ["signal go"], ["read 1"], ["query"]];
+    assert_eq!(summaries(&replayed), expected);
+    // The replay reads both Records in one call, and nothing else.
+    assert_eq!(store.reads().len(), calls + 1);
+
+    store.append_from_client("s", [3]);
+    run.signal("go").await;
+    let last = drive(&run.lang, code).await;
+    assert_eq!(summaries(&last), [["signal go"], ["read 1"]]);
+    assert_eq!(records(&last), [3]);
+}
+
+// If another Worker completed a Workflow Task of a cached run with a subscription, the cached run
+// can't go on with its old cursor. Core evicts it and replays it for the same Workflow Task, and no
+// Workflow Task fails.
+#[tokio::test]
+async fn a_cached_run_that_missed_a_read_replays_for_the_same_workflow_task() {
+    let store = MemoryStore::with_streams(&["s"]).await;
+    store.append_from_client("s", [1]);
+    let settings = StreamSettings::builder().read_window(SHORT_WINDOW).build();
+    let runtimes = runtimes([(STORE, store.clone())]).with_settings(settings);
+    let mut starter = starter("read_missed_task", runtimes.clone());
+    starter.set_core_task_types(WorkerTaskTypes::workflow_only());
+    let mut other_starter = starter.clone_no_worker();
+    let other_runtimes = runtimes.clone();
+    other_starter.set_core_cfg_mutator(move |config| {
+        config.stream_runtimes = other_runtimes.clone();
+        config.max_cached_workflows = 0;
+    });
+    starter.set_core_cfg_mutator(move |config| {
+        config.stream_runtimes = runtimes.clone();
+        config.sticky_queue_schedule_to_start_timeout = Duration::from_secs(1);
+    });
+    // The first Worker can take Workflow Task 1 only, until the test grants more tickets.
+    let slots = Arc::new(TicketedWftSlots {
+        nonsticky: Semaphore::new(1),
+        sticky: Semaphore::new(0),
+    });
+    let mut tuner = TunerBuilder::default();
+    tuner.workflow_slot_supplier(slots.clone());
+    starter.set_core_tuner(Arc::new(tuner.build()));
+    let run = ReadRun::new(TestRun::start(starter).await);
+    let mut cached = reads_until("s", 3);
+    steps_until_parked(&run, 2, 1, &mut cached).await;
+
+    store.append_from_client("s", [2]);
+    run.signal("other").await;
+    let other = Lang::new(other_starter.get_core_worker().await);
+    // With no cache, the run leaves this Worker after each Workflow Task.
+    let (taken, _) = until_evicted(&other, reads_until("s", 3)).await;
+    assert_eq!(pages(&taken), [[1], [2]]);
+    other.worker.initiate_shutdown();
+    assert_matches!(other.poll().await, Err(PollError::ShutDown));
+    other.worker.shutdown().await;
+
+    store.append_from_client("s", [3]);
+    slots.grant_all();
+    run.signal("go").await;
+    let evicted = step(&run.lang, |_| Turn::default()).await;
+    assert!(is_eviction(&evicted), "{evicted}");
+    let retry = drive(&run.lang, reads_until("s", 3)).await;
+    assert_eq!(pages(&retry), [[1], [2], [3]]);
+    assert_eq!(
+        count_of(&run.history().await, EventType::WorkflowTaskFailed),
+        0
+    );
 }

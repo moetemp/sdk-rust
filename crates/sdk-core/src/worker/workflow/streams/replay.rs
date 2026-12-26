@@ -1,0 +1,137 @@
+//! Reads the Records of a read marker again, for a replay.
+//!
+//! History has no Record data, so a replay needs the Store. Workflow code must not notice a problem
+//! there, because the first run had none. So a failure of these reads fails the Workflow Task, and a
+//! later attempt can succeed.
+
+use super::RecordHash;
+use futures_util::FutureExt;
+use std::{panic::AssertUnwindSafe, time::Duration};
+use temporalio_common::protos::coresdk::external_data::{StreamReadEntry, stream_read_delivery};
+use temporalio_streams::{
+    AnyReason, ReadError, ReadReason, StreamRuntime,
+    proto::{ReadRecordsRequest, StreamRecord},
+};
+use tokio::time::Instant;
+
+/// How long a replay repeats a call that the storage service doesn't answer. Each successful call
+/// starts this time again.
+const MAX_OUTAGE: Duration = Duration::from_secs(8);
+/// The pause before the replay repeats a call. It doubles after each one.
+const FIRST_RETRY_PAUSE: Duration = Duration::from_millis(100);
+const MAX_RETRY_PAUSE: Duration = Duration::from_secs(1);
+/// Maximum number of Records that a replay asks for in one call. It's more than in a live read,
+/// because one page can have the Records of many deliveries.
+const MAX_PAGE_RECORDS: i32 = 1000;
+/// Maximum size of the Records that a replay asks for in one call.
+const MAX_PAGE_BYTES: i64 = 4 * 1024 * 1024;
+
+/// The last page of a Stream that the replay of a run read.
+#[derive(Default)]
+pub(super) struct ReplayPage {
+    /// The offset of the Record before the page.
+    after_offset: Vec<u8>,
+    records: Vec<StreamRecord>,
+}
+
+impl ReplayPage {
+    /// Returns the Records of all deliveries in `entry`. Fails if the Stream doesn't have the Records
+    /// of the first run any more.
+    pub(super) async fn read_again(
+        &mut self,
+        runtime: &StreamRuntime,
+        entry: &StreamReadEntry,
+    ) -> Result<Vec<StreamRecord>, String> {
+        let deliveries = entry.deliveries.iter();
+        let count = deliveries.map(|delivery| match delivery.result {
+            Some(stream_read_delivery::Result::Records(count)) => count as usize,
+            _ => 0,
+        });
+        let count: usize = count.sum();
+        let mut records: Vec<StreamRecord> = vec![];
+        let mut hash = RecordHash::default();
+        while records.len() < count {
+            let cursor = records
+                .last()
+                .map_or(&entry.after_offset, |last| &last.offset);
+            let next = self.after(cursor);
+            if next.is_empty() {
+                let page = read_page(runtime, &entry.stream_id, cursor).await;
+                let page = page.map_err(|error| {
+                    format!(
+                        "The replay can't read Stream `{}` again: {error}",
+                        entry.stream_id
+                    )
+                })?;
+                if page.is_empty() {
+                    return Err(format!(
+                        "History says that Stream subscription {} received {count} Records in this \
+                         Workflow Task, and Stream `{}` has only {} of them",
+                        entry.seq,
+                        entry.stream_id,
+                        records.len()
+                    ));
+                }
+                *self = Self {
+                    after_offset: cursor.clone(),
+                    records: page,
+                };
+                continue;
+            }
+            let next = &next[..next.len().min(count - records.len())];
+            next.iter().for_each(|record| hash.add(record));
+            records.extend_from_slice(next);
+        }
+        if hash.finish() != entry.hash {
+            return Err(format!(
+                "Stream `{}` returned other Records than Stream subscription {} received in the \
+                 first run",
+                entry.stream_id, entry.seq
+            ));
+        }
+        Ok(records)
+    }
+
+    /// Returns the Records of the page after `offset`, or none if the page doesn't have them.
+    fn after(&self, offset: &[u8]) -> &[StreamRecord] {
+        if self.after_offset == offset {
+            return &self.records;
+        }
+        let found = self
+            .records
+            .iter()
+            .position(|record| record.offset == offset);
+        found.map_or(&[], |index| &self.records[index + 1..])
+    }
+}
+
+async fn read_page(
+    runtime: &StreamRuntime,
+    stream_id: &str,
+    after_offset: &[u8],
+) -> Result<Vec<StreamRecord>, ReadError> {
+    let request = ReadRecordsRequest {
+        stream_id: stream_id.to_string(),
+        after_offset: after_offset.to_vec(),
+        max_records: MAX_PAGE_RECORDS,
+        max_bytes: MAX_PAGE_BYTES,
+        ..Default::default()
+    };
+    let deadline = Instant::now() + MAX_OUTAGE;
+    let mut pause = FIRST_RETRY_PAUSE;
+    loop {
+        let read = AssertUnwindSafe(runtime.read_records(&request)).catch_unwind();
+        let error = match tokio::time::timeout_at(deadline, read).await {
+            Ok(Ok(Ok(page))) => return Ok(page.records),
+            Ok(Ok(Err(error))) => error,
+            Ok(Err(_)) => ReadError::store_corrupt("The Store panicked in this read"),
+            Err(_) => ReadError::store_unavailable("The Store didn't respond to a read"),
+        };
+        let retries = error.reason == ReadReason::Other(AnyReason::StoreUnavailable);
+        if !retries || Instant::now() + pause >= deadline {
+            return Err(error);
+        }
+        tokio::time::sleep(pause).await;
+        pause = (pause * 2).min(MAX_RETRY_PAUSE);
+    }
+}

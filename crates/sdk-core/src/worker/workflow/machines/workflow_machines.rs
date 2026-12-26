@@ -38,16 +38,16 @@ use crate::{
                 modify_workflow_properties_state_machine::modify_workflow_properties,
                 nexus_operation_state_machine::NexusOperationMachine,
                 stream_flush_state_machine::{KnownFlush, new_stream_flush},
-                stream_marker_state_machine::stream_marker,
+                stream_marker_state_machine::{stream_marker, stream_read_marker},
                 update_state_machine::{REJECTION_TYPE_URL, UpdateMachine},
                 upsert_search_attributes_state_machine::upsert_search_attrs_internal,
             },
             nondeterminism,
             streams::{
-                StreamEffect, StreamKey, StreamResolution, WorkflowStreamState, WorkflowTask,
-                key as stream_key,
+                PeekedMarker, StreamEffect, StreamKey, StreamResolution, WorkflowStreamState,
+                WorkflowTask, key as stream_key,
                 manager::{Outcome, StreamCall},
-                peeked_marker,
+                peeked_marker, peeked_read_marker,
             },
         },
     },
@@ -70,7 +70,7 @@ use temporalio_common::{
         VERSION_SEARCH_ATTR_KEY,
         coresdk::{
             common::{LocalActivityOrigin, NamespacedWorkflowExecution, VersioningIntent},
-            external_data::{StreamFailure, StreamFlushMarkerData},
+            external_data::{StreamFailure, StreamFlushMarkerData, StreamReadMarkerData},
             workflow_activation::{
                 self, NotifyHasPatch, UpdateRandomSeed, WorkflowActivation, workflow_activation_job,
             },
@@ -502,6 +502,10 @@ impl WorkflowMachines {
                     },
                 ..
             }) => self.stream_read_returned(seq, call, response)?,
+            LocalResolution::Stream(StreamResolution {
+                outcome: Outcome::ReadAgain { seq, records },
+                ..
+            }) => self.stream_records_read_again(seq, records)?,
             LocalResolution::Stream(resolution) => {
                 if let Some((stream, failure)) = self.streams.resolved(resolution) {
                     self.resolve_stream_flushes(Some(&stream), failure)?;
@@ -666,7 +670,7 @@ impl WorkflowMachines {
     pub(crate) fn preview_wft_response(&mut self) -> WFTResponsePreview<'_> {
         WFTResponsePreview {
             replaying: self.replaying,
-            activation_needed: self.activation_needed(),
+            activation_needed: self.activation_needed() || self.streams.waits_for_recorded_reads(),
             have_seen_terminal_event: self.have_seen_terminal_event,
             have_pending_la_resolutions: self.has_pending_la_resolutions(),
             needs_replacement_task: !self.stream_flushes.is_empty()
@@ -769,6 +773,9 @@ impl WorkflowMachines {
     }
 
     pub(crate) fn activation_needed(&self) -> bool {
+        if self.streams.waits_for_recorded_reads() {
+            return false;
+        }
         self.drive_me.peek_pending_jobs().iter().any(|job| {
             // Avoid sending activations containing only patch notifications: they exist only on
             // replay and would poll workflow routines when live execution did not. Keep them
@@ -904,8 +911,10 @@ impl WorkflowMachines {
     /// Returns true if machines are ready to apply the next WFT sequence, false if events will need
     /// to be fetched in order to create a complete update with the entire next WFT sequence.
     pub(crate) fn ready_to_apply_next_wft(&self) -> bool {
-        self.last_history_from_server
-            .can_take_next_wft_sequence(self.current_started_event_id)
+        !self.streams.waits_for_recorded_reads()
+            && self
+                .last_history_from_server
+                .can_take_next_wft_sequence(self.current_started_event_id)
     }
 
     /// Apply the next (unapplied) entire workflow task from history to these machines. Will replay
@@ -1007,15 +1016,17 @@ impl WorkflowMachines {
             self.next_started_event_id = last_event.event_id;
         }
 
-        // Replay creates the machines of the markers with `seq` 0 that lookahead found in this
+        // Replay creates the machines of the completion markers that lookahead found in this
         // batch, so each marker event meets a command.
         if let Some(last) = events.last() {
+            self.streams.recorded_reads_are_delivered()?;
             let markers = self
                 .streams
                 .take_peeked_markers(self.last_processed_event, last.event_id);
-            let markers = markers
-                .into_iter()
-                .map(|(data, replayed)| stream_marker(data, replayed));
+            let markers = markers.into_iter().map(|(marker, replayed)| match marker {
+                PeekedMarker::Appends(data) => stream_marker(data, replayed),
+                PeekedMarker::Reads(data) => stream_read_marker(&data),
+            });
             self.add_completion_markers(markers)?;
         }
 
@@ -1123,6 +1134,7 @@ impl WorkflowMachines {
             LocalActivityMarker(Box<CompleteLocalActivityData>),
             ProtocolMessage(IncomingProtocolMessage),
             StreamMarker(i64, StreamFlushMarkerData),
+            StreamReadMarker(i64, StreamReadMarkerData),
         }
         let mut delayed_actions = vec![];
         let flush_results = self.queued_flush_results();
@@ -1162,6 +1174,8 @@ impl WorkflowMachines {
             } else if let Some(data) = peeked_marker(e) {
                 let data = data?;
                 delayed_actions.push(DelayedAction::StreamMarker(e.event_id, data));
+            } else if let Some(data) = peeked_read_marker(e) {
+                delayed_actions.push(DelayedAction::StreamReadMarker(e.event_id, data?));
             } else if let Some(
                 history_event::Attributes::WorkflowExecutionUpdateAcceptedEventAttributes(ref atts),
             ) = e.attributes
@@ -1214,6 +1228,9 @@ impl WorkflowMachines {
                     }
                     self.streams.peeked(event_id, data);
                 }
+                DelayedAction::StreamReadMarker(event_id, data) => {
+                    self.streams.peeked_reads(event_id, data)?;
+                }
             }
         }
         self.apply_peeked_stream_flushes()?;
@@ -1243,6 +1260,7 @@ impl WorkflowMachines {
             self.streams.appends_are_counted()?;
         }
         self.release_held_local_activity_resolutions_if_idle()?;
+        self.replay_stream_reads()?;
 
         let pending_jobs = self.drive_me.peek_pending_jobs();
         if !self.replaying && !pending_jobs.is_empty() {
@@ -2240,6 +2258,10 @@ impl WorkflowMachines {
     /// If replay has no other jobs, no activation can advance that index; release the next
     /// recorded resolutions so the task can make progress.
     fn release_held_local_activity_resolutions_if_idle(&mut self) -> Result<()> {
+        // The jobs of the Workflow Task wait for the Records of its read marker.
+        if self.streams.waits_for_recorded_reads() {
+            return Ok(());
+        }
         if !self.activation_needed() {
             if self.last_history_from_server.chunking_disabled {
                 // Advance to the next marker's activation index without sending an empty activation.

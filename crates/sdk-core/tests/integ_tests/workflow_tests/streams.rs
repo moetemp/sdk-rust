@@ -479,7 +479,7 @@ pub(super) fn summaries(activations: &[WorkflowActivation]) -> Vec<Vec<String>> 
     activations.iter().map(summary).collect()
 }
 
-fn flush_results<'a>(
+pub(super) fn flush_results<'a>(
     activations: impl IntoIterator<Item = &'a WorkflowActivation>,
 ) -> Vec<ResolveStreamFlush> {
     let jobs = activations
@@ -589,6 +589,14 @@ fn core_flush_marker(
     }
 }
 
+/// Returns a Worker with `runtimes` that replays `history`.
+pub(super) fn replay_worker(history: &History, runtimes: StreamRuntimes) -> Worker {
+    let history = HistoryForReplay::new(history.clone(), "fake".to_owned());
+    let mut config = integ_worker_config("stream_replay");
+    config.stream_runtimes = runtimes;
+    init_replay_worker(ReplayWorkerInput::new(config, stream::iter([history]))).unwrap()
+}
+
 /// Replays `history` on a Worker with `runtimes`, and completes each activation with the commands
 /// of `workflow`. Returns the activations before the eviction, and its reason.
 async fn replay(
@@ -596,11 +604,7 @@ async fn replay(
     runtimes: StreamRuntimes,
     mut workflow: impl FnMut(&WorkflowActivation) -> Vec<Command>,
 ) -> (Vec<WorkflowActivation>, EvictionReason) {
-    let history = HistoryForReplay::new(history.clone(), "fake".to_owned());
-    let mut config = integ_worker_config("stream_replay");
-    config.stream_runtimes = runtimes;
-    let input = ReplayWorkerInput::new(config, stream::iter([history]));
-    let worker = init_replay_worker(input).unwrap();
+    let worker = replay_worker(history, runtimes);
     let mut activations = vec![];
     loop {
         let activation = step(&worker, |activation| match eviction_reason(activation) {

@@ -14,6 +14,7 @@ use crate::worker::workflow::{
             StreamSubscriptionMachineEvents as Event, new_stream_subscription,
         },
     },
+    nondeterminism,
     streams::{TaskEnd, recorded},
 };
 use std::{
@@ -21,13 +22,13 @@ use std::{
     time::{Instant, SystemTime},
 };
 use temporalio_common::protos::{
-    coresdk::{
-        external_data::StreamReadMarkerData, workflow_activation::workflow_activation_job,
-        workflow_commands::SubscribeStream,
-    },
+    coresdk::{external_data::StreamReadMarkerData, workflow_commands::SubscribeStream},
     temporal::api::{command::v1::Command as ProtoCommand, enums::v1::CommandType},
 };
-use temporalio_streams::{AnyReason, ReadError, ReadReason, proto::ReadRecordsResponse};
+use temporalio_streams::{
+    AnyReason, ReadError, ReadReason,
+    proto::{ReadRecordsResponse, StreamRecord},
+};
 
 /// Maximum size of the pages that the read calls of a run ask for together.
 const MAX_RUN_READ_BYTES: i64 = 16 * 1024 * 1024;
@@ -36,7 +37,7 @@ impl WorkflowMachines {
     pub(super) fn subscribe_stream(&mut self, command: SubscribeStream) -> Result<()> {
         if let Some(subscription) = self.streams.checked_subscription(command)? {
             let seq = subscription.seq;
-            let machine = new_stream_subscription(subscription);
+            let machine = new_stream_subscription(subscription, !self.can_read_streams());
             let mkey = self.all_machines.insert(machine.into());
             self.stream_subscriptions.insert(seq, mkey);
         }
@@ -58,6 +59,10 @@ impl WorkflowMachines {
             self.subscription_event(mkey, Event::Cancel)?;
         }
         Ok(())
+    }
+
+    pub(crate) fn has_stream_subscriptions(&self) -> bool {
+        !self.stream_subscriptions.is_empty()
     }
 
     /// Sets the subscriptions that Workflow code awaits. The read window starts if Workflow code
@@ -84,8 +89,44 @@ impl WorkflowMachines {
         Ok(())
     }
 
+    /// Handles the Records of a read marker for subscription `seq`. Once the last ones are here,
+    /// the replay goes on.
+    pub(super) fn stream_records_read_again(
+        &mut self,
+        seq: u32,
+        records: Result<Vec<StreamRecord>, String>,
+    ) -> Result<()> {
+        self.streams.records_read_again(seq, records)?;
+        self.release_held_local_activity_resolutions_if_idle()?;
+        self.replay_stream_reads()
+    }
+
+    /// Delivers what History has for the subscriptions in the next activation. Call it after
+    /// [`Self::await_stream_subscriptions`], because Core delivers only to an awaited subscription.
+    pub(crate) fn replay_stream_reads(&mut self) -> Result<()> {
+        if self.streams.waits_for_recorded_reads() {
+            return Ok(());
+        }
+        let activation = self.activation_order.current_index();
+        for (seq, delivery) in self.streams.take_due_reads(activation) {
+            let open = self.stream_subscriptions.get(&seq).copied();
+            let open = open.filter(|mkey| !self.subscription(*mkey).has_ended());
+            let Some(mkey) = open else {
+                return Err(nondeterminism!(
+                    "Stream subscription {seq} has ended, and History has a delivery to it"
+                ));
+            };
+            self.subscription_event(mkey, Event::Replay(delivery))?;
+        }
+        Ok(())
+    }
+
     /// Starts a new live Workflow Task for the subscriptions.
     pub(super) fn stream_reads_go_live(&mut self) -> Result<()> {
+        if !self.can_read_streams() {
+            return Ok(());
+        }
+        self.streams.end_read_replay();
         let timeout = self.get_started_info();
         let timeout = timeout.and_then(|info| info.workflow_task_timeout);
         if !self.streams.reads.task_went_live(Instant::now(), timeout) {
@@ -143,6 +184,10 @@ impl WorkflowMachines {
     ///
     /// It queues the page of each awaited subscription for the next activation. If there's none, it
     /// makes the last reads once the Workflow Task has to end. Otherwise it starts the next reads.
+    ///
+    /// A page can't share an activation with an Update. If Workflow code rejects the Update, a
+    /// replay has no such activation. That holds because the Updates of a Workflow Task are in its
+    /// first activation, and Core delivers a page only after that one.
     pub(crate) fn drive_stream_reads(&mut self) -> Result<()> {
         if !self.can_read_streams() {
             return Ok(());
@@ -275,14 +320,7 @@ impl WorkflowMachines {
     /// Returns true if Core delivers pages in the live Workflow Task, which ends because of `end`.
     fn delivers_stream_pages(&self, end: Option<TaskEnd>) -> bool {
         let reads = &self.streams.reads;
-        // Workflow code can reject an Update. History then doesn't have the Update, and a replay
-        // has the page alone in its activation.
-        let has_update = self
-            .drive_me
-            .peek_pending_jobs()
-            .iter()
-            .any(|job| matches!(job.variant, workflow_activation_job::Variant::DoUpdate(_)));
-        if reads.run.query_waits || reads.run.shuts_down || has_update {
+        if reads.run.query_waits || reads.run.shuts_down {
             return false;
         }
         match end {

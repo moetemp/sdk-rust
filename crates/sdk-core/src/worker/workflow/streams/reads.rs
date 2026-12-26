@@ -4,11 +4,22 @@
 //! Each subscription has a state machine, `StreamSubscriptionMachine`. This module has the values
 //! that all subscriptions of the run share.
 
-use super::{Work, WorkflowStreamState, checked};
-use crate::worker::workflow::{WFMachinesError, WFT_HEARTBEAT_TIMEOUT_FRACTION};
-use std::time::{Duration, Instant};
-use temporalio_common::protos::coresdk::workflow_commands::SubscribeStream;
-use temporalio_streams::{AnyReason, ids::validate_offset, proto::sdk::StreamRef};
+use super::{PeekedMarker, Work, WorkflowStreamState, checked, manager::StreamCall};
+use crate::worker::workflow::{WFMachinesError, WFT_HEARTBEAT_TIMEOUT_FRACTION, nondeterminism};
+use std::{
+    collections::BTreeMap,
+    mem,
+    time::{Duration, Instant, SystemTime},
+};
+use temporalio_common::protos::coresdk::{
+    external_data::{StreamReadEntry, StreamReadMarkerData, stream_read_delivery},
+    workflow_commands::SubscribeStream,
+};
+use temporalio_streams::{
+    AnyReason,
+    ids::validate_offset,
+    proto::{StreamRecord, sdk::StreamRef},
+};
 
 /// Maximum number of Records in one page.
 const MAX_PAGE_RECORDS: u32 = 256;
@@ -77,6 +88,31 @@ pub(in crate::worker::workflow) struct Reads {
     pub(in crate::worker::workflow) made_last_reads: bool,
     /// Why Core can't read a Stream, if a deploy has to fix it. Core fails the Workflow Task with it.
     pub(in crate::worker::workflow) setup_failure: Option<String>,
+    /// Maps the `seq` of each subscription in the read marker of the replayed Workflow Task to its
+    /// deliveries.
+    recorded: BTreeMap<u32, RecordedReads>,
+    /// The run's task has pages in memory from the replay.
+    has_replay_pages: bool,
+}
+
+/// What a read marker says about one subscription, without the deliveries that the replay made.
+struct RecordedReads {
+    entry: StreamReadEntry,
+    /// The Records of the deliveries, or `None` until the Store returned them.
+    records: Option<Vec<StreamRecord>>,
+}
+
+/// A delivery that a replay repeats.
+#[derive(Debug)]
+pub(in crate::worker::workflow) struct RecordedDelivery {
+    pub(in crate::worker::workflow) stream_id: String,
+    pub(in crate::worker::workflow) store: String,
+    /// The cursor of the subscription before the delivery.
+    pub(in crate::worker::workflow) after_offset: Vec<u8>,
+    pub(in crate::worker::workflow) time: Option<SystemTime>,
+    pub(in crate::worker::workflow) result: stream_read_delivery::Result,
+    /// The Records of the page, if the result is one.
+    pub(in crate::worker::workflow) records: Vec<StreamRecord>,
 }
 
 impl Reads {
@@ -150,6 +186,129 @@ impl Reads {
 }
 
 impl WorkflowStreamState {
+    /// Keeps the read marker that lookahead found in the completion of the replayed Workflow Task,
+    /// and asks the Store for its Records.
+    pub(in crate::worker::workflow) fn peeked_reads(
+        &mut self,
+        event_id: i64,
+        data: StreamReadMarkerData,
+    ) -> Result<(), WFMachinesError> {
+        if self.work != Work::Abandoned {
+            for entry in &data.subscriptions {
+                let has_records = !entry.hash.is_empty();
+                if has_records {
+                    self.runtimes.check_store(&StreamRef {
+                        id: entry.stream_id.clone(),
+                        store: entry.store.clone(),
+                    })?;
+                    self.read_calls.push(StreamCall::ReadAgain(entry.clone()));
+                    self.reads.has_replay_pages = true;
+                }
+                let recorded = RecordedReads {
+                    entry: entry.clone(),
+                    records: (!has_records).then(Vec::new),
+                };
+                self.reads.recorded.insert(entry.seq, recorded);
+            }
+        }
+        self.peeked_markers
+            .insert(event_id, PeekedMarker::Reads(data));
+        Ok(())
+    }
+
+    /// Returns true while the replay waits for the Records of a read marker. Workflow code runs
+    /// only once Core has them all, so a missing Record isn't reported as nondeterminism.
+    pub(in crate::worker::workflow) fn waits_for_recorded_reads(&self) -> bool {
+        let mut recorded = self.reads.recorded.values();
+        recorded.any(|recorded| recorded.records.is_none())
+    }
+
+    /// Takes the Records of subscription `seq` for the replay.
+    pub(in crate::worker::workflow) fn records_read_again(
+        &mut self,
+        seq: u32,
+        records: Result<Vec<StreamRecord>, String>,
+    ) -> Result<(), WFMachinesError> {
+        let records = records.map_err(WFMachinesError::Stream)?;
+        if let Some(recorded) = self.reads.recorded.get_mut(&seq) {
+            recorded.records = Some(records);
+        }
+        Ok(())
+    }
+
+    /// Takes the recorded deliveries that are due at or before the activation with index
+    /// `activation`, in the order of the `seq` of their subscriptions. It leaves the deliveries to
+    /// a subscription that Workflow code hasn't opened yet.
+    pub(in crate::worker::workflow) fn take_due_reads(
+        &mut self,
+        activation: u64,
+    ) -> Vec<(u32, RecordedDelivery)> {
+        let mut due = vec![];
+        for (seq, recorded) in self.reads.recorded.range_mut(..=self.reads.last_seq) {
+            let RecordedReads { entry, records } = recorded;
+            let Some(records) = records else {
+                continue;
+            };
+            let deliveries = &mut entry.deliveries;
+            for delivery in deliveries.extract_if(.., |next| next.activation_index <= activation) {
+                let Some(result) = delivery.result else {
+                    continue;
+                };
+                let count = match result {
+                    stream_read_delivery::Result::Records(count) => count as usize,
+                    _ => 0,
+                };
+                let records: Vec<_> = records.drain(..count).collect();
+                let last = records.last().map(|record| record.offset.clone());
+                let after_offset = entry.after_offset.clone();
+                entry.after_offset = last.unwrap_or_else(|| after_offset.clone());
+                let time = delivery.time;
+                let delivery = RecordedDelivery {
+                    stream_id: entry.stream_id.clone(),
+                    store: entry.store.clone(),
+                    after_offset,
+                    time: time.and_then(|time| time.try_into().ok()),
+                    result,
+                    records,
+                };
+                due.push((*seq, delivery));
+            }
+        }
+        let recorded = &mut self.reads.recorded;
+        recorded.retain(|_, recorded| !recorded.entry.deliveries.is_empty());
+        due
+    }
+
+    /// Returns the index of the first activation with a recorded delivery to a subscription that
+    /// Workflow code opened.
+    pub(super) fn next_recorded_read(&self) -> Option<u64> {
+        let opened = self.reads.recorded.range(..=self.reads.last_seq);
+        let deliveries = opened.flat_map(|(_, recorded)| &recorded.entry.deliveries);
+        deliveries.map(|delivery| delivery.activation_index).min()
+    }
+
+    /// Fails as nondeterministic if the replayed Workflow Task had a delivery for a subscription
+    /// that Workflow code didn't open. Call it before the run applies the next Workflow Task.
+    pub(in crate::worker::workflow) fn recorded_reads_are_delivered(
+        &self,
+    ) -> Result<(), WFMachinesError> {
+        if let Some((seq, recorded)) = self.reads.recorded.first_key_value() {
+            return Err(nondeterminism!(
+                "History has a delivery of Stream `{}` to subscription {seq}, which Workflow code \
+                 didn't open",
+                recorded.entry.stream_id
+            ));
+        }
+        Ok(())
+    }
+
+    /// Drops the pages of the replay once it's over.
+    pub(in crate::worker::workflow) fn end_read_replay(&mut self) {
+        if mem::take(&mut self.reads.has_replay_pages) {
+            self.read_calls.push(StreamCall::EndReplay);
+        }
+    }
+
     /// Returns the length of the read window of `store`.
     pub(in crate::worker::workflow) fn read_window(&self, store: &str) -> Duration {
         self.runtimes.settings(store).read_window

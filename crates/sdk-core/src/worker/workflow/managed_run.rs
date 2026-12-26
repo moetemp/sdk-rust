@@ -204,8 +204,33 @@ impl ManagedRun {
 
     /// Called whenever a new workflow task is obtained for this run
     pub(super) fn incoming_wft(&mut self, pwft: PermittedWFT) -> RunUpdateAct {
+        if self.missed_a_task_with_reads(&pwft.work.update) {
+            // The subscriptions are at another place than in History. A replay for the same task
+            // corrects them, so the task doesn't have to fail.
+            self.task_buffer.buffer(pwft);
+            let evicted = self.request_eviction(RequestEvictMsg {
+                run_id: self.run_id().to_string(),
+                message: "Another Worker completed a Workflow Task of this run, and the run has \
+                          open Stream subscriptions"
+                    .to_string(),
+                reason: EvictionReason::Unspecified,
+                auto_reply_fail: None,
+            });
+            return evicted.into_run_update_resp();
+        }
         let res = self._incoming_wft(pwft);
         self.update_to_acts(res.map(Into::into))
+    }
+
+    /// Returns true if the run has Stream subscriptions and isn't at the last completed Workflow
+    /// Task of `update`.
+    fn missed_a_task_with_reads(&self, update: &HistoryUpdate) -> bool {
+        let handled = self.wfm.machines.get_last_wft_started_id();
+        // `_incoming_wft` fails a query that's older than the run.
+        let expired_query = update.wft_started_id == 0 && update.previous_wft_started_id < handled;
+        self.wfm.machines.has_stream_subscriptions()
+            && update.previous_wft_started_id != handled
+            && !expired_query
     }
 
     fn _incoming_wft(
@@ -292,7 +317,7 @@ impl ManagedRun {
                 .new_work_from_server(work.update, work.messages, was_legacy_query)?
         } else {
             let r = self.wfm.get_next_activation()?;
-            if r.jobs.is_empty() {
+            if r.jobs.is_empty() && !self.wfm.machines.streams().waits_for_recorded_reads() {
                 return Err(RunUpdateErr {
                     source: crate::worker::workflow::fatal!(
                         "Machines created for {} with no jobs",
@@ -308,6 +333,10 @@ impl ManagedRun {
         self.wfm.machines.start_stream_reads()?;
         self.dispatch_store_requests();
 
+        if self.wfm.machines.streams().waits_for_recorded_reads() {
+            // The activation comes once the Store returned the Records of the read marker.
+            return Ok(None);
+        }
         if activation.jobs.is_empty() {
             if self.wfm.machines.outstanding_local_work() > 0 && self.wfm.ready_to_apply_next_wft()
             {
@@ -401,6 +430,11 @@ impl ManagedRun {
 
         if self.wft.is_none() {
             // It doesn't make sense to do workflow work unless we have a WFT
+            return Ok(None);
+        }
+
+        if self.wfm.machines.streams().waits_for_recorded_reads() {
+            // The replay goes on once the Store returned the Records.
             return Ok(None);
         }
 
@@ -923,6 +957,7 @@ impl ManagedRun {
             if let Some(seqs) = completion.awaited_subscriptions {
                 self.wfm.machines.await_stream_subscriptions(seqs)?;
             }
+            self.wfm.machines.replay_stream_reads()?;
             if let Some(update) = update_from_new_page {
                 self.wfm.feed_history_from_new_page(update);
             }
@@ -1113,7 +1148,9 @@ impl ManagedRun {
     }
 
     fn eviction_waits_for_reads(&self) -> bool {
-        self.wft.is_some() && self.wfm.machines.stream_reads_delay_eviction()
+        self.wft.is_some()
+            && (self.wfm.machines.streams().waits_for_recorded_reads()
+                || self.wfm.machines.stream_reads_delay_eviction())
     }
 
     pub(super) fn heartbeat_timeout(&mut self) -> RunUpdateAct {

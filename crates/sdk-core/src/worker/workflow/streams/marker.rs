@@ -232,6 +232,12 @@ fn decode_reads(
 ) -> Result<StreamReadMarkerData, WFMachinesError> {
     let data: StreamReadMarkerData = data_of(marker)?;
     for entry in &data.subscriptions {
+        let version = entry.hash.first();
+        if let Some(version) = version.filter(|version| **version != RecordHash::VERSION) {
+            return Err(bad(format!(
+                "has a hash of version {version}, which this Worker doesn't know"
+            )));
+        }
         for delivery in &entry.deliveries {
             match &delivery.result {
                 None => {
@@ -241,6 +247,9 @@ fn decode_reads(
                     )));
                 }
                 Some(stream_read_delivery::Result::Failure(failure)) => check_reason(failure)?,
+                Some(stream_read_delivery::Result::Records(_)) if version.is_none() => {
+                    return Err(bad("has Records with no hash".to_string()));
+                }
                 Some(_) => {}
             }
         }

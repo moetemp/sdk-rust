@@ -13,6 +13,9 @@
 //! Before the first read from a Store, the task checks with a `poll_watches` call that the Store
 //! has watches. A run with a read can't park without them. All runs of the Worker share the result.
 //!
+//! A replay reads the Records of each read marker again. The task keeps the last page of each
+//! Stream, because the Records of the next markers are often in it too.
+//!
 //! # Appends
 //!
 //! The task makes one call at a time for each Stream. A call has the Records of the oldest append
@@ -62,6 +65,7 @@ use super::{
     StreamKey, StreamRuntimes,
     notifier::{NotifierQueue, watch_id},
     recorded,
+    replay::ReplayPage,
 };
 use crate::worker::workflow::{
     LocalResolution, LocalResolutionMsg,
@@ -82,18 +86,19 @@ use std::{
     },
     time::Duration,
 };
+use temporalio_common::protos::coresdk::external_data::StreamReadEntry;
 use temporalio_streams::{
     AppendError, AppendReason, ReadError, StreamError, StreamRuntime,
     attempt::attempt_key,
     proto::{
         AppendRecordsRequest, AppendRecordsResponse, PollWatchesRequest, ReadRecordsRequest,
-        ReadRecordsResponse, StreamWatch,
+        ReadRecordsResponse, StreamRecord, StreamWatch,
     },
 };
 use tokio::{
     runtime::Handle,
     sync::{
-        OnceCell,
+        Mutex, OnceCell,
         mpsc::{self, UnboundedReceiver, UnboundedSender},
     },
     task::AbortHandle,
@@ -125,6 +130,12 @@ pub(crate) enum Outcome {
     /// `FlushStream` with a higher `seq` started to wait after the failure, and it receives a
     /// separate result.
     Failed { flush: u32, error: AppendError },
+    /// The Store returned the Records that a read marker has for subscription `seq`, or the replay
+    /// can't get them for this reason.
+    ReadAgain {
+        seq: u32,
+        records: Result<Vec<StreamRecord>, String>,
+    },
     /// The Store responded to read call `call` of subscription `seq`.
     Read {
         seq: u32,
@@ -170,6 +181,10 @@ pub(crate) enum StreamCall {
     Read(ReadCall),
     /// Drops the read call of subscription `seq`.
     StopRead { seq: u32 },
+    /// Reads the Records of this entry of a read marker again, for a replay.
+    ReadAgain(StreamReadEntry),
+    /// Drops the pages that the task kept for a replay.
+    EndReplay,
 }
 
 /// Starts the tasks of a Worker's runs on the Worker's tokio runtime.
@@ -220,6 +235,7 @@ impl StreamManager {
             calls: FuturesUnordered::new(),
             reads: HashMap::new(),
             read_calls: FuturesUnordered::new(),
+            replay_pages: HashMap::new(),
         };
         let task = self.handle.spawn(task.run());
         RunCalls {
@@ -350,6 +366,8 @@ struct Task {
     reads: HashMap<u32, future::AbortHandle>,
     /// The read calls that wait for a response.
     read_calls: FuturesUnordered<Abortable<BoxFuture<'static, (StreamKey, Outcome)>>>,
+    /// The last page of each Stream that a replay read.
+    replay_pages: HashMap<StreamKey, Arc<Mutex<ReplayPage>>>,
 }
 
 impl Task {
@@ -419,7 +437,33 @@ impl Task {
                         stopped.abort();
                     }
                 }
+                StreamCall::ReadAgain(entry) => {
+                    let (_, registration) = future::AbortHandle::new_pair();
+                    let read = self.read_again(entry).boxed();
+                    self.read_calls.push(Abortable::new(read, registration));
+                }
+                StreamCall::EndReplay => self.replay_pages.clear(),
             }
+        }
+    }
+
+    /// Reads the Records of `entry` again. Entries of the same Stream take turns, so one Store call
+    /// can have the Records of several.
+    fn read_again(
+        &mut self,
+        entry: StreamReadEntry,
+    ) -> impl Future<Output = (StreamKey, Outcome)> + use<> {
+        let runtime = self.runtimes.get(&entry.store).cloned();
+        let runtime = runtime.expect("The run hands over no read from a Store with no runtime");
+        let stream = (entry.store.clone(), entry.stream_id.clone());
+        let page = self.replay_pages.entry(stream.clone()).or_default().clone();
+        async move {
+            let records = page.lock().await.read_again(&runtime, &entry).await;
+            let outcome = Outcome::ReadAgain {
+                seq: entry.seq,
+                records,
+            };
+            (stream, outcome)
         }
     }
 
@@ -810,6 +854,7 @@ mod tests {
                 watch_checks: Default::default(),
                 reads: HashMap::new(),
                 read_calls: FuturesUnordered::new(),
+                replay_pages: HashMap::new(),
             };
             let mut streams = HashMap::from(ids.map(|id| (id, Seen::default())));
             let mut requests = HashMap::new();
@@ -949,7 +994,7 @@ mod tests {
                         match resolution.outcome {
                             Outcome::Written { seq, .. } => Ok(seq),
                             Outcome::Failed { flush, error } => Err((flush, error.reason)),
-                            Outcome::Read { .. } => panic!("seed {seed}: the run reads nothing"),
+                            _ => panic!("seed {seed}: the run reads nothing"),
                         }
                     })
                     .collect();

@@ -14,7 +14,7 @@ use super::{
 use crate::worker::workflow::{
     WFMachinesError, fatal, nondeterminism,
     streams::{
-        RecordHash, StreamEffect, Subscription,
+        RecordHash, RecordedDelivery, StreamEffect, Subscription,
         manager::{ReadCall, StreamCall},
         read_failure,
     },
@@ -24,7 +24,9 @@ use std::time::{Duration, Instant, SystemTime};
 use temporalio_common::protos::{
     coresdk::{
         external_data::{StreamFailure, StreamReadDelivery, StreamReadEntry, stream_read_delivery},
-        workflow_activation::{ResolveStreamRead, StreamRecords, resolve_stream_read},
+        workflow_activation::{
+            ResolveStreamRead, StreamReadBackoff, StreamRecords, resolve_stream_read,
+        },
     },
     temporal::api::enums::v1::CommandType,
 };
@@ -43,6 +45,11 @@ fsm! {
     command StreamSubscriptionCommand;
     error WFMachinesError;
     shared_state SharedState;
+
+    // A replay takes each delivery from History, until a Workflow Task that isn't in History.
+    Replaying --(Replay(RecordedDelivery), shared on_replay) --> Replaying;
+    Replaying --(Replay(RecordedDelivery), shared on_replay) --> Ended;
+    Replaying --(NewTask) --> Idle;
 
     // Core hasn't read after the cursor in this Workflow Task.
     Idle --(Read(ReadLimits), shared on_read) --> Reading;
@@ -78,6 +85,7 @@ fsm! {
     Watched --(NewTask) --> Idle;
     ReadingLast --(NewTask, on_new_task) --> Idle;
 
+    Replaying --(Cancel) --> Ended;
     Idle --(Cancel) --> Ended;
     CaughtUp --(Cancel) --> Ended;
     Reading --(Cancel, on_cancel) --> Ended;
@@ -123,7 +131,17 @@ pub(super) struct ReadLimits {
     pub(super) until: Instant,
 }
 
-pub(super) fn new_stream_subscription(subscription: Subscription) -> StreamSubscriptionMachine {
+/// Creates the machine of a subscription. In a Workflow Task that `replays`, its deliveries come
+/// from History.
+pub(super) fn new_stream_subscription(
+    subscription: Subscription,
+    replays: bool,
+) -> StreamSubscriptionMachine {
+    let state = if replays {
+        Replaying.into()
+    } else {
+        Idle.into()
+    };
     let shared = SharedState {
         subscription,
         awaited: false,
@@ -133,7 +151,7 @@ pub(super) fn new_stream_subscription(subscription: Subscription) -> StreamSubsc
         failures: 0,
         delivered: None,
     };
-    StreamSubscriptionMachine::from_parts(Idle.into(), shared)
+    StreamSubscriptionMachine::from_parts(state, shared)
 }
 
 impl StreamSubscriptionMachine {
@@ -218,7 +236,8 @@ impl StreamSubscriptionMachine {
     pub(super) fn new_task(&mut self) -> Result<Vec<MachineResponse>, WFMachinesError> {
         if matches!(
             self.state(),
-            StreamSubscriptionMachineState::CaughtUp(_)
+            StreamSubscriptionMachineState::Replaying(_)
+                | StreamSubscriptionMachineState::CaughtUp(_)
                 | StreamSubscriptionMachineState::ReadingLast(_)
                 | StreamSubscriptionMachineState::Watched(_)
         ) {
@@ -340,8 +359,71 @@ pub(super) enum StreamSubscriptionCommand {
     Deliver {
         status: resolve_stream_read::Status,
         /// The Workflow time of the delivery.
-        time: SystemTime,
+        time: Option<SystemTime>,
     },
+}
+
+#[derive(Debug, Default, Clone, derive_more::Display)]
+pub(super) struct Replaying;
+
+impl Replaying {
+    fn on_replay(
+        self,
+        shared: &mut SharedState,
+        delivery: RecordedDelivery,
+    ) -> StreamSubscriptionMachineTransition<ReplayingOrEnded> {
+        let subscription = &mut shared.subscription;
+        let seq = subscription.seq;
+        let stream = &subscription.stream;
+        if (&stream.id, &stream.store) != (&delivery.stream_id, &delivery.store) {
+            return TransitionResult::Err(nondeterminism!(
+                "Workflow code opened Stream subscription {seq} to Stream `{}` in Store `{}`, and \
+                 History has a delivery of Stream `{}` in Store `{}` to it",
+                stream.id,
+                stream.store,
+                delivery.stream_id,
+                delivery.store
+            ));
+        }
+        if subscription.after_offset != delivery.after_offset {
+            return TransitionResult::Err(nondeterminism!(
+                "Stream subscription {seq} is at another offset of Stream `{}` than in History",
+                stream.id
+            ));
+        }
+        if !shared.awaited {
+            return TransitionResult::Err(nondeterminism!(
+                "Workflow code doesn't await Stream subscription {seq}, and History has a delivery \
+                 to it"
+            ));
+        }
+        shared.waited = false;
+        if let Some(last) = delivery.records.last() {
+            subscription.after_offset = last.offset.clone();
+        }
+        let (status, next) = match delivery.result {
+            stream_read_delivery::Result::Records(_) => {
+                let records = delivery.records;
+                let records = resolve_stream_read::Status::Records(StreamRecords { records });
+                (records, Self.into())
+            }
+            stream_read_delivery::Result::Backoff(backoff) => {
+                let backoff = StreamReadBackoff {
+                    backoff_duration: backoff.duration,
+                };
+                (resolve_stream_read::Status::Backoff(backoff), Self.into())
+            }
+            stream_read_delivery::Result::Failure(failure) => {
+                let failed = resolve_stream_read::Status::Failed(read_failure(&failure));
+                (failed, Ended.into())
+            }
+        };
+        let deliver = StreamSubscriptionCommand::Deliver {
+            status,
+            time: delivery.time,
+        };
+        TransitionResult::ok([deliver], next)
+    }
 }
 
 #[derive(Debug, Default, Clone, derive_more::Display)]
@@ -469,7 +551,7 @@ impl PageReady {
         shared: &mut SharedState,
         delivery: Delivery,
     ) -> StreamSubscriptionMachineTransition<IdleOrEnded> {
-        let time = delivery.time;
+        let time = Some(delivery.time);
         let records = match self.0 {
             Page::Records(records) => records,
             Page::Refused(failure) => {
@@ -499,6 +581,18 @@ impl PageReady {
 
 #[derive(Debug, Default, Clone, derive_more::Display)]
 pub(super) struct Ended;
+
+impl From<Replaying> for Idle {
+    fn from(_: Replaying) -> Self {
+        Self
+    }
+}
+
+impl From<Replaying> for Ended {
+    fn from(_: Replaying) -> Self {
+        Self
+    }
+}
 
 impl From<Idle> for Ended {
     fn from(_: Idle) -> Self {
@@ -566,7 +660,7 @@ impl WFMachinesAdapter for StreamSubscriptionMachine {
                 vec![
                     read.into(),
                     // Workflow code measures the wait for a Record with the Workflow time.
-                    MachineResponse::UpdateWFTime(Some(time)),
+                    MachineResponse::UpdateWFTime(time),
                 ]
             }
         })
