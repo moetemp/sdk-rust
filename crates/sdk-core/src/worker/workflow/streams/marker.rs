@@ -158,6 +158,11 @@ impl RecordHash {
             self.add_bytes(value);
         }
         self.add_bytes(&body.data);
+        self.add_number(body.external_payloads.len());
+        for payload in &body.external_payloads {
+            let size = payload.size_bytes.to_be_bytes();
+            self.0.get_or_insert_default().update(size);
+        }
     }
 
     fn add_bytes(&mut self, bytes: &[u8]) {
@@ -274,8 +279,11 @@ fn decode(
 mod tests {
     use super::{super::recorded, *};
     use serde_json::json;
-    use temporalio_common::protos::coresdk::external_data::{
-        StreamFlushOffset, StreamReadBackoffData, StreamReadDelivery, StreamReadEntry,
+    use temporalio_common::protos::{
+        coresdk::external_data::{
+            StreamFlushOffset, StreamReadBackoffData, StreamReadDelivery, StreamReadEntry,
+        },
+        temporal::api::common::v1::payload::ExternalPayloadDetails,
     };
     use temporalio_streams::{AppendError, AppendReason};
 
@@ -375,14 +383,14 @@ mod tests {
     // `StreamReadEntry.hash`.
     #[test]
     fn the_details_of_a_known_read_marker_never_change() {
-        let record = |offset: &[u8], metadata: &[(&str, &[u8])], data: &[u8]| {
+        let record = |offset: &[u8], metadata: &[(&str, &[u8])], data: &[u8], external: &[_]| {
             let metadata = metadata.iter();
             let body = Payload {
                 metadata: metadata
                     .map(|(key, value)| (key.to_string(), value.to_vec()))
                     .collect(),
                 data: data.to_vec(),
-                ..Default::default()
+                external_payloads: external.to_vec(),
             };
             StreamRecord {
                 offset: offset.to_vec(),
@@ -392,8 +400,11 @@ mod tests {
         };
         let metadata: [(&str, &[u8]); 2] = [("messageType", b"T"), ("encoding", b"json/plain")];
         let mut hash = RecordHash::default();
-        hash.add(&record(&[0, 1], &metadata, b"1"));
-        hash.add(&record(&[255], &[], b""));
+        hash.add(&record(&[0, 1], &metadata, b"1", &[]));
+        let external = ExternalPayloadDetails {
+            size_bytes: 5_000_000_000,
+        };
+        hash.add(&record(&[255], &[], b"", &[external]));
         let time = prost_types::Timestamp {
             seconds: 1_700_000_000,
             nanos: 500_000_000,
@@ -449,7 +460,7 @@ mod tests {
                 r#""reason":"STREAM_ERROR_REASON_STORE_UNAVAILABLE","message":"down"}}}},"#,
                 r#"{"activation_index":4,"time":{"seconds":1700000000,"nanos":500000000},"#,
                 r#""result":{"failure":{"reason":"STREAM_ERROR_REASON_EXPIRED","#,
-                r#""message":"gone"}}}],"hash":"AYQAWQElTDVtVgEFZtgfyIk="}],"#,
+                r#""message":"gone"}}}],"hash":"Accdn8jb3DlehMdumpdvO9s="}],"#,
                 r#""suggest_continue_as_new":true}"#,
             )
         );

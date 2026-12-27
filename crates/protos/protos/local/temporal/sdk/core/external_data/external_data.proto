@@ -153,10 +153,12 @@ message StreamReadEntry {
   // * The number of metadata entries of the body, and the key and the value of each one. The
   //   entries are sorted by key.
   // * The data of the body.
+  // * The number of `external_payloads` of the body, and the `size_bytes` of each one as 8 bytes
+  //   with the most significant byte first.
   //
-  // A number has 4 bytes with the most significant byte first. A byte string has its length before
-  // it, as such a number. The Producer isn't a part of the hash, because an SDK upgrade can add a
-  // kind of Producer.
+  // Any other number has 4 bytes with the most significant byte first. A byte string has its length
+  // before it, as such a number. The Producer isn't a part of the hash, because an SDK upgrade can
+  // add a kind of Producer.
   bytes hash = 6;
 }
 
