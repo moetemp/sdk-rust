@@ -424,6 +424,9 @@ impl WorkflowStreamState {
                 continue;
             };
             let deliveries = &mut entry.deliveries;
+            // As with a Local Activity result, a replay delivers a held result in the first
+            // activation that can take it (see `activation_order`). So it isn't an error if
+            // Workflow code opens the subscription later than in the first run.
             for delivery in deliveries.extract_if(.., |next| next.activation_index <= activation) {
                 let Some(result) = delivery.result else {
                     continue;
