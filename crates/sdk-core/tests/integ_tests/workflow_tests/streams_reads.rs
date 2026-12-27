@@ -2107,7 +2107,7 @@ async fn a_timer_is_on_time_after_the_store_made_room() {
     assert!(held < Duration::from_secs(5), "{held:?}");
 }
 
-// A Timer is on time too if Workflow code cancels its last subscription before the Workflow Task
+// A Timer is on time if Workflow code cancels its last subscription before the Workflow Task
 // completes. The subscription held the command of the Timer until then.
 //
 // A Local Activity keeps the Workflow Task open. It ends after the first read waited for the whole

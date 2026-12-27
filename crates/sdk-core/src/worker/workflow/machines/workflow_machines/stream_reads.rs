@@ -88,8 +88,8 @@ impl WorkflowMachines {
         for (seq, mkey) in self.stream_subscriptions.clone() {
             let subscription = self.subscription(mkey);
             if subscription.has_ended() && !subscription.has_marker_entry() {
-                // Core walks this map at each completion. The machine stays in `all_machines` until
-                // the run leaves the cache, like every other machine.
+                // Core walks this map at each completion, so an ended subscription leaves it. The
+                // machine itself stays in `all_machines` until the run leaves the cache.
                 self.stream_subscriptions.remove(&seq);
                 continue;
             }

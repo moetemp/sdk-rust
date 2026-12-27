@@ -112,7 +112,7 @@ fsm! {
     ReadingLast --(Cancel, on_cancel) --> Ended;
     PageReady --(Cancel) --> Ended;
     // The Store keeps the watch. The next Record makes it due, and the notifier removes it after
-    // the run rejected the wake or ended. A Store can also drop it when the Stream expires.
+    // the run rejects the wake or ends. A Store can also drop it when the Stream expires.
     Watched --(Cancel) --> Ended;
     // Workflow code can cancel a subscription twice, or after a refusal ended it.
     Ended --(Cancel) --> Ended;

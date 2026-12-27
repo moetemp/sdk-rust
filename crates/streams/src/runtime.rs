@@ -141,9 +141,7 @@ impl StreamRuntime {
     }
 
     /// Read a page and check for a Record beyond its limits. The runtime asks the Store for
-    /// one extra Record. [`ReadPage::more`] is true only if the runtime trimmed a Record. If it's
-    /// false, the Stream can still have more Records. A Store leaves out a next Record that doesn't
-    /// fit the request, and a Record can be larger than `max_record_bytes`.
+    /// one extra Record. [`ReadPage::more`] is true only if the runtime trimmed a Record.
     /// Use [`Self::read_records`] when the caller does not need this information.
     pub async fn read_records_with_more(
         &self,
@@ -272,8 +270,9 @@ impl StreamRuntime {
 pub struct ReadPage {
     /// The Store's answer, trimmed to the caps of the read and checked.
     pub response: ReadRecordsResponse,
-    /// True if the runtime trimmed at least one Record from the end of the page. A false value
-    /// doesn't say that the Stream has no more Records.
+    /// True if the runtime trimmed at least one Record from the end of the page. If it's false,
+    /// the Stream can still have more Records. A Store leaves out a next Record that doesn't fit
+    /// the request, and a Record can be larger than `max_record_bytes`.
     pub more: bool,
 }
 

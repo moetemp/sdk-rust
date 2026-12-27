@@ -177,7 +177,7 @@ pub(in crate::worker::workflow) struct Reads {
     pub(in crate::worker::workflow) delivered: bool,
     /// The size of the Records that the Workflow Task delivered.
     bytes: usize,
-    /// The approximate size of its read marker.
+    /// An upper bound of the size of its read marker.
     marker_bytes: usize,
     /// The next page doesn't fit into the Workflow Task.
     full: bool,
@@ -210,7 +210,7 @@ pub(in crate::worker::workflow) struct PageSize {
     pub(in crate::worker::workflow) records: usize,
     /// The size of the Records.
     pub(in crate::worker::workflow) bytes: usize,
-    /// The size of the JSON that the page adds to the read marker.
+    /// An upper bound of the size of the JSON that the page adds to the read marker.
     pub(in crate::worker::workflow) marker_bytes: usize,
 }
 
@@ -425,8 +425,8 @@ impl WorkflowStreamState {
             };
             let deliveries = &mut entry.deliveries;
             // As with a Local Activity result, a replay delivers a held result in the first
-            // activation that can take it (see `activation_order`). So it isn't an error if
-            // Workflow code opens the subscription later than in the first run.
+            // activation that can take it. So it isn't an error if Workflow code opens the
+            // subscription later than in the first run.
             for delivery in deliveries.extract_if(.., |next| next.activation_index <= activation) {
                 let Some(result) = delivery.result else {
                     continue;
