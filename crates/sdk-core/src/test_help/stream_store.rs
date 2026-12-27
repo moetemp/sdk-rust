@@ -169,6 +169,8 @@ struct State {
     held_last_reads: HashSet<String>,
     /// Whether a read returns immediately, also if it has a wait and there's no Record.
     ignores_waits: bool,
+    /// Whether the Store says for each page that it kept the watch of the read.
+    watches_every_page: bool,
     /// Whether the Store has no `poll_watches`.
     has_no_watches: bool,
     /// Whether no `poll_watches` returns a watch.
@@ -434,6 +436,12 @@ impl MemoryStore {
         self.state.lock().ignores_waits = true;
     }
 
+    /// Makes the Store say for each page that it kept the watch of the read, also for a page with
+    /// Records.
+    pub fn watch_every_page(&self) {
+        self.state.lock().watches_every_page = true;
+    }
+
     /// Makes the Store refuse each `poll_watches`, as a Store without this method does.
     pub fn have_no_watches(&self) {
         self.state.lock().has_no_watches = true;
@@ -657,7 +665,10 @@ impl State {
             let message = "The offset is after the last Record";
             return Err(ReadError::operation(ReadReason::OffsetTooHigh, message));
         }
-        let mut page = ReadRecordsResponse::default();
+        let mut page = ReadRecordsResponse {
+            watched: self.watches_every_page,
+            ..Default::default()
+        };
         let max = match request.max_records {
             0 => usize::MAX,
             max => max as usize,

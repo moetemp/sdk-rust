@@ -173,9 +173,9 @@ impl WorkflowMachines {
             return Ok(());
         }
         let result = match response {
+            Ok(page) if !page.records.is_empty() => ReadResult::Page(Page::Records(page.records)),
             Ok(page) if page.watched => ReadResult::Watched,
-            Ok(page) if page.records.is_empty() => ReadResult::NoRecord(Instant::now()),
-            Ok(page) => ReadResult::Page(Page::Records(page.records)),
+            Ok(_) => ReadResult::NoRecord(Instant::now()),
             Err(error) => match error.reason {
                 ReadReason::NotFound
                 | ReadReason::Expired
