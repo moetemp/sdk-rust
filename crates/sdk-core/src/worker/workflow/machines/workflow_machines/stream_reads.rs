@@ -174,7 +174,7 @@ impl WorkflowMachines {
         }
         let result = match response {
             Ok(page) if page.watched => ReadResult::Watched,
-            Ok(page) if page.records.is_empty() => ReadResult::NoRecord,
+            Ok(page) if page.records.is_empty() => ReadResult::NoRecord(Instant::now()),
             Ok(page) => ReadResult::Page(Page::Records(page.records)),
             Err(error) => match error.reason {
                 ReadReason::NotFound
@@ -192,7 +192,7 @@ impl WorkflowMachines {
                     let id = &self.subscription(mkey).subscription().stream.id;
                     let failure = format!("Core can't read Stream `{id}`: {error}");
                     self.streams.reads.setup_failure = Some(failure);
-                    ReadResult::NoRecord
+                    ReadResult::NoRecord(Instant::now())
                 }
             },
         };

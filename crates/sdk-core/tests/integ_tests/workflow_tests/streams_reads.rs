@@ -1715,6 +1715,18 @@ async fn a_store_that_does_not_respond_gives_a_backoff() {
     assert_eq!(records(&activations), [1]);
 }
 
+// If a Store doesn't wait for a Record, Core pauses between its reads. Without a pause, it would
+// call the Store as fast as it can for the whole read window.
+#[tokio::test]
+async fn a_store_that_ignores_the_wait_of_a_read_gets_pauses() {
+    let window = Duration::from_millis(500);
+    let (store, run) = start_with_window("read_no_wait", &["s"], window, TASK_TIMEOUT).await;
+    store.ignore_waits();
+    steps_until_parked(&run, 1, 1, reads_until("s", 1)).await;
+    let calls = store.reads().len();
+    assert!(calls <= 8, "{calls} calls");
+}
+
 // A Workflow Task delivers at most 16 MiB of Records, because a replay needs them all in memory.
 // The next Workflow Task delivers the rest.
 #[tokio::test]

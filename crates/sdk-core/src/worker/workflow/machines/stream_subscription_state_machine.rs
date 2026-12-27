@@ -36,7 +36,8 @@ use temporalio_common::protos::{
 use temporalio_streams::proto::{ReadRecordsRequest, StreamRecord};
 
 /// The minimum time between the delivery of a small page and the next read. It lets Records that
-/// come one by one share an activation and a Store call.
+/// come one by one share an activation and a Store call. Core also pauses for this time if a Store
+/// returned no Record before the end of the wait.
 const SMALL_PAGE_PAUSE: Duration = Duration::from_millis(100);
 /// The time between a read that found the storage service down and the next one. It doubles with
 /// each failure, up to the maximum.
@@ -123,7 +124,8 @@ pub(super) enum Page {
 #[derive(Debug)]
 pub(super) enum ReadResult {
     Page(Page),
-    NoRecord,
+    /// There was no Record. The `Instant` is the time of the response.
+    NoRecord(Instant),
     /// There was no Record, and the Store keeps the watch of the read.
     Watched,
     /// The storage service was down or didn't respond. The `Instant` is the time of the failure.
@@ -424,7 +426,7 @@ impl SharedState {
             self.outage = None;
             // Records reset the backoff only when Core delivers them. Until then, the run can hold
             // them back.
-            if matches!(result, ReadResult::NoRecord | ReadResult::Watched) {
+            if matches!(result, ReadResult::NoRecord(_) | ReadResult::Watched) {
                 self.backoffs = 0;
             }
             return;
@@ -598,7 +600,15 @@ impl Reading {
         shared.read_returned(&result);
         let state = match result {
             ReadResult::Page(page) => PageReady(page).into(),
-            ReadResult::NoRecord | ReadResult::Watched => CaughtUp.into(),
+            ReadResult::NoRecord(at) => {
+                // A Store can return before the end of the wait. Without a pause, Core would call
+                // it again and again until then.
+                if self.until > Some(at) {
+                    shared.not_before = Some(at + SMALL_PAGE_PAUSE);
+                }
+                CaughtUp.into()
+            }
+            ReadResult::Watched => CaughtUp.into(),
             ReadResult::Unavailable(..) => Idle.into(),
         };
         TransitionResult::ok([], state)
@@ -638,7 +648,7 @@ impl ReadingLast {
         let state = match result {
             ReadResult::Page(page) => PageReady(page).into(),
             ReadResult::Watched => Watched.into(),
-            ReadResult::NoRecord | ReadResult::Unavailable(..) => Idle.into(),
+            ReadResult::NoRecord(_) | ReadResult::Unavailable(..) => Idle.into(),
         };
         TransitionResult::ok([], state)
     }

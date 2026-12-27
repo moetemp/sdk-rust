@@ -167,6 +167,8 @@ struct State {
     held_reads: HashSet<String>,
     /// The Streams whose reads with a watch get no response.
     held_last_reads: HashSet<String>,
+    /// Whether a read returns immediately, also if it has a wait and there's no Record.
+    ignores_waits: bool,
     /// Whether the Store has no `poll_watches`.
     has_no_watches: bool,
     /// Whether no `poll_watches` returns a watch.
@@ -423,6 +425,11 @@ impl MemoryStore {
     /// Gives no response to a read of Stream `id` that has a watch, until [`Self::accept_reads`].
     pub fn hold_last_reads(&self, id: &str) {
         self.state.lock().held_last_reads.insert(id.to_string());
+    }
+
+    /// Makes each read return immediately, as a Store that can't wait for a Record would.
+    pub fn ignore_waits(&self) {
+        self.state.lock().ignores_waits = true;
     }
 
     /// Makes the Store refuse each `poll_watches`, as a Store without this method does.
@@ -814,7 +821,7 @@ impl StreamStore for MemoryStore {
             let _waits = Waits::new(self, request.clone(), |state| &mut state.reads);
             let ends_at = ends_at(request.wait);
             loop {
-                let ends = Instant::now() >= ends_at;
+                let ends = self.state.lock().ignores_waits || Instant::now() >= ends_at;
                 if let Some(page) = self.state.lock().read(request, ends)? {
                     return Ok(page);
                 }
