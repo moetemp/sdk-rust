@@ -556,9 +556,6 @@ impl WorkflowMachines {
     }
 
     fn subscription_event(&mut self, mkey: MachineKey, event: Event) -> Result<()> {
-        if self.subscription(mkey).has_ended() {
-            return Ok(());
-        }
         let responses = self.subscription_mut(mkey).handle(event)?;
         self.process_machine_responses(mkey, responses)
     }

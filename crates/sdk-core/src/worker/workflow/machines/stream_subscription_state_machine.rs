@@ -107,6 +107,8 @@ fsm! {
     ReadingLast --(Cancel, on_cancel) --> Ended;
     PageReady --(Cancel) --> Ended;
     Watched --(Cancel) --> Ended;
+    // Workflow code can cancel a subscription twice, or after a refusal ended it.
+    Ended --(Cancel) --> Ended;
 }
 
 /// What Core delivers to a subscription.
