@@ -63,7 +63,7 @@
 use super::{PeekedMarker, Work, WorkflowStreamState, checked, manager::StreamCall};
 use crate::worker::workflow::{WFMachinesError, WFT_HEARTBEAT_TIMEOUT_FRACTION, nondeterminism};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     mem,
     time::{Duration, Instant, SystemTime},
 };
@@ -485,14 +485,11 @@ impl WorkflowStreamState {
     /// while the Store is slow, the run would reach `max_pending_append_bytes`, and an append that
     /// has no room at the Workflow Task heartbeat fails the Workflow Task.
     pub(in crate::worker::workflow) fn store_behind(&self) -> Option<&str> {
-        let mut pending: BTreeMap<&str, usize> = BTreeMap::new();
-        for ((store, _), progress) in &self.streams {
-            *pending.entry(store).or_default() += progress.pending_bytes;
-        }
-        let behind = |(store, bytes): &(&str, usize)| {
-            *bytes > self.runtimes.settings(store).max_pending_append_bytes / 2
-        };
-        pending.into_iter().find(behind).map(|(store, _)| store)
+        let stores: BTreeSet<&str> = self.streams.keys().map(|(store, _)| &store[..]).collect();
+        stores.into_iter().find(|store| {
+            let (_, bytes) = self.pending_in(store);
+            bytes > self.runtimes.settings(store).max_pending_append_bytes / 2
+        })
     }
 
     /// Checks a new `SubscribeStream` command.
