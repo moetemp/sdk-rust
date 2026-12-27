@@ -142,7 +142,8 @@ impl WorkflowMachines {
         Ok(())
     }
 
-    /// Starts a new live Workflow Task for the subscriptions.
+    /// Starts a new live Workflow Task for the subscriptions. It does this without a subscription
+    /// too, because Workflow code can open the first one later in the Workflow Task.
     pub(super) fn stream_reads_go_live(&mut self) -> Result<()> {
         if !self.can_read_streams() {
             return Ok(());
@@ -207,7 +208,7 @@ impl WorkflowMachines {
     /// reads. If there is no page and the Workflow Task has to end, it does what the [`TaskEnd`]
     /// says.
     pub(crate) fn drive_stream_reads(&mut self) -> Result<()> {
-        if !self.can_read_streams() {
+        if !self.has_live_subscriptions() {
             return Ok(());
         }
         // A retry of a failed Workflow Task sends its appends again. So Core first completes a
@@ -313,9 +314,12 @@ impl WorkflowMachines {
     /// Starts a read for each awaited subscription that has no read and no page. The read waits for
     /// a Record until the end of the read window. If the window is over, it doesn't wait.
     pub(crate) fn start_stream_reads(&mut self) -> Result<()> {
+        if !self.has_live_subscriptions() {
+            return Ok(());
+        }
         let now = Instant::now();
         let end = self.stream_task_end(now);
-        if !self.can_read_streams() || !matches!(end, None | Some(TaskEnd::Quiet)) {
+        if !matches!(end, None | Some(TaskEnd::Quiet)) {
             return Ok(());
         }
         let limit = self.streams.reads.limit.unwrap_or(now);
@@ -464,9 +468,11 @@ impl WorkflowMachines {
     /// Returns true while the Workflow Task stays open for a read, or for Records that wait for the
     /// appends of the run.
     pub(crate) fn stream_reads_hold_task(&self) -> bool {
-        let end = self.stream_task_end(Instant::now());
-        self.can_read_streams()
-            && !matches!(end, Some(TaskEnd::Limit | TaskEnd::DueTimer))
+        self.has_live_subscriptions()
+            && !matches!(
+                self.stream_task_end(Instant::now()),
+                Some(TaskEnd::Limit | TaskEnd::DueTimer)
+            )
             && self.awaited_subscriptions().into_iter().any(|mkey| {
                 let subscription = self.subscription(mkey);
                 subscription.is_reading() || subscription.has_records()
@@ -486,7 +492,8 @@ impl WorkflowMachines {
 
     /// Returns true if a Timer ends the Workflow Task and starts the next one.
     pub(crate) fn held_timer_is_due(&self) -> bool {
-        self.can_read_streams() && self.stream_task_end(Instant::now()) == Some(TaskEnd::DueTimer)
+        self.has_live_subscriptions()
+            && self.stream_task_end(Instant::now()) == Some(TaskEnd::DueTimer)
     }
 
     /// Returns true if Core must not take the next Workflow Task from the response to the
@@ -539,6 +546,12 @@ impl WorkflowMachines {
             subscriptions,
             suggest_continue_as_new,
         }))
+    }
+
+    /// Returns true if the run can have work for reads now. Reads must not cost a run without a
+    /// subscription anything, or change how its Workflow Tasks end.
+    fn has_live_subscriptions(&self) -> bool {
+        self.has_stream_subscriptions() && self.can_read_streams()
     }
 
     /// Returns true if the run can read a Stream for Workflow code now. The deliveries of a replay
