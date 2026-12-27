@@ -6,9 +6,9 @@
 use super::streams::{
     STORE, TASK_TIMEOUT, TestRun, accept, append, bounded, complete, complete_update, count_of,
     eviction_reason, flush, flush_results, is_eviction, local_activity, reject, replay_worker,
-    runtimes, start_with, starter, summaries, summary, task_failure,
+    runtimes, start_with, start_with_two_workers, starter, summaries, summary, task_failure,
 };
-use crate::{common::CoreWfStarter, integ_tests::update_tests::TicketedWftSlots};
+use crate::common::CoreWfStarter;
 use assert_matches::assert_matches;
 use futures_util::future;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -57,7 +57,7 @@ use temporalio_common::{
     worker::WorkerTaskTypes,
 };
 use temporalio_sdk_core::{
-    PollError, StreamSettings, TunerBuilder, Worker,
+    PollError, StreamSettings, Worker,
     test_help::{
         query_ok,
         stream_store::{MemoryStore, seq_of},
@@ -68,7 +68,7 @@ use temporalio_streams::{
     proto::{DueWatch, ReadRecordsRequest, StreamErrorReason as Reason, StreamRecord},
 };
 use tokio::sync::{
-    Mutex, Semaphore,
+    Mutex,
     mpsc::{self, UnboundedReceiver},
 };
 use tonic::IntoRequest;
@@ -78,7 +78,7 @@ use tonic::IntoRequest;
 const SHORT_TASK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A read window for the tests in which a run parks.
-const SHORT_WINDOW: Duration = Duration::from_millis(200);
+pub(super) const SHORT_WINDOW: Duration = Duration::from_millis(200);
 
 /// A read window that never ends.
 const LONG_WINDOW: Duration = Duration::MAX;
@@ -1377,44 +1377,6 @@ async fn a_query_does_not_disturb_the_reads_of_a_run() {
     assert_eq!(records(&last), [3]);
 }
 
-/// Starts a Workflow with the Stream `s` on a Worker that can take one Workflow Task only, until
-/// the test grants more tickets. That Worker keeps the run in its cache. Also returns the starter
-/// of another Worker with the same Task Queue and no cache.
-async fn start_with_two_workers(
-    name: &str,
-) -> (
-    Arc<MemoryStore>,
-    ReadRun,
-    Arc<TicketedWftSlots>,
-    CoreWfStarter,
-) {
-    let store = MemoryStore::with_streams(&["s"]).await;
-    let settings = StreamSettings::builder().read_window(SHORT_WINDOW).build();
-    let runtimes = runtimes([(STORE, store.clone())]).with_settings(settings);
-    let mut starter = starter(name, runtimes.clone());
-    let mut other = starter.clone_no_worker();
-    // A Worker with Activities stops only while lang polls for them.
-    other.set_core_task_types(WorkerTaskTypes::workflow_only());
-    let other_runtimes = runtimes.clone();
-    other.set_core_cfg_mutator(move |config| {
-        config.stream_runtimes = other_runtimes.clone();
-        config.max_cached_workflows = 0;
-    });
-    starter.set_core_cfg_mutator(move |config| {
-        config.stream_runtimes = runtimes.clone();
-        config.sticky_queue_schedule_to_start_timeout = Duration::from_secs(1);
-    });
-    let slots = Arc::new(TicketedWftSlots {
-        nonsticky: Semaphore::new(1),
-        sticky: Semaphore::new(0),
-    });
-    let mut tuner = TunerBuilder::default();
-    tuner.workflow_slot_supplier(slots.clone());
-    starter.set_core_tuner(Arc::new(tuner.build()));
-    let run = ReadRun::new(TestRun::start(starter).await);
-    (store, run, slots, other)
-}
-
 /// Completes one Workflow Task on the Worker of `other`, which then shuts down. Returns the
 /// activations. The Worker has no cache, so the run leaves it after the Workflow Task.
 async fn take_a_workflow_task(
@@ -1438,6 +1400,7 @@ async fn take_a_workflow_task(
 #[tokio::test]
 async fn a_cached_run_that_missed_a_read_replays_for_the_same_workflow_task() {
     let (store, run, slots, other) = start_with_two_workers("read_missed_task").await;
+    let run = ReadRun::new(run);
     store.append_from_client("s", [1]);
     let mut cached = reads_until("s", 3);
     store.hold_watches();
@@ -1481,6 +1444,7 @@ async fn a_cached_run_that_missed_a_read_replays_for_the_same_workflow_task() {
 #[tokio::test]
 async fn a_query_replays_a_read_that_the_cached_run_missed() {
     let (store, run, slots, other) = start_with_two_workers("read_missed_query").await;
+    let run = ReadRun::new(run);
     store.append_from_client("s", [1]);
     let mut code = answers_queries(|activation| match &summary(activation)[0][..] {
         "init" => Turn::default(),
@@ -2184,6 +2148,7 @@ async fn a_wake_starts_the_local_activity_that_waits_since_the_replay(
     #[case] tasks: usize,
 ) {
     let (store, run, slots, mut other) = start_with_two_workers("read_wake_local").await;
+    let run = ReadRun::new(run);
     let code = |activation: &WorkflowActivation| {
         let jobs = summary(activation);
         if jobs == ["init"] {

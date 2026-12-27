@@ -3,7 +3,7 @@
 //! A real server writes the History and counts the Workflow Task attempts. These tests check
 //! Producer attempts, markers and replay against what the server records.
 
-use super::streams_reads::{self, Turn, subscribe, turn};
+use super::streams_reads::{self, SHORT_WINDOW, Turn, subscribe, turn};
 use crate::{
     common::{CoreWfStarter, integ_worker_config},
     integ_tests::update_tests::TicketedWftSlots,
@@ -222,6 +222,44 @@ pub(super) async fn start_with(
     let mut starter = starter(name, runtimes);
     starter.workflow_options.task_timeout = Some(task_timeout);
     (store, TestRun::start(starter).await)
+}
+
+/// Starts a Workflow with the Stream `s` on a Worker that can take one Workflow Task only, until
+/// the test grants more tickets. That Worker keeps the run in its cache. Also returns the starter
+/// of another Worker with the same Task Queue and no cache.
+pub(super) async fn start_with_two_workers(
+    name: &str,
+) -> (
+    Arc<MemoryStore>,
+    TestRun,
+    Arc<TicketedWftSlots>,
+    CoreWfStarter,
+) {
+    let store = MemoryStore::with_streams(&["s"]).await;
+    let settings = StreamSettings::builder().read_window(SHORT_WINDOW).build();
+    let runtimes = runtimes([(STORE, store.clone())]).with_settings(settings);
+    let mut starter = starter(name, runtimes.clone());
+    let mut other = starter.clone_no_worker();
+    // A Worker with Activities stops only while lang polls for them.
+    other.set_core_task_types(WorkerTaskTypes::workflow_only());
+    let other_runtimes = runtimes.clone();
+    other.set_core_cfg_mutator(move |config| {
+        config.stream_runtimes = other_runtimes.clone();
+        config.max_cached_workflows = 0;
+    });
+    starter.set_core_cfg_mutator(move |config| {
+        config.stream_runtimes = runtimes.clone();
+        config.sticky_queue_schedule_to_start_timeout = Duration::from_secs(1);
+    });
+    let slots = Arc::new(TicketedWftSlots {
+        nonsticky: Semaphore::new(1),
+        sticky: Semaphore::new(0),
+    });
+    let mut tuner = TunerBuilder::default();
+    tuner.workflow_slot_supplier(slots.clone());
+    starter.set_core_tuner(Arc::new(tuner.build()));
+    let run = TestRun::start(starter).await;
+    (store, run, slots, other)
 }
 
 /// Awaits `run`, and fails a stuck test after 60 seconds.
@@ -2087,30 +2125,9 @@ async fn a_new_run_drops_the_late_result_of_a_stopped_call() {
 #[case::query(true)]
 #[tokio::test]
 async fn a_cached_run_that_missed_a_task_replays_from_history(#[case] query_first: bool) {
-    let store = MemoryStore::with_streams(&["s"]).await;
+    let (store, run, slots, mut other_starter) =
+        start_with_two_workers("cached_stream_run_missed_a_task").await;
     store.hold_stream("s");
-    let runtimes = runtimes([(STORE, store.clone())]);
-    let mut starter = CoreWfStarter::new("cached_stream_run_missed_a_task");
-    starter.set_core_task_types(WorkerTaskTypes::workflow_only());
-    let mut other_starter = starter.clone_no_worker();
-    let other_runtimes = runtimes.clone();
-    other_starter.set_core_cfg_mutator(move |config| {
-        config.stream_runtimes = other_runtimes.clone();
-        config.max_cached_workflows = 0;
-    });
-    starter.set_core_cfg_mutator(move |config| {
-        config.stream_runtimes = runtimes.clone();
-        config.sticky_queue_schedule_to_start_timeout = Duration::from_secs(1);
-    });
-    // The first Worker can take Workflow Task 1 only, until the test grants more tickets.
-    let slots = Arc::new(TicketedWftSlots {
-        nonsticky: Semaphore::new(1),
-        sticky: Semaphore::new(0),
-    });
-    let mut tuner = TunerBuilder::default();
-    tuner.workflow_slot_supplier(slots.clone());
-    starter.set_core_tuner(Arc::new(tuner.build()));
-    let run = TestRun::start(starter).await;
     let workflow = script([
         ("init", vec![append(1, "s")]),
         ("signal go", vec![flush(1, "s")]),
