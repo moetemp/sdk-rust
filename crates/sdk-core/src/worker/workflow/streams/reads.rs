@@ -183,7 +183,7 @@ pub(in crate::worker::workflow) struct Reads {
     full: bool,
     /// What the run delivered so far, also in the replayed Workflow Tasks.
     total: ReadTotal,
-    /// The read marker of an earlier Workflow Task suggests Continue-As-New.
+    /// A read marker of the run suggests Continue-As-New.
     pub(in crate::worker::workflow) suggests_continue_as_new: bool,
     /// Core made the last reads because of [`TaskEnd::Hurry`], and makes no other read in the
     /// Workflow Task until it delivers a page.

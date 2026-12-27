@@ -111,8 +111,7 @@ const MAX_WAKES: usize = 100;
 /// seconds, even if no Worker handled the Update.
 const WAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How many times the notifier sends a wake if no Worker handles it. A run whose Workers are gone
-/// would
-/// keep one of the [`MAX_WAKES`] places otherwise.
+/// would keep one of the [`MAX_WAKES`] places otherwise.
 const MAX_WAKE_CALLS: usize = 2;
 
 /// Wakes the parked runs of one Task Queue that wait on one Store.
@@ -629,7 +628,7 @@ struct DueWatches {
     request: DueWatchesRequest,
     /// The open stream, and when it opened.
     stream: Option<(BoxStream<'static, Result<DueWatch, WatchError>>, Instant)>,
-    /// When a stream was last healthy. At the start, that's now.
+    /// When a stream was last healthy, or when the notifier started if no stream was healthy yet.
     healthy_at: Instant,
     /// When the next stream can open.
     open_at: Instant,

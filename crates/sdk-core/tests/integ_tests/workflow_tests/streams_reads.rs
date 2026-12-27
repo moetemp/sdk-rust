@@ -1152,7 +1152,8 @@ async fn a_replay_repeats_the_reads_of_random_workflow_code() {
         array::from_fn(|count| ran.iter().map(|run| run[count]).sum::<usize>());
     println!("{ran:?}");
     assert!(calls < pages, "{calls} calls for {pages} pages");
-    // The test is only worth something if the runs got into these cases.
+    // At least one of the random runs has to get into each of these cases. Otherwise, the test
+    // doesn't check them.
     assert!(evictions > 0);
     assert!(shared > 0, "no activation had the pages of two reads");
     assert!(waited > 0, "no page waited for an Update");

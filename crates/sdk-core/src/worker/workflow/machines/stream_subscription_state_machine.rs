@@ -535,8 +535,8 @@ impl Replaying {
     }
 }
 
-/// The start of a read call, which is the same in each state. It replaces the call of a state that
-/// has one.
+/// The transitions that start a read call, which are the same in each state. If the state has an
+/// open call, the new call takes its place.
 trait StartRead: Sized {
     fn on_read(
         self,
