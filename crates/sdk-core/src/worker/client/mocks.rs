@@ -174,6 +174,7 @@ mockall::mock! {
         ) -> impl Future<Output = Result<RecordWorkerHeartbeatResponse>> + Send + 'b where 'a: 'b, Self: 'b;
 
         fn replace_connection(&self, new_connection: Connection);
+        fn connection(&self) -> Option<Connection>;
         fn capabilities(&self) -> Option<Capabilities>;
         fn workers(&self) -> Arc<ClientWorkerSet>;
         fn is_mock(&self) -> bool;

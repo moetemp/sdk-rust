@@ -23,7 +23,7 @@
 
 use super::store_response;
 use crate::worker::{
-    PollerBehavior, TaskPollers, Worker, WorkerConfig, WorkerVersioningStrategy,
+    PollError, PollerBehavior, TaskPollers, Worker, WorkerConfig, WorkerVersioningStrategy,
     client::WorkerClient,
 };
 use futures_util::{
@@ -295,6 +295,8 @@ impl ActivityNotifier {
             };
             tokio::join!(shut_down, self.poll_activity(&worker, &stop));
             worker.shutdown().await;
+            // Without this pause, a server that refuses each poll would get them in a fast loop.
+            let _ = tokio::time::timeout(MAX_RETRY_PAUSE, self.shutdown.cancelled()).await;
         }
     }
 
@@ -339,7 +341,17 @@ impl ActivityNotifier {
         let mut attempts = JoinSet::new();
         // The token that stops the current attempt.
         let mut attempt = CancellationToken::new();
-        while let Ok(task) = worker.poll_activity_task().await {
+        loop {
+            let task = match worker.poll_activity_task().await {
+                Ok(task) => task,
+                Err(PollError::ShutDown) => break,
+                // `Worker::shutdown` waits for a poll that returns `ShutDown`, so poll again.
+                Err(error) => {
+                    warn!(%error, store = %self.store, "The Stream notifier can't poll");
+                    stop.cancel();
+                    continue;
+                }
+            };
             match task.variant {
                 // Any client can start an Activity on this Task Queue, and this Worker runs only
                 // the notifier.
@@ -777,7 +789,11 @@ impl Notifiers {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{test_help::stream_store::MemoryStore, worker::client::mocks::mock_worker_client};
+    use crate::{
+        test_help::stream_store::MemoryStore,
+        worker::client::mocks::{MockManualWorkerClient, mock_manual_worker_client},
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use temporalio_streams::{
         proto::{ReadRecordsRequest, StreamWatch},
         record::StoreLimits,
@@ -785,11 +801,13 @@ mod tests {
 
     const MINUTE: Duration = Duration::from_secs(60);
 
-    fn notifier_with(store: &Arc<MemoryStore>) -> ActivityNotifier {
-        let mut client = mock_worker_client();
+    fn notifier_with(
+        store: &Arc<MemoryStore>,
+        mut client: MockManualWorkerClient,
+    ) -> ActivityNotifier {
         client
             .expect_describe_namespace()
-            .returning(|| Ok(Default::default()));
+            .returning(|| async { Ok(Default::default()) }.boxed());
         client.expect_connection().returning(|| None);
         let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
         ActivityNotifier::new(
@@ -811,7 +829,9 @@ mod tests {
         let store = MemoryStore::with_streams(&[]).await;
         store.have_no_watches();
         let start = Instant::now();
-        notifier_with(&store).wake_runs().await;
+        notifier_with(&store, mock_manual_worker_client())
+            .wake_runs()
+            .await;
         let ran = start.elapsed();
         assert!(ran >= MINUTE && ran <= MINUTE + MAX_RETRY_PAUSE, "{ran:?}");
         // The pauses grow, so a Store that comes back gets no burst of calls.
@@ -827,7 +847,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_notifier_gives_up_after_a_minute_of_failed_removals() {
         let store = MemoryStore::with_streams(&["s"]).await;
-        let notifier = notifier_with(&store);
+        let notifier = notifier_with(&store, mock_manual_worker_client());
         let watch = StreamWatch {
             // This id has no run, so the notifier removes the watch without a call to the server.
             id: "none".to_string(),
@@ -865,5 +885,36 @@ mod tests {
             ran >= MINUTE && ran <= MINUTE + 2 * REMOVE_TIMEOUT,
             "{ran:?}"
         );
+    }
+
+    // A Worker can shut down after the server refused the polls of its notifier. Until then, the
+    // notifier tries again with pauses, because an operator can fix the access.
+    //
+    // An integration test can't make the dev server refuse a poll.
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_shuts_down_after_a_refused_poll() {
+        let store = MemoryStore::with_streams(&[]).await;
+        let mut client = mock_manual_worker_client();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let polled = polls.clone();
+        client.expect_poll_activity_task().returning(move |_, _| {
+            polled.fetch_add(1, Ordering::Relaxed);
+            async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                Err(Status::permission_denied("No access"))
+            }
+            .boxed()
+        });
+        let notifier = Arc::new(notifier_with(&store, client));
+        let shutdown = async {
+            tokio::time::sleep(MINUTE).await;
+            notifier.shutdown.cancel();
+        };
+        let served = tokio::time::timeout(2 * MINUTE, notifier.clone().serve());
+        let (served, ()) = tokio::join!(served, shutdown);
+        served.expect("The notifier has to end");
+        // Each internal Worker makes two polls here, and a new one comes after 10 seconds.
+        let polls = polls.load(Ordering::Relaxed);
+        assert!((5..20).contains(&polls), "{polls} polls");
     }
 }
