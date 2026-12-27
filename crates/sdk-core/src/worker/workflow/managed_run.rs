@@ -299,6 +299,7 @@ impl ManagedRun {
         });
         if let Some(waiting) = self.waiting_on_la.as_mut() {
             waiting.hb_timeout_handle.abort();
+            waiting.deadline = None;
             waiting.heartbeat_timeout_pending = false;
         }
 
@@ -500,10 +501,10 @@ impl ManagedRun {
             return;
         };
         let deadline = task_deadline(&self.wfm.machines, wft.start_time, waiting.wft_timeout);
-        if waiting.deadline == deadline {
+        if waiting.deadline == Some(deadline) {
             return;
         }
-        waiting.deadline = deadline;
+        waiting.deadline = Some(deadline);
         waiting.hb_timeout_handle.abort();
         waiting.hb_timeout_handle = sink_heartbeat_timeout_start(
             self.wfm.machines.run_id.clone(),
@@ -1075,7 +1076,7 @@ impl ManagedRun {
                     hb_timeout_handle.abort();
                     self.waiting_on_la = Some(WaitingOnLAs {
                         wft_timeout,
-                        deadline,
+                        deadline: Some(deadline),
                         hb_timeout_handle,
                         // Keep this set until the replacement WFT arrives. If pending workflow
                         // jobs prevent this completion from being reported, the heartbeat still
@@ -1090,7 +1091,7 @@ impl ManagedRun {
                 } else {
                     self.waiting_on_la = Some(WaitingOnLAs {
                         wft_timeout,
-                        deadline,
+                        deadline: Some(deadline),
                         hb_timeout_handle: sink_heartbeat_timeout_start(
                             self.run_id().to_string(),
                             self.local_activity_request_sink.as_deref(),
@@ -1841,8 +1842,8 @@ fn task_deadline(
 /// Tracks the heartbeat while a workflow task has outstanding local activities.
 struct WaitingOnLAs {
     wft_timeout: Duration,
-    /// When the heartbeat timeout ends.
-    deadline: Instant,
+    /// When the heartbeat timeout ends. `None` if a new Workflow Task stopped it.
+    deadline: Option<Instant>,
     /// Can be used to abort heartbeat timeouts
     hb_timeout_handle: AbortHandle,
     /// Defers the heartbeat when lang must finish an outstanding activation before Core can safely
