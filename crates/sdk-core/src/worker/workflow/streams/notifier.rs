@@ -284,8 +284,8 @@ impl ActivityNotifier {
                 return;
             };
             let worker = Arc::new(worker);
-            // A shutdown or a Store outage cancels this token. In both cases, the next attempt has
-            // to run on another Worker.
+            // A shutdown, a Store outage or a refused poll cancels this token. In each case, the
+            // next attempt has to run on another Worker.
             let stop = CancellationToken::new();
             let shut_down = async {
                 tokio::select! {
@@ -294,10 +294,13 @@ impl ActivityNotifier {
                 }
                 worker.initiate_shutdown();
             };
-            tokio::join!(shut_down, self.poll_activity(&worker, &stop));
+            let ((), refused) = tokio::join!(shut_down, self.poll_activity(&worker, &stop));
             worker.shutdown().await;
-            // Without this pause, a server that refuses each poll would get them in a fast loop.
-            let _ = tokio::time::timeout(MAX_RETRY_PAUSE, self.shutdown.cancelled()).await;
+            if refused {
+                // Without this pause, a server that refuses each poll would get them in a fast
+                // loop.
+                let _ = tokio::time::timeout(MAX_RETRY_PAUSE, self.shutdown.cancelled()).await;
+            }
         }
     }
 
@@ -337,9 +340,14 @@ impl ActivityNotifier {
     }
 
     /// Runs the Activity tasks of `worker` until it has shut down. An attempt that can't go on
-    /// cancels `stop`.
-    async fn poll_activity(self: &Arc<Self>, worker: &Arc<Worker>, stop: &CancellationToken) {
+    /// cancels `stop`. Returns true if the server refused a poll.
+    async fn poll_activity(
+        self: &Arc<Self>,
+        worker: &Arc<Worker>,
+        stop: &CancellationToken,
+    ) -> bool {
         let mut attempts = JoinSet::new();
+        let mut refused = false;
         // The token that stops the current attempt.
         let mut attempt = CancellationToken::new();
         loop {
@@ -350,6 +358,7 @@ impl ActivityNotifier {
                 Err(error) => {
                     warn!(%error, store = %self.store, "The Stream notifier can't poll");
                     stop.cancel();
+                    refused = true;
                     continue;
                 }
             };
@@ -389,6 +398,7 @@ impl ActivityNotifier {
             }
         }
         attempts.join_all().await;
+        refused
     }
 
     /// Wakes runs until the attempt can't go on, and returns its result.
@@ -413,7 +423,7 @@ impl ActivityNotifier {
         let ended = tokio::select! {
             () = heartbeats => unreachable!(),
             () = cancelled.cancelled() => return ActivityExecutionResult::cancel_from_details(None),
-            () = stop.cancelled() => "The Worker shuts down".to_string(),
+            () = stop.cancelled() => "The Worker stops the notifier".to_string(),
             error = self.wake_runs() => {
                 warn!(%error, store = %self.store, "The Stream notifier moves to another Worker");
                 stop.cancel();
