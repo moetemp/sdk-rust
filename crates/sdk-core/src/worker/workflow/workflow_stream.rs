@@ -702,8 +702,7 @@ impl WFStream {
         }
         self.ended_stream_waits = true;
         let runs = self.runs.handles_mut();
-        runs.filter(|run| run.waits_for_records())
-            .filter_map(ManagedRun::check_more_activations)
+        runs.filter_map(ManagedRun::check_more_activations)
             .collect()
     }
 

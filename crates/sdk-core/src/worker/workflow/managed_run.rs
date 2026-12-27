@@ -433,10 +433,11 @@ impl ManagedRun {
             return Ok(None);
         }
 
-        if self.wft.is_none() {
+        let Some(wft) = &self.wft else {
             // It doesn't make sense to do workflow work unless we have a WFT
             return Ok(None);
-        }
+        };
+        let has_pending_queries = !wft.pending_queries.is_empty();
 
         if self.wfm.machines.streams().waits_for_recorded_reads() {
             // The replay goes on once the Store returned the Records.
@@ -445,7 +446,9 @@ impl ManagedRun {
 
         // The Store can have responded to a read while the last activation was outstanding.
         if !self.am_broken {
-            self.drive_stream_reads()?;
+            self.note_read_state(has_pending_queries);
+            self.wfm.machines.drive_stream_reads()?;
+            self.dispatch_store_requests();
         }
 
         if self.wfm.machines.activation_needed() && !self.am_broken {
@@ -471,17 +474,10 @@ impl ManagedRun {
                 run_id: self.run_id().to_string(),
             }))
         } else {
-            if !self.am_broken {
-                let has_pending_queries = self
-                    .wft
-                    .as_ref()
-                    .map(|wft| !wft.pending_queries.is_empty())
-                    .unwrap_or_default();
-                if has_pending_queries {
-                    return Ok(Some(ActivationOrAuto::ReadyForQueries(
-                        self.wfm.machines.get_wf_activation(),
-                    )));
-                }
+            if !self.am_broken && has_pending_queries {
+                return Ok(Some(ActivationOrAuto::ReadyForQueries(
+                    self.wfm.machines.get_wf_activation(),
+                )));
             }
             if self
                 .waiting_on_la
@@ -1164,30 +1160,13 @@ impl ManagedRun {
         };
     }
 
-    /// Starts Stream reads and queues their pages for the open Workflow Task. Call it while lang
-    /// has no activation.
-    fn drive_stream_reads(&mut self) -> Result<()> {
-        if let Some(wft) = &self.wft {
-            let query_waits = !wft.pending_queries.is_empty();
-            self.note_read_state(query_waits);
-            self.wfm.machines.drive_stream_reads()?;
-        }
-        self.dispatch_store_requests();
-        Ok(())
-    }
-
-    /// Returns true if lang has no activation and the open Workflow Task can wait for Records.
-    pub(super) fn waits_for_records(&self) -> bool {
-        self.wft.is_some()
-            && self.activation.is_none()
-            && !self.am_broken
-            && self.wfm.machines.stream_reads_limit().is_some()
-    }
-
+    /// Returns true if an eviction of the run has to wait for a read. Without that, two runs that
+    /// share one place in the cache can evict each other before any of their reads returns.
     fn eviction_waits_for_reads(&self) -> bool {
+        let machines = &self.wfm.machines;
         self.wft.is_some()
-            && (self.wfm.machines.streams().waits_for_recorded_reads()
-                || self.wfm.machines.stream_reads_delay_eviction())
+            && (machines.streams().waits_for_recorded_reads()
+                || (machines.other_local_work() == 0 && machines.stream_reads_hold_task()))
     }
 
     pub(super) fn heartbeat_timeout(&mut self) -> RunUpdateAct {

@@ -372,7 +372,7 @@ enum Work {
 pub(in crate::worker::workflow) struct WorkflowStreamState {
     /// The run's Producer ids. Each append fills in the Workflow Task that issued it.
     producer: WorkflowProducer,
-    runtimes: StreamRuntimes,
+    pub(in crate::worker::workflow) runtimes: StreamRuntimes,
     /// The Workflow Task whose activations the run is processing, from its started event in
     /// History. A live append uses it for its Producer.
     history_task: Option<WorkflowTask>,

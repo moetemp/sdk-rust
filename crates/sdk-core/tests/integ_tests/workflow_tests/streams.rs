@@ -126,7 +126,7 @@ pub(super) fn complete() -> Command {
     CompleteWorkflowExecution { result: None }.into()
 }
 
-pub(super) fn respond_to_update(id: &str, response: update_response::Response) -> Command {
+fn respond_to_update(id: &str, response: update_response::Response) -> Command {
     UpdateResponse {
         protocol_instance_id: id.to_string(),
         response: Some(response),

@@ -458,16 +458,10 @@ impl MemoryStore {
         self.changed();
     }
 
-    /// Returns no due watch until [`Self::release_watches`]. A test can then start the next
-    /// Workflow Task of a parked run itself.
+    /// Makes the Store return no due watch. A test can then start the next Workflow Task of a
+    /// parked run itself.
     pub fn hold_watches(&self) {
         self.state.lock().holds_watches = true;
-    }
-
-    /// Ends [`Self::hold_watches`].
-    pub fn release_watches(&self) {
-        self.state.lock().holds_watches = false;
-        self.changed();
     }
 
     /// Returns the request of each read, oldest first. It includes the reads that still wait.

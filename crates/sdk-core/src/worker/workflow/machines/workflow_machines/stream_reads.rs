@@ -317,7 +317,7 @@ impl WorkflowMachines {
         if !self.can_read_streams() || !matches!(end, None | Some(TaskEnd::Quiet)) {
             return Ok(());
         }
-        let limit = self.streams.reads.limit().unwrap_or(now);
+        let limit = self.streams.reads.limit.unwrap_or(now);
         let until = match end {
             Some(_) => now,
             // Something else keeps the Workflow Task open until its limit.
@@ -362,7 +362,8 @@ impl WorkflowMachines {
 
     fn extend_read_window(&mut self, mkey: MachineKey, now: Instant) {
         let store = &self.subscription(mkey).subscription().stream.store;
-        let window = self.streams.read_window(store).min(MAX_READ_WINDOW);
+        let window = self.streams.runtimes.settings(store).read_window;
+        let window = window.min(MAX_READ_WINDOW);
         self.streams.reads.extend_window(now + window);
     }
 
@@ -471,12 +472,6 @@ impl WorkflowMachines {
             })
     }
 
-    /// Returns true if an eviction of the run has to wait for a read. Without that, two runs that
-    /// share one place in the cache can evict each other before any of their reads returns.
-    pub(crate) fn stream_reads_delay_eviction(&self) -> bool {
-        self.other_local_work() == 0 && self.stream_reads_hold_task()
-    }
-
     /// Returns true if Workflow code still awaits Records after this Workflow Task, and neither a
     /// watch nor a due Timer starts the next Workflow Task.
     pub(super) fn stream_reads_need_next_task(&self) -> bool {
@@ -514,7 +509,7 @@ impl WorkflowMachines {
         if !self.can_read_streams() || self.awaited_subscriptions().is_empty() || holds_appends {
             return None;
         }
-        let limit = self.streams.reads.limit();
+        let limit = self.streams.reads.limit;
         // Other local work keeps the Workflow Task open, even if a Timer is due.
         let timer = self
             .next_held_timer()
@@ -534,11 +529,15 @@ impl WorkflowMachines {
         for mkey in self.stream_subscriptions.clone().into_values() {
             subscriptions.extend(self.subscription_mut(mkey).take_marker_entry());
         }
-        let data = StreamReadMarkerData {
+        if subscriptions.is_empty() {
+            return None;
+        }
+        let suggest_continue_as_new = self.streams.reads.reads_much();
+        self.streams.reads.suggests_continue_as_new |= suggest_continue_as_new;
+        Some(stream_read_marker(&StreamReadMarkerData {
             subscriptions,
-            suggest_continue_as_new: self.streams.reads.reads_much(),
-        };
-        (!data.subscriptions.is_empty()).then(|| stream_read_marker(&data))
+            suggest_continue_as_new,
+        }))
     }
 
     /// Returns true if the run can read a Stream for Workflow code now. The deliveries of a replay

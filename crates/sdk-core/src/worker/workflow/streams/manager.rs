@@ -385,7 +385,7 @@ struct Task {
     /// Maps the `seq` of each subscription that read to its last read call.
     reads: HashMap<u32, future::AbortHandle>,
     /// The read calls that wait for a response.
-    read_calls: FuturesUnordered<Abortable<BoxFuture<'static, (StreamKey, Outcome)>>>,
+    read_calls: FuturesUnordered<BoxFuture<'static, Option<(StreamKey, Outcome)>>>,
     /// The last page of each Stream that a replay read.
     replay_pages: HashMap<StreamKey, Arc<Mutex<ReplayPage>>>,
 }
@@ -406,7 +406,7 @@ impl Task {
                 Some((stream, response)) = self.calls.next() => self.responded(&stream, response),
                 Some(read) = self.read_calls.next() => {
                     // A read that the run stopped has no result.
-                    if let Ok((stream, outcome)) = read {
+                    if let Some((stream, outcome)) = read {
                         send(&self.local_tx, &self.run_id, self.id, &stream, outcome);
                     }
                 }
@@ -449,8 +449,8 @@ impl Task {
                     if let Some(replaced) = self.reads.insert(read.seq, abort) {
                         replaced.abort();
                     }
-                    let read = self.read(read).boxed();
-                    self.read_calls.push(Abortable::new(read, registration));
+                    let read = Abortable::new(self.read(read), registration);
+                    self.read_calls.push(read.map(Result::ok).boxed());
                 }
                 StreamCall::StopRead { seq } => {
                     if let Some(stopped) = self.reads.remove(&seq) {
@@ -458,9 +458,8 @@ impl Task {
                     }
                 }
                 StreamCall::ReadAgain(entry) => {
-                    let (_, registration) = future::AbortHandle::new_pair();
-                    let read = self.read_again(entry).boxed();
-                    self.read_calls.push(Abortable::new(read, registration));
+                    let read = self.read_again(entry);
+                    self.read_calls.push(read.map(Some).boxed());
                 }
                 StreamCall::EndReplay => self.replay_pages.clear(),
             }

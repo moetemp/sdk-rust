@@ -535,10 +535,9 @@ impl Replaying {
     }
 }
 
-#[derive(Debug, Default, Clone, derive_more::Display)]
-pub(super) struct Idle;
-
-impl Idle {
+/// The start of a read call, which is the same in each state. It replaces the call of a state that
+/// has one.
+trait StartRead: Sized {
     fn on_read(
         self,
         shared: &mut SharedState,
@@ -555,7 +554,17 @@ impl Idle {
     ) -> StreamSubscriptionMachineTransition<ReadingLast> {
         TransitionResult::commands([shared.read_call(limits)])
     }
+}
 
+impl StartRead for Idle {}
+impl StartRead for CaughtUp {}
+impl StartRead for Reading {}
+impl StartRead for Watched {}
+
+#[derive(Debug, Default, Clone, derive_more::Display)]
+pub(super) struct Idle;
+
+impl Idle {
     fn on_back_off(
         self,
         shared: &mut SharedState,
@@ -567,24 +576,6 @@ impl Idle {
 
 #[derive(Debug, Default, Clone, derive_more::Display)]
 pub(super) struct CaughtUp;
-
-impl CaughtUp {
-    fn on_read(
-        self,
-        shared: &mut SharedState,
-        limits: ReadLimits,
-    ) -> StreamSubscriptionMachineTransition<Reading> {
-        Idle.on_read(shared, limits)
-    }
-
-    fn on_read_last(
-        self,
-        shared: &mut SharedState,
-        limits: ReadLimits,
-    ) -> StreamSubscriptionMachineTransition<ReadingLast> {
-        Idle.on_read_last(shared, limits)
-    }
-}
 
 #[derive(Debug, Clone, derive_more::Display)]
 #[display("Reading")]
@@ -622,14 +613,6 @@ impl Reading {
         cause: StreamFailure,
     ) -> StreamSubscriptionMachineTransition<PageReady> {
         ReadingLast.on_back_off(shared, cause)
-    }
-
-    fn on_read_last(
-        self,
-        shared: &mut SharedState,
-        limits: ReadLimits,
-    ) -> StreamSubscriptionMachineTransition<ReadingLast> {
-        Idle.on_read_last(shared, limits)
     }
 
     fn on_cancel(self) -> StreamSubscriptionMachineTransition<Ended> {
@@ -677,16 +660,6 @@ impl ReadingLast {
 
 #[derive(Debug, Default, Clone, derive_more::Display)]
 pub(super) struct Watched;
-
-impl Watched {
-    fn on_read(
-        self,
-        shared: &mut SharedState,
-        limits: ReadLimits,
-    ) -> StreamSubscriptionMachineTransition<Reading> {
-        Idle.on_read(shared, limits)
-    }
-}
 
 #[derive(Debug, Clone, derive_more::Display)]
 #[display("PageReady")]

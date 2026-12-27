@@ -574,7 +574,7 @@ impl WorkflowMachines {
     }
 
     /// Returns [`Self::outstanding_local_work`] without the Stream reads.
-    fn other_local_work(&self) -> usize {
+    pub(crate) fn other_local_work(&self) -> usize {
         let flushes = self.stream_flushes.values();
         let pending = flushes.filter(|mk| {
             matches!(self.machine(**mk), Machines::StreamFlushMachine(m) if m.is_outstanding())
@@ -783,7 +783,7 @@ impl WorkflowMachines {
             available_internal_flags,
             history_size_bytes: self.history_size_bytes,
             continue_as_new_suggested: self.continue_as_new_suggested
-                || self.streams.reads.suggests_continue_as_new(),
+                || self.streams.reads.suggests_continue_as_new,
             deployment_version_for_current_task: deployment_version_for_current_task
                 .map(Into::into),
             last_sdk_version: (*self.observed_internal_flags)
@@ -1025,9 +1025,6 @@ impl WorkflowMachines {
             {
                 apply_wft_complete_data!(self, wtc);
             }
-            if let Some(data) = peeked_read_marker(event) {
-                self.streams.reads.marker_applied(&data?);
-            }
             if peeked_events.peek().is_none()
                 && let Some(wtc) = self
                     .last_history_from_server
@@ -1059,6 +1056,11 @@ impl WorkflowMachines {
             let markers = self
                 .streams
                 .take_peeked_markers(self.last_processed_event, last.event_id);
+            for (marker, _) in &markers {
+                if let PeekedMarker::Reads(data) = marker {
+                    self.streams.reads.suggests_continue_as_new |= data.suggest_continue_as_new;
+                }
+            }
             let markers = markers.into_iter().map(|(marker, replayed)| match marker {
                 PeekedMarker::Appends(data) => stream_marker(data, replayed),
                 PeekedMarker::Reads(data) => stream_read_marker(&data),

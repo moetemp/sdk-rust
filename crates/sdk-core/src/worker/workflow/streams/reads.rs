@@ -165,7 +165,7 @@ pub(in crate::worker::workflow) struct Reads {
     attempt: u32,
     /// When the live Workflow Task has to complete, if Workflow code awaits a subscription. `None`
     /// until the replay before it ends.
-    limit: Option<Instant>,
+    pub(in crate::worker::workflow) limit: Option<Instant>,
     /// The end of the read window. Until then, Core waits for a Record of a quiet Stream. The
     /// window goes on in the next Workflow Task if Core asked for that one. `None` means that it
     /// ended.
@@ -180,8 +180,8 @@ pub(in crate::worker::workflow) struct Reads {
     full: bool,
     /// What the run delivered so far, also in the replayed Workflow Tasks.
     total: ReadTotal,
-    /// A read marker in History suggests Continue-As-New.
-    suggests_continue_as_new: bool,
+    /// The read marker of an earlier Workflow Task suggests Continue-As-New.
+    pub(in crate::worker::workflow) suggests_continue_as_new: bool,
     /// Core made the last reads because of [`TaskEnd::Hurry`], and makes no other read in the
     /// Workflow Task until it delivers a page.
     pub(in crate::worker::workflow) made_last_reads: bool,
@@ -316,15 +316,6 @@ impl Reads {
         deliveries > SUGGESTED_DELIVERIES || records > SUGGESTED_RECORDS || bytes > SUGGESTED_BYTES
     }
 
-    /// Notes that the run applies the event of this read marker.
-    pub(in crate::worker::workflow) fn marker_applied(&mut self, data: &StreamReadMarkerData) {
-        self.suggests_continue_as_new |= data.suggest_continue_as_new;
-    }
-
-    pub(in crate::worker::workflow) fn suggests_continue_as_new(&self) -> bool {
-        self.suggests_continue_as_new
-    }
-
     /// Extends the read window to `until`, if it ends before that.
     pub(in crate::worker::workflow) fn extend_window(&mut self, until: Instant) {
         self.window = self.window.max(Some(until));
@@ -338,11 +329,6 @@ impl Reads {
     /// Returns the end of the read window if it isn't over.
     pub(in crate::worker::workflow) fn open_window(&self, now: Instant) -> Option<Instant> {
         self.window.filter(|until| now < *until)
-    }
-
-    /// Returns when the live Workflow Task has to complete.
-    pub(in crate::worker::workflow) fn limit(&self) -> Option<Instant> {
-        self.limit
     }
 
     /// Returns true if the live Workflow Task has to end now. See [`TaskEnd::Limit`].
@@ -502,11 +488,6 @@ impl WorkflowStreamState {
             *bytes > self.runtimes.settings(store).max_pending_append_bytes / 2
         };
         pending.into_iter().find(behind).map(|(store, _)| store)
-    }
-
-    /// Returns the length of the read window of `store`.
-    pub(in crate::worker::workflow) fn read_window(&self, store: &str) -> Duration {
-        self.runtimes.settings(store).read_window
     }
 
     /// Checks a new `SubscribeStream` command.

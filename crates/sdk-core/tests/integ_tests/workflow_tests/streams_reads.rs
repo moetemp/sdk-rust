@@ -125,6 +125,14 @@ fn cancel(seq: u32) -> Command {
     CancelStreamSubscription { seq }.into()
 }
 
+fn start_timer(seq: u32, time: Duration) -> Command {
+    StartTimer {
+        seq,
+        start_to_fire_timeout: Some(time.try_into().unwrap()),
+    }
+    .into()
+}
+
 /// Returns Workflow code that awaits subscription 1 to Stream `id`, and completes after it received
 /// the Record with the number `last`.
 fn reads_until(id: &str, last: u32) -> impl FnMut(&WorkflowActivation) -> Turn {
@@ -643,15 +651,7 @@ async fn a_record_that_the_last_read_finds_keeps_the_workflow_task_open() {
     LONG_WINDOW,
     1
 )]
-#[case::timer(
-    StartTimer {
-        seq: 1,
-        start_to_fire_timeout: Some(prost_types::Duration { seconds: 3600, nanos: 0 }),
-    }
-    .into(),
-    SHORT_WINDOW,
-    2
-)]
+#[case::timer(start_timer(1, Duration::from_secs(3600)), SHORT_WINDOW, 2)]
 #[tokio::test]
 async fn a_command_ends_the_wait_for_records_except_a_timer(
     #[case] command: Command,
@@ -1706,14 +1706,7 @@ fn waits_out_backoffs(last: u32) -> impl FnMut(&WorkflowActivation) -> Turn {
                 "init" => commands.push(subscribe(1, "s")),
                 "read 1" if matches!(reads([activation])[0].status, Some(Status::Backoff(_))) => {
                     timers += 1;
-                    let timer = StartTimer {
-                        seq: timers,
-                        start_to_fire_timeout: Some(prost_types::Duration {
-                            seconds: 1,
-                            nanos: 0,
-                        }),
-                    };
-                    commands.push(timer.into());
+                    commands.push(start_timer(timers, Duration::from_secs(1)));
                     awaits.clear();
                 }
                 _ => awaits = vec![1],
@@ -2120,14 +2113,6 @@ async fn a_wake_starts_the_local_activity_that_waits_since_the_replay(
         .await;
     let completed = count_of(&run.history().await, EventType::WorkflowTaskCompleted);
     assert_eq!(completed, tasks);
-}
-
-fn start_timer(seq: u32, time: Duration) -> Command {
-    StartTimer {
-        seq,
-        start_to_fire_timeout: Some(time.try_into().unwrap()),
-    }
-    .into()
 }
 
 // A Timer that limits a read fires at the time that Workflow code asked for, although its command
