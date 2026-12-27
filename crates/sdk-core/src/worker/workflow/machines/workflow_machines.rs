@@ -2478,11 +2478,13 @@ impl WFTResponsePreview<'_> {
     /// True if the response would have no commands or Stream markers, and all its messages reject
     /// updates.
     pub(crate) fn only_rejects_updates(&self) -> bool {
+        let messages = self.me.message_outbox.iter();
+        let mut messages = messages.chain(&self.me.wake_rejections).peekable();
         !self.me.has_reportable_commands()
             && !self.me.streams.needs_completion_markers()
             && !self.me.has_read_marker()
-            && !self.me.message_outbox.is_empty()
-            && self.me.message_outbox.iter().all(|m| {
+            && messages.peek().is_some()
+            && messages.all(|m| {
                 m.body
                     .as_ref()
                     .is_some_and(|b| b.type_url == REJECTION_TYPE_URL)
