@@ -99,6 +99,12 @@ impl WorkflowMachines {
                 self.extend_read_window(mkey, Instant::now());
             }
         }
+        // Workflow code can cancel its last subscription before the Workflow Task completes.
+        if self.has_stream_subscriptions() {
+            for timer in self.held_timers.values_mut() {
+                timer.beside_read = true;
+            }
+        }
         Ok(())
     }
 
@@ -423,13 +429,11 @@ impl WorkflowMachines {
         timers.map(|timer| timer.issued_at + timer.time).min()
     }
 
-    /// Subtracts from each held Timer the time that its command waited. The Timer then fires at the
-    /// time that Workflow code asked for.
+    /// Subtracts from each Timer that waited beside a read the time that its command waited. The
+    /// Timer then fires at the time that Workflow code asked for.
     pub(super) fn shorten_held_timers(&mut self) {
-        let held_timers = std::mem::take(&mut self.held_timers);
-        if !self.has_stream_subscriptions() {
-            return;
-        }
+        let mut held_timers = std::mem::take(&mut self.held_timers);
+        held_timers.retain(|_, timer| timer.beside_read);
         for command in &mut self.commands {
             let Some(timer) = held_timers.get(&command.machine) else {
                 continue;

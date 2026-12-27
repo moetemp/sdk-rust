@@ -2107,6 +2107,37 @@ async fn a_timer_is_on_time_after_the_store_made_room() {
     assert!(held < Duration::from_secs(5), "{held:?}");
 }
 
+// A Timer is on time too if Workflow code cancels its last subscription before the Workflow Task
+// completes. The subscription held the command of the Timer until then.
+//
+// A Local Activity keeps the Workflow Task open. It ends after the first read waited for the whole
+// read window, so the Timer waited for at least that time.
+#[tokio::test]
+async fn a_timer_is_on_time_after_a_cancelled_read() {
+    let (store, run) =
+        start_with_window("read_timer_cancel", &["s"], SHORT_WINDOW, TASK_TIMEOUT).await;
+    let time = Duration::from_secs(60);
+    step(&run.lang, |_| {
+        let commands = [subscribe(1, "s"), start_timer(1, time), local_activity(1)];
+        turn(commands, [1])
+    })
+    .await;
+    let (_, task_token) = run.next_local_activity().await;
+    store.wait_until(|store| store.reads().len() == 2).await;
+    let result = ActivityExecutionResult::ok(Payload::default());
+    run.end_local_activity(task_token, result).await;
+    step(&run.lang, |_| turn([cancel(1)], [])).await;
+
+    run.wait_for_events(EventType::TimerStarted, 1).await;
+    let events = run.history().await.events;
+    let started = events.into_iter().find_map(|event| match event.attributes {
+        Some(Attributes::TimerStartedEventAttributes(timer)) => timer.start_to_fire_timeout,
+        _ => None,
+    });
+    let left: Duration = started.unwrap().try_into().unwrap();
+    assert!(left <= time - SHORT_WINDOW, "{left:?}");
+}
+
 // A run keeps the order of its appends if a wake starts its Workflow Task after an eviction.
 //
 // Append 1 is still pending when the run leaves the cache. The next Workflow Task has only the

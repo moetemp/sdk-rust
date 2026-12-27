@@ -230,6 +230,9 @@ pub(crate) struct WorkflowMachines {
 struct HeldTimer {
     issued_at: Instant,
     time: Duration,
+    /// The run had a Stream subscription while the command waited. Core shortens only such a Timer,
+    /// so nothing changes for a run without reads.
+    beside_read: bool,
 }
 
 #[derive(Debug)]
@@ -1853,7 +1856,12 @@ impl WorkflowMachines {
                         && let Some(Ok(time)) = time.map(TryInto::try_into)
                     {
                         let issued_at = Instant::now();
-                        self.held_timers.insert(mkey, HeldTimer { issued_at, time });
+                        let timer = HeldTimer {
+                            issued_at,
+                            time,
+                            beside_read: false,
+                        };
+                        self.held_timers.insert(mkey, timer);
                     }
                 }
                 WFCommandVariant::UpsertSearchAttributes(attrs) => {
