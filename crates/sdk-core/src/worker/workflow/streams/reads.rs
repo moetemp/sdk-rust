@@ -96,9 +96,12 @@ const MAX_MARKER_BYTES: usize = 1024 * 1024;
 /// Stream.
 const DELIVERY_BYTES: usize = 200;
 
-/// The part of the Workflow Task timeout that the reads get at least. A long replay can end after
-/// the heartbeat, and without this time, no such Workflow Task would deliver a page.
-const MIN_TIME_FRACTION: f32 = 0.1;
+/// The part of the Workflow Task timeout that the reads get after a long replay. The replay can end
+/// after the heartbeat, and without this time, no such Workflow Task would deliver a page.
+const MIN_TIME_FRACTION: f64 = 0.1;
+/// The part of the Workflow Task timeout after which the reads end in any case. The server refuses
+/// a completion that comes after the timeout.
+const MAX_LIMIT_FRACTION: f64 = 0.9;
 
 /// The limits of a Workflow Task whose last attempt failed or timed out. Reads can be the reason,
 /// for example if Workflow code needs too long for a page. So the retry records its progress
@@ -270,7 +273,9 @@ impl Reads {
         };
         let limit = timeout.map_or(limit, |timeout| {
             let heartbeat = received_at + timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION);
-            limit.min(heartbeat.max(now + timeout.mul_f32(MIN_TIME_FRACTION)))
+            let after_replay = now + timeout.mul_f64(MIN_TIME_FRACTION);
+            let latest = received_at + timeout.mul_f64(MAX_LIMIT_FRACTION);
+            limit.min(heartbeat.max(after_replay).min(latest))
         });
         self.limit = Some(limit);
         self.delivered = false;
@@ -536,5 +541,35 @@ impl WorkflowStreamState {
             max_records: max_records as i32,
             max_bytes: max_bytes as i64,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The reads of a Workflow Task end early enough for its completion, also after a long replay.
+    // If Core went on until the timeout, the server would refuse the completion, and the next
+    // attempt would replay and read everything again.
+    //
+    // The timeout is 10 seconds. A dev server test can't end a replay at an exact time.
+    #[test]
+    fn a_long_replay_leaves_time_for_the_completion() {
+        let received_at = Instant::now();
+        let limit_after = |replay: u64| {
+            let mut reads = Reads::default();
+            reads.task_received(received_at, 1);
+            let now = received_at + Duration::from_millis(replay);
+            assert!(reads.task_went_live(now, Some(Duration::from_secs(10))));
+            let limit = reads.limit.unwrap() - received_at;
+            (limit.as_millis(), reads.at_limit(now))
+        };
+        // Without a long replay, the limit is the heartbeat.
+        assert_eq!(limit_after(1000), (8000, false));
+        assert_eq!(limit_after(7500), (8500, false));
+        assert_eq!(limit_after(8500), (9000, false));
+        assert_eq!(limit_after(8900), (9000, false));
+        // It's too late to read in this Workflow Task.
+        assert_eq!(limit_after(9200), (9000, true));
     }
 }
