@@ -13,6 +13,7 @@ use assert_matches::assert_matches;
 use futures_util::future;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
 use std::{
+    array,
     collections::{BTreeMap, HashMap},
     mem,
     ops::Deref,
@@ -927,6 +928,10 @@ struct RandomReader {
     last_seq: u32,
     open: BTreeMap<u32, &'static str>,
     awaited: Vec<u32>,
+    /// The time of each Timer that the code started, by its `seq`.
+    timers: BTreeMap<u32, Duration>,
+    /// The `seq` of the last Timer, until it fires or the code cancels it.
+    last_timer: Option<u32>,
     /// Where a new subscription can start. Each page that the Workflow receives adds the offset of
     /// its last Record.
     offsets: Vec<(&'static str, Vec<u8>)>,
@@ -940,6 +945,8 @@ impl RandomReader {
             last_seq: 0,
             open: BTreeMap::new(),
             awaited: vec![],
+            timers: BTreeMap::new(),
+            last_timer: None,
             offsets: vec![("s", vec![]), ("t", vec![]), ("missing", vec![])],
         }
     }
@@ -970,6 +977,9 @@ impl RandomReader {
                         self.open.remove(&read.seq);
                     }
                 },
+                Job::FireTimer(timer) => {
+                    self.last_timer.take_if(|last| *last == timer.seq);
+                }
                 _ => {}
             }
             only_rejects = false;
@@ -1002,15 +1012,16 @@ impl RandomReader {
         if self.rng.random_bool(0.2) {
             commands.extend([append(seq, "out"), flush(seq, "out")]);
         }
-        if self.rng.random_bool(0.2) {
-            let timer = StartTimer {
-                seq,
-                start_to_fire_timeout: Some(prost_types::Duration {
-                    seconds: 0,
-                    nanos: 1_000_000,
-                }),
-            };
-            commands.push(timer.into());
+        if self.rng.random_bool(0.3)
+            && let Some(seq) = self.last_timer.take()
+        {
+            commands.push(CancelTimer { seq }.into());
+        }
+        if self.rng.random_bool(0.3) {
+            let time = Duration::from_millis(self.rng.random_range(1..60));
+            commands.push(start_timer(seq, time));
+            self.timers.insert(seq, time);
+            self.last_timer = Some(seq);
         }
         let rng = &mut self.rng;
         let open = self.open.keys().copied();
@@ -1021,17 +1032,17 @@ impl RandomReader {
 
 // A replay delivers the same results in the same activations as the first run, for random Workflow
 // code. The code opens and cancels subscriptions to three Streams, awaits some of them, appends,
-// flushes and starts Timers.
+// flushes, and starts and cancels Timers.
 //
-// - While the code runs, clients append Records and send Updates. The code rejects half of the
-//   Updates, and those leave no event.
+// - While the code runs, clients append Records, and send Signals and Updates. The code rejects
+//   half of the Updates, and those leave no event.
 // - The Worker evicts the run many times. After each eviction, the replay gives the same
 //   activations as before it.
 // - A replay Worker gives them again at the end. It leaves no watch in the Store, and it reads
 //   several pages in one call.
 #[tokio::test]
 async fn a_replay_repeats_the_reads_of_random_workflow_code() {
-    let ran = (0..8).map(|seed| async move {
+    let ran = (0..16).map(|seed| async move {
         let streams = ["s", "t", "out"];
         let name = format!("read_replay_{seed}");
         let window = Duration::from_millis(20);
@@ -1046,8 +1057,11 @@ async fn a_replay_repeats_the_reads_of_random_workflow_code() {
                 if rng.random_bool(0.2) {
                     run.core.request_workflow_eviction(&run.run_id);
                 }
+                // The last Signal or Update fails, because the Workflow ends.
+                if rng.random_bool(0.2) {
+                    let _ = run.try_signal("go").await;
+                }
                 let update = ["accept", "reject"][rng.random_range(0..2)];
-                // The last one fails, because the Workflow ends.
                 let _ = run.update(&format!("{update} {number}")).await;
             }
         };
@@ -1082,11 +1096,25 @@ async fn a_replay_repeats_the_reads_of_random_workflow_code() {
             () = clients => unreachable!(),
         };
 
-        for activation in lives.iter().flatten().chain(&last) {
+        let has = |activation: &WorkflowActivation, kind| {
             let jobs = summary(activation);
-            let has = |kind| jobs.iter().any(|job| job.starts_with(kind));
-            assert!(!(has("update") && has("read")), "{jobs:?}");
+            jobs.iter().filter(|job| job.starts_with(kind)).count()
+        };
+        let all = lives.iter().flatten().chain(&last);
+        for activation in all {
+            let jobs = (has(activation, "update"), has(activation, "read"));
+            assert!(jobs.0 == 0 || jobs.1 == 0, "{activation}");
         }
+        let shared = last.iter().filter(|&next| has(next, "read") > 1).count();
+        // The page could have come with the Update, because both are in the same Workflow Task.
+        let waited = last.windows(2).filter(|pair| {
+            let [update, page] = pair else {
+                return false;
+            };
+            let same_task = update.history_length == page.history_length;
+            same_task && has(update, "update") > 0 && has(page, "read") > 0
+        });
+        let waited = waited.count();
         let last = repeated(&last);
         for live in &lives {
             // An eviction can come before the end.
@@ -1100,19 +1128,31 @@ async fn a_replay_repeats_the_reads_of_random_workflow_code() {
         assert_repeats(&repeated(&replayed), &last);
         let calls = store.reads().split_off(calls);
         assert!(calls.iter().all(|call| call.watch.is_none()));
-        let (pages, calls) = (pages(&replayed).len(), calls.len());
-        println!(
-            "seed {seed}: {} evictions, {pages} pages, {calls} calls",
-            lives.len()
-        );
-        (lives.len(), pages, calls)
+        let shortened = history
+            .events
+            .iter()
+            .filter(|event| match &event.attributes {
+                Some(Attributes::TimerStartedEventAttributes(timer)) => {
+                    let time = timer.start_to_fire_timeout.unwrap().try_into();
+                    let seq = timer.timer_id.parse().unwrap();
+                    Ok(code.timers[&seq]) != time
+                }
+                _ => false,
+            });
+        let pages = pages(&replayed).len();
+        let shortened = shortened.count();
+        [lives.len(), pages, calls.len(), shared, waited, shortened]
     });
     let ran = future::join_all(ran).await;
-    let evictions: usize = ran.iter().map(|(evictions, ..)| evictions).sum();
-    let pages: usize = ran.iter().map(|(_, pages, _)| pages).sum();
-    let calls: usize = ran.iter().map(|(.., calls)| calls).sum();
-    assert!(evictions > 0);
+    let [evictions, pages, calls, shared, waited, shortened] =
+        array::from_fn(|count| ran.iter().map(|run| run[count]).sum::<usize>());
+    println!("{ran:?}");
     assert!(calls < pages, "{calls} calls for {pages} pages");
+    // The test is only worth something if the runs got into these cases.
+    assert!(evictions > 0);
+    assert!(shared > 0, "no activation had the pages of two reads");
+    assert!(waited > 0, "no page waited for an Update");
+    assert!(shortened > 0, "no Timer waited for a read");
 }
 
 // If the Stream doesn't have the Records of the first run any more, the replay fails the Workflow

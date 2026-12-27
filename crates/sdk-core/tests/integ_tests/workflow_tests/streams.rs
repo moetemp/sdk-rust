@@ -18,7 +18,8 @@ use std::{
 use temporalio_client::{
     Client, NamespacedClient, UntypedQuery, UntypedSignal, UntypedUpdate, UntypedWorkflow,
     UntypedWorkflowHandle, WorkflowExecuteUpdateOptions, WorkflowFetchHistoryOptions,
-    WorkflowQueryOptions, WorkflowSignalOptions, errors::WorkflowUpdateError,
+    WorkflowQueryOptions, WorkflowSignalOptions,
+    errors::{WorkflowInteractionError, WorkflowUpdateError},
     grpc::WorkflowService,
 };
 use temporalio_common::{
@@ -385,11 +386,14 @@ impl TestRun {
     }
 
     pub(super) async fn signal(&self, name: &str) {
+        self.try_signal(name).await.unwrap();
+    }
+
+    /// Sends Signal `name`. Fails if the Workflow has ended.
+    pub(super) async fn try_signal(&self, name: &str) -> Result<(), WorkflowInteractionError> {
         let options = WorkflowSignalOptions::default();
-        self.handle
-            .signal(UntypedSignal::new(name), RawValue::empty(), options)
-            .await
-            .unwrap();
+        let signal = UntypedSignal::new(name);
+        self.handle.signal(signal, RawValue::empty(), options).await
     }
 
     /// Sends Update `name`, which is also its id, and waits for its result.
