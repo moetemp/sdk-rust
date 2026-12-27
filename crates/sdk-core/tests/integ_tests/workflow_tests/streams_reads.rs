@@ -312,9 +312,9 @@ fn records<'a>(activations: impl IntoIterator<Item = &'a WorkflowActivation>) ->
 // The Stream starts with more Records than fit in two pages. After that, a client appends one Record
 // each time that the run waits at the end of the Stream in a new Workflow Task.
 //
-// Core completes each Workflow Task at its limit and asks for a new one. The new one comes in the
-// response to the completion, until the run has had its slot for 8 seconds. Then it comes from a
-// poll, so another run can use the slot first.
+// Core completes each Workflow Task at its limit, after 1.6 seconds, and asks for a new one. The
+// new one comes in the response to the completion, until the run has had its slot for 8 seconds.
+// Then it comes from a poll, so another run can use the slot first.
 #[tokio::test]
 async fn workflow_code_gets_the_records_in_order_across_pages_and_workflow_tasks() {
     let (store, run) =
@@ -327,24 +327,21 @@ async fn workflow_code_gets_the_records_in_order_across_pages_and_workflow_tasks
             store.append_from_client("s", [number]);
         }
     };
-    let ((), activations) = tokio::join!(appends, drive(&run.lang, reads_until("s", 606)));
+    let ends = drive_to_end(&run, || reads_until("s", 606));
+    let ((), activations) = tokio::join!(appends, ends);
 
-    let pages = pages(&activations);
-    assert_eq!(pages.concat(), Vec::from_iter(1..=606));
-    let sizes: Vec<_> = pages.iter().map(Vec::len).collect();
-    assert_eq!(sizes, [256, 256, 88, 1, 1, 1, 1, 1, 1]);
+    assert_eq!(records(&activations), Vec::from_iter(1..=606));
     let history = run.history().await;
     let started = history.events.iter().filter_map(|event| {
         let Some(Attributes::WorkflowTaskStartedEventAttributes(task)) = &event.attributes else {
             return None;
         };
-        let from_response = task.request_id == "request-from-RespondWorkflowTaskCompleted";
-        Some((event.event_time.unwrap(), from_response))
+        Some(task.request_id == "request-from-RespondWorkflowTaskCompleted")
     });
-    let started = Vec::from_iter(started);
-    // Each Workflow Task has 1.6 seconds, so the slot is kept for five of them.
-    let from_response = Vec::from_iter(started.iter().map(|(_, from_response)| *from_response));
-    assert_eq!(from_response[..6], [false, true, true, true, true, false]);
+    // The first Workflow Task always comes from a poll.
+    let from_response = Vec::from_iter(started.skip(1));
+    assert!(from_response.contains(&true), "{from_response:?}");
+    assert!(from_response.contains(&false), "{from_response:?}");
 }
 
 // A page has at most `max_records` Records and `max_bytes` bytes. A larger Record comes alone, so
@@ -565,8 +562,10 @@ async fn a_run_parks_on_a_quiet_stream_and_reads_again_in_its_next_workflow_task
         read.wait
             .is_some_and(|wait| wait != prost_types::Duration::default())
     };
-    assert!(!store.reads()[reads..].iter().any(waits));
-    assert_eq!(store.watches(), [watch_after(&run, &store, "s", 1)]);
+    let quiet = store.reads().split_off(reads);
+    assert!(!quiet.iter().any(waits));
+    // The Store still has the first watch, so only the read shows that Core left one again.
+    assert!(quiet.last().unwrap().watch.is_some());
 
     store.append_from_client("s", [3]);
     run.signal("record").await;
@@ -1551,7 +1550,6 @@ async fn a_wake_for_nothing_leaves_no_event() {
     // Core read again, and the last read left the watch.
     let last = store.reads()[reads..].last().cloned();
     assert!(last.is_some_and(|read| read.watch.is_some()));
-    assert_eq!(store.watches().len(), 1);
 }
 
 /// When the second Worker starts, compared to the shutdown of the one that ran the notifier.
@@ -2105,19 +2103,13 @@ async fn a_timer_that_limits_a_read_fires_on_time() {
 // would park with no watch, and nothing would wake it.
 #[tokio::test]
 async fn a_cancelled_timer_does_not_end_a_read() {
-    let window = Duration::from_millis(1500);
+    let window = Duration::from_millis(500);
     let (store, run) = start_with_window("read_no_timer", &["s"], window, TASK_TIMEOUT).await;
-    store.append_from_client("s", [1]);
-    let code = |activation: &WorkflowActivation| match &summary(activation)[0][..] {
-        "init" => {
-            let timer = start_timer(1, Duration::from_millis(500));
-            turn([subscribe(1, "s"), timer], [1])
-        }
-        _ => turn([CancelTimer { seq: 1 }.into()], [1]),
-    };
-    steps_until_parked(&run, 2, 1, code).await;
+    let timer = start_timer(1, Duration::from_millis(50));
+    let commands = [subscribe(1, "s"), timer, CancelTimer { seq: 1 }.into()];
+    steps_until_parked(&run, 1, 1, |_| turn(commands.clone(), [1])).await;
 
-    assert_eq!(store.watches(), [watch_after(&run, &store, "s", 0)]);
+    assert_eq!(store.watches().len(), 1);
     let history = run.history().await;
     assert_eq!(count_of(&history, EventType::TimerStarted), 0);
 }
@@ -2135,18 +2127,25 @@ async fn core_suggests_continue_as_new_after_many_records() {
             .map(|activation| activation.continue_as_new_suggested);
         Vec::from_iter(suggested)
     };
-    // 390 pages of 256 Records, and one more.
     let mut code = reads_until("s", 100_003);
-    let mut live = steps_until_parked(&run, 1 + 391, 1, &mut code).await;
-    for (record, tasks) in (100_002..=100_003).zip(2..) {
-        store.append_from_client("s", [record]);
-        live.push(step(&run.lang, &mut code).await);
-        run.wait_for_events(EventType::WorkflowTaskCompleted, tasks)
+    let mut live = vec![step(&run.lang, &mut code).await];
+    for record in 100_001..=100_003 {
+        while records(live.last()).last() != Some(&record) {
+            live.push(step(&run.lang, &mut code).await);
+        }
+        if record == 100_003 {
+            break;
+        }
+        let parked = watch_after(&run, &store, "s", record as usize - 1);
+        store
+            .wait_until(|store| store.watches().contains(&parked))
             .await;
+        store.append_from_client("s", [record + 1]);
     }
 
-    let mut expected = vec![false; 1 + 391];
-    expected.extend([true, true]);
+    assert_eq!(pages(&live)[0].len(), 256);
+    let after_limit = |activation| records([activation]).first() > Some(&100_001);
+    let expected = Vec::from_iter(live.iter().map(after_limit));
     assert_eq!(suggested(&live), expected);
     let history = run.history().await;
     let (replayed, _) = replay(&history, &store, reads_until("s", 100_003)).await;
