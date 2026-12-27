@@ -498,8 +498,10 @@ impl ActivityNotifier {
         let (namespace, identity) = (self.namespace.clone(), self.client.identity());
         let id = watch.id.clone();
         // The Store can send the watch again while the server still has the wake. The same id makes
-        // both one Update.
+        // both one Update. The hash has the name of the Store, because a run can wait on two Stores
+        // for a Stream with the same id and offset, and each notifier needs its own wake.
         let update_id = hash([
+            self.store.as_bytes(),
             id.as_bytes(),
             watch.stream_id.as_bytes(),
             &watch.after_offset,
