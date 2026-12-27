@@ -109,7 +109,8 @@ const MAX_WAKES: usize = 100;
 /// How long the server has for the response to a wake Update. The server responds after at most 20
 /// seconds, even if no Worker handled the Update.
 const WAKE_TIMEOUT: Duration = Duration::from_secs(30);
-/// How often the notifier sends a wake if no Worker handles it. A run whose Workers are gone would
+/// How many times the notifier sends a wake if no Worker handles it. A run whose Workers are gone
+/// would
 /// keep one of the [`MAX_WAKES`] places otherwise.
 const MAX_WAKE_CALLS: usize = 2;
 
@@ -715,8 +716,8 @@ impl Wakes {
         self.calls.spawn(async move { (id, wake.await) });
     }
 
-    /// Returns the watches that the notifier has to remove after a wake `ended`. The Store sends
-    /// the watches of a wake that failed again.
+    /// Returns the watches that the notifier has to remove after a wake `ended`. If the wake
+    /// failed, the Store sends its watches again.
     fn ended(
         &mut self,
         notifier: &ActivityNotifier,
@@ -781,9 +782,8 @@ mod tests {
     use temporalio_streams::record::StoreLimits;
 
     // If the Store can't send a watch to a Worker, that Worker gives the notifier up after a
-    // minute. Without
-    // that, it would keep the Activity with its heartbeats, and no run of the Task Queue would
-    // wake.
+    // minute. Without that, it would keep the Activity with its heartbeats, and no run of the Task
+    // Queue would wake.
     //
     // An integration test would have to wait for the minute.
     #[tokio::test(start_paused = true)]

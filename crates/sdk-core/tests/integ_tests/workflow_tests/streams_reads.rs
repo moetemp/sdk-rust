@@ -1717,6 +1717,30 @@ async fn a_record_that_comes_during_a_wake_does_not_wait() {
     }
 }
 
+// A run can wait on two Stores. Each one has a separate notifier, and both can wake the run.
+#[tokio::test]
+async fn both_stores_of_a_worker_wake_a_run() {
+    let stores = [
+        MemoryStore::with_streams(&["s"]).await,
+        MemoryStore::with_streams(&["s"]).await,
+    ];
+    let settings = StreamSettings::builder().read_window(SHORT_WINDOW).build();
+    let runtimes = runtimes([(STORE, stores[0].clone()), ("other", stores[1].clone())]);
+    let starter = starter("read_two_stores", runtimes.with_settings(settings));
+    let run = ReadRun::new(TestRun::start(starter).await);
+    let commands = [subscribe(1, "s"), subscribe_to("other", 2, "s").into()];
+    step(&run.lang, |_| turn(commands, [1, 2])).await;
+    for (store, read) in [(&stores[1], "read 2"), (&stores[0], "read 1")] {
+        let parked = |store: &MemoryStore| store.watches().len() == 1;
+        stores[0].wait_until(parked).await;
+        stores[1].wait_until(parked).await;
+        store.append_from_client("s", [1]);
+        let woken = step(&run.lang, |_| turn([], [1, 2])).await;
+        assert_eq!(summary(&woken), [read]);
+    }
+    assert_ne!(stores[0].due_calls(), stores[1].due_calls());
+}
+
 // One append can wake more runs than the notifier wakes at the same time.
 #[tokio::test]
 async fn an_append_wakes_all_runs_that_wait_for_it() {
