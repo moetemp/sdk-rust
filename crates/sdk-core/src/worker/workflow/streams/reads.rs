@@ -94,9 +94,6 @@ const MAX_TASK_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum size of the read marker of a Workflow Task. It's far below the 4 MiB that the server
 /// accepts for a completion, because the commands of Workflow code go in it too.
 const MAX_MARKER_BYTES: usize = 1024 * 1024;
-/// The approximate size of a delivery in a read marker, without its message and the ids of the
-/// Stream.
-const DELIVERY_BYTES: usize = 200;
 
 /// The part of the Workflow Task timeout that the reads get after a long replay. Without this time,
 /// a Workflow Task whose replay ends after the heartbeat would deliver no page.
@@ -212,7 +209,7 @@ pub(in crate::worker::workflow) struct PageSize {
     pub(in crate::worker::workflow) records: usize,
     /// The size of the Records.
     pub(in crate::worker::workflow) bytes: usize,
-    /// The size of the message and the ids that the read marker has for the page.
+    /// The size of the JSON that the page adds to the read marker.
     pub(in crate::worker::workflow) marker_bytes: usize,
 }
 
@@ -290,7 +287,7 @@ impl Reads {
     /// The Workflow Task then ends, and the next one delivers the page.
     pub(in crate::worker::workflow) fn count_page(&mut self, size: PageSize) -> bool {
         let bytes = self.bytes + size.bytes;
-        let marker_bytes = self.marker_bytes + size.marker_bytes + DELIVERY_BYTES;
+        let marker_bytes = self.marker_bytes + size.marker_bytes;
         if self.delivered && (bytes > MAX_TASK_BYTES || marker_bytes > MAX_MARKER_BYTES) {
             self.full = true;
             return false;

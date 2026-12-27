@@ -20,9 +20,11 @@ use crate::worker::workflow::{
     },
 };
 use prost::Message;
+use serde::Serialize;
 use std::time::{Duration, Instant, SystemTime};
 use temporalio_common::protos::{
     coresdk::{
+        AsJsonPayloadExt,
         external_data::{
             StreamFailure, StreamReadBackoffData, StreamReadDelivery, StreamReadEntry,
             stream_read_delivery,
@@ -47,6 +49,9 @@ const MAX_RETRY_PAUSE: Duration = Duration::from_secs(1);
 /// the maximum.
 const FIRST_BACKOFF: Duration = Duration::from_secs(10);
 const MAX_BACKOFF: Duration = Duration::from_secs(5 * 60);
+/// The maximum size of the numbers and field names that a delivery adds to the JSON of a read
+/// marker. It includes the hash of the subscription and the fields around the subscriptions.
+const DELIVERY_BYTES: usize = 256;
 
 fsm! {
     pub(super) name StreamSubscriptionMachine;
@@ -248,18 +253,21 @@ impl StreamSubscriptionMachine {
         let StreamSubscriptionMachineState::PageReady(PageReady(page)) = self.state() else {
             return None;
         };
-        let stream = &self.shared_state.subscription.stream;
-        let ids = stream.id.len() + stream.store.len();
-        let (records, message): (&[_], _) = match page {
+        let shared = &self.shared_state;
+        let entry = match shared.delivered {
+            Some(_) => 0,
+            None => json_size(&marker_entry(&shared.subscription)),
+        };
+        let (records, result): (&[_], _) = match page {
             Page::Records(records) => (records, 0),
-            Page::Refused(failure) => (&[], failure.message.len()),
-            Page::Backoff(backoff) => (&[], backoff.encoded_len()),
+            Page::Refused(failure) => (&[], json_size(failure)),
+            Page::Backoff(backoff) => (&[], json_size(backoff)),
         };
         let bytes = records.iter().map(Message::encoded_len).sum();
         Some(PageSize {
             records: records.len(),
             bytes,
-            marker_bytes: ids + message,
+            marker_bytes: DELIVERY_BYTES + entry + result,
         })
     }
 
@@ -376,17 +384,9 @@ impl SharedState {
         records: &[StreamRecord],
         result: stream_read_delivery::Result,
     ) {
-        let subscription = &self.subscription;
-        let (entry, hash) = self.delivered.get_or_insert_with(|| {
-            let entry = StreamReadEntry {
-                seq: subscription.seq,
-                stream_id: subscription.stream.id.clone(),
-                store: subscription.stream.store.clone(),
-                after_offset: subscription.after_offset.clone(),
-                ..Default::default()
-            };
-            (entry, RecordHash::default())
-        });
+        let (entry, hash) = self
+            .delivered
+            .get_or_insert_with(|| (marker_entry(&self.subscription), RecordHash::default()));
         records.iter().for_each(|record| hash.add(record));
         entry.deliveries.push(StreamReadDelivery {
             activation_index: delivery.activation_index,
@@ -451,6 +451,24 @@ impl SharedState {
             cause: Some(cause),
         })
     }
+}
+
+/// Returns the entry of `subscription` for the next read marker, without a delivery.
+fn marker_entry(subscription: &Subscription) -> StreamReadEntry {
+    StreamReadEntry {
+        seq: subscription.seq,
+        stream_id: subscription.stream.id.clone(),
+        store: subscription.stream.store.clone(),
+        after_offset: subscription.after_offset.clone(),
+        ..Default::default()
+    }
+}
+
+fn json_size(data: &impl Serialize) -> usize {
+    let json = data.as_json_payload();
+    json.expect("The data of a read marker has a JSON form")
+        .data
+        .len()
 }
 
 fn backoff_status(backoff: &StreamReadBackoffData) -> resolve_stream_read::Status {
@@ -822,5 +840,90 @@ impl TryFrom<CommandType> for StreamSubscriptionMachineEvents {
         Err(nondeterminism!(
             "StreamSubscriptionMachine does not handle command type {c:?}"
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StreamSubscriptionMachineEvents as Event, *};
+    use rand::{RngExt, SeedableRng, rngs::StdRng};
+    use temporalio_common::protos::coresdk::external_data::StreamReadMarkerData;
+    use temporalio_streams::{
+        ids::MAX_OFFSET_BYTES,
+        proto::{StreamErrorReason, sdk::StreamRef},
+    };
+
+    // Core never counts fewer bytes for the pages of a Workflow Task than their read marker has.
+    // The server refuses a completion that is too large, and the retry would deliver the same pages
+    // again. The JSON of a string can be much longer than the string.
+    //
+    // An integration test would have to compare the sizes too, and it can't try so many strings.
+    #[test]
+    fn the_counted_size_covers_the_read_marker() {
+        let limits = ReadLimits {
+            max_records: 1,
+            max_bytes: 1,
+            until: None,
+        };
+        for seed in 0..500 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let text = |rng: &mut StdRng| {
+                let letters = ['a', '"', '\\', '\n', '\u{1}', '\u{2028}', 'é'];
+                let size = rng.random_range(1..1000);
+                let text = (0..size).map(|_| letters[rng.random_range(0..letters.len())]);
+                text.collect::<String>()
+            };
+            let offset = |rng: &mut StdRng| vec![255; rng.random_range(0..=MAX_OFFSET_BYTES)];
+            let mut counted = 0;
+            let mut subscriptions = vec![];
+            for seq in 1..=rng.random_range(1..=4) {
+                let subscription = Subscription {
+                    seq,
+                    stream: StreamRef {
+                        id: text(&mut rng),
+                        store: text(&mut rng),
+                    },
+                    after_offset: offset(&mut rng),
+                    max_records: 1,
+                    max_bytes: 1,
+                };
+                let mut machine = new_stream_subscription(subscription, false);
+                for _ in 0..rng.random_range(1..5) {
+                    let failure = StreamFailure {
+                        reason: StreamErrorReason::StoreUnavailable
+                            .as_str_name()
+                            .to_string(),
+                        message: text(&mut rng),
+                    };
+                    let page = match rng.random_range(0..3) {
+                        0 => Page::Refused(failure),
+                        1 => machine.shared_state.back_off(failure),
+                        _ => Page::Records(vec![StreamRecord {
+                            offset: offset(&mut rng),
+                            ..Default::default()
+                        }]),
+                    };
+                    let delivery = Delivery {
+                        activation_index: rng.random(),
+                        time: SystemTime::now(),
+                        now: Instant::now(),
+                    };
+                    for event in [Event::Read(limits), Event::Returned(ReadResult::Page(page))] {
+                        machine.handle(event).unwrap();
+                    }
+                    counted += machine.page_size().unwrap().marker_bytes;
+                    machine.handle(Event::Deliver(delivery)).unwrap();
+                    if machine.has_ended() {
+                        break;
+                    }
+                }
+                subscriptions.extend(machine.take_marker_entry());
+            }
+            let marker = json_size(&StreamReadMarkerData {
+                subscriptions,
+                suggest_continue_as_new: false,
+            });
+            assert!(marker <= counted, "seed {seed}: {marker} > {counted}");
+        }
     }
 }
