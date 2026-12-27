@@ -348,17 +348,11 @@ impl ManagedRun {
             {
                 // If the activation has no jobs but Local Activities or Stream flushes are
                 // outstanding, we need to restart the WFT heartbeat.
-                if let Some(ref mut lawait) = self.waiting_on_la {
-                    lawait.hb_timeout_handle.abort();
-                    lawait.hb_timeout_handle = sink_heartbeat_timeout_start(
-                        self.wfm.machines.run_id.clone(),
-                        self.local_activity_request_sink.as_deref(),
-                        &self.run_streams,
-                        task_deadline(&self.wfm.machines, start_time, lawait.wft_timeout),
-                    );
+                if self.waiting_on_la.is_some() {
                     // A page can have arrived before this Workflow Task.
                     self.wfm.machines.drive_stream_reads()?;
                     self.dispatch_store_requests();
+                    self.set_heartbeat();
                     // No activation needs to be sent to lang. We just need to wait for another
                     // heartbeat timeout or LAs to resolve
                     return Ok(None);
@@ -498,9 +492,29 @@ impl ManagedRun {
                     run_id: self.run_id().to_string(),
                 }))
             } else {
+                self.set_heartbeat();
                 Ok(None)
             }
         }
+    }
+
+    /// Starts the heartbeat timeout again if the open Workflow Task has another deadline now.
+    fn set_heartbeat(&mut self) {
+        let (Some(waiting), Some(wft)) = (&mut self.waiting_on_la, &self.wft) else {
+            return;
+        };
+        let deadline = task_deadline(&self.wfm.machines, wft.start_time, waiting.wft_timeout);
+        if waiting.deadline == deadline {
+            return;
+        }
+        waiting.deadline = deadline;
+        waiting.hb_timeout_handle.abort();
+        waiting.hb_timeout_handle = sink_heartbeat_timeout_start(
+            self.wfm.machines.run_id.clone(),
+            self.local_activity_request_sink.as_deref(),
+            &self.run_streams,
+            deadline,
+        );
     }
 
     /// Returns true while a cancellation for one of this run's in-flight local activities is
@@ -1063,6 +1077,7 @@ impl ManagedRun {
                     hb_timeout_handle.abort();
                     self.waiting_on_la = Some(WaitingOnLAs {
                         wft_timeout,
+                        deadline,
                         hb_timeout_handle,
                         // Keep this set until the replacement WFT arrives. If pending workflow
                         // jobs prevent this completion from being reported, the heartbeat still
@@ -1077,6 +1092,7 @@ impl ManagedRun {
                 } else {
                     self.waiting_on_la = Some(WaitingOnLAs {
                         wft_timeout,
+                        deadline,
                         hb_timeout_handle: sink_heartbeat_timeout_start(
                             self.run_id().to_string(),
                             self.local_activity_request_sink.as_deref(),
@@ -1845,6 +1861,8 @@ fn task_deadline(
 /// Tracks the heartbeat while a workflow task has outstanding local activities.
 struct WaitingOnLAs {
     wft_timeout: Duration,
+    /// When the heartbeat timeout ends.
+    deadline: Instant,
     /// Can be used to abort heartbeat timeouts
     hb_timeout_handle: AbortHandle,
     /// Defers the heartbeat when lang must finish an outstanding activation before Core can safely

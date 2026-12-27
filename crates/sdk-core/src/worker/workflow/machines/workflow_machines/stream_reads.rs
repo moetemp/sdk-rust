@@ -503,13 +503,20 @@ impl WorkflowMachines {
     }
 
     /// Returns the latest time at which Core completes a Workflow Task that waits for Records.
-    /// Returns `None` if Workflow code awaits no subscription.
+    /// Returns `None` if the reads don't limit the Workflow Task.
     pub(crate) fn stream_reads_limit(&self) -> Option<Instant> {
-        if !self.can_read_streams() || self.awaited_subscriptions().is_empty() {
+        // If the run still holds appends when the Workflow Task ends, Core fails it. So the Store
+        // has the time until the heartbeat to make room for them.
+        let holds_appends = self.streams.outstanding() > 0;
+        if !self.can_read_streams() || self.awaited_subscriptions().is_empty() || holds_appends {
             return None;
         }
         let limit = self.streams.reads.limit();
-        limit.into_iter().chain(self.next_held_timer()).min()
+        // Other local work keeps the Workflow Task open, even if a Timer is due.
+        let timer = self
+            .next_held_timer()
+            .filter(|_| self.other_local_work() == 0);
+        limit.into_iter().chain(timer).min()
     }
 
     /// Returns true if the Workflow Task delivered something that no marker has yet.

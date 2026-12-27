@@ -701,6 +701,12 @@ async fn a_run_that_leaves_its_worker_parks_with_a_watch(
     assert_eq!(count_of(&history, EventType::WorkflowTaskScheduled), 1);
 }
 
+/// Returns the time of the event at `index`.
+fn time_of(history: &History, index: usize) -> SystemTime {
+    let time = history.events[index].event_time.unwrap();
+    time.try_into().unwrap()
+}
+
 /// Returns the data of the read markers of each completed Workflow Task in `history`.
 fn read_markers(history: &History) -> Vec<Vec<StreamReadMarkerData>> {
     let mut tasks: Vec<Vec<StreamReadMarkerData>> = vec![];
@@ -1764,6 +1770,69 @@ async fn a_record_arrives_after_the_pending_appends_are_written() {
     assert_eq!(completed, 1);
 }
 
+// If a run holds appends, a read doesn't shorten the time that the Store has to make room for them.
+// Core fails the Workflow Task if they still don't fit at its heartbeat, which comes after 8
+// seconds here.
+//
+// - In the `due_timer` case, a Timer that limits the read is due before the Store makes room.
+// - In the `later_timer` case, it's due after that, and it still ends the Workflow Task on time.
+// - In the `retry` case, the Workflow Task is a retry, and Core reads in it for 1 second only.
+#[rstest::rstest]
+#[case::due_timer(Some(Duration::from_millis(100)))]
+#[case::later_timer(Some(Duration::from_millis(2500)))]
+#[case::retry(None)]
+#[tokio::test]
+async fn a_read_leaves_held_appends_the_time_until_the_heartbeat(#[case] timer: Option<Duration>) {
+    let settings = StreamSettings::builder()
+        .max_pending_append_bytes(16)
+        .read_window(LONG_WINDOW)
+        .build();
+    let ids = ["s", "out", "other"];
+    let (store, run) = start_with("read_holds_appends", &ids, settings, TASK_TIMEOUT).await;
+    let run = ReadRun::new(run);
+    store.hold_stream("out");
+    // Append 1 stays pending, so append 3 has no room.
+    let code = |activation: &WorkflowActivation| match &summary(activation)[0][..] {
+        "init" => {
+            let appends = [append(1, "out"), append(2, "other"), flush(1, "other")];
+            turn([vec![subscribe(1, "s")], appends.to_vec()].concat(), [1])
+        }
+        "flush 1" => {
+            let timer = timer.map(|time| start_timer(1, time));
+            turn([append(3, "out")].into_iter().chain(timer), [1])
+        }
+        _ => turn([complete()], []),
+    };
+    if timer.is_none() {
+        let init = run.lang.poll().await.unwrap();
+        assert_eq!(summary(&init), ["init"]);
+        run.fail("Try again", None).await;
+        assert!(is_eviction(&step(&run.lang, |_| Turn::default()).await));
+    }
+    for _ in 0..2 {
+        step(&run.lang, code).await;
+    }
+    let next = tokio::time::timeout(Duration::from_millis(1500), run.lang.poll());
+    let next = next.await;
+    assert!(next.is_err(), "expected no activation, received {next:?}");
+
+    store.release_stream("out");
+    if timer.is_none() {
+        store.append_from_client("s", [1]);
+    }
+    drive(&run.lang, code).await;
+    assert_eq!(store.bodies("out"), [1, 3]);
+    let history = run.history().await;
+    let failed = count_of(&history, EventType::WorkflowTaskFailed);
+    assert_eq!(failed, usize::from(timer.is_none()));
+    if timer.is_some() {
+        let held = time_of(&history, 3)
+            .duration_since(time_of(&history, 2))
+            .unwrap();
+        assert!(held < Duration::from_secs(7), "{held:?}");
+    }
+}
+
 // A run keeps the order of its appends if a wake starts its Workflow Task after an eviction.
 //
 // Append 1 is still pending when the run leaves the cache. The next Workflow Task has only the
@@ -1894,11 +1963,9 @@ async fn a_timer_that_limits_a_read_fires_on_time() {
         EventType::WorkflowTaskScheduled,
     ];
     assert_eq!(Vec::from_iter(types)[2..7], expected);
-    let at = |index: usize| -> SystemTime {
-        let time = history.events[index].event_time.unwrap();
-        time.try_into().unwrap()
-    };
-    let held = at(3).duration_since(at(2)).unwrap();
+    let held = time_of(&history, 3)
+        .duration_since(time_of(&history, 2))
+        .unwrap();
     // The Worker and the server measure the time from slightly different points.
     assert!(held >= time - Duration::from_millis(100), "{held:?}");
     let Some(Attributes::TimerStartedEventAttributes(timer)) = &history.events[4].attributes else {
