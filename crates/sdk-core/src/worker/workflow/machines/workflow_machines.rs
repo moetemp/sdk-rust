@@ -683,8 +683,9 @@ impl WorkflowMachines {
 
     pub(crate) fn preview_wft_response(&mut self) -> WFTResponsePreview<'_> {
         // A Local Activity that waits since the replay can't start in a Workflow Task that the
-        // server can drop.
+        // server can drop. If the Workflow Task has a wake, maybe nothing else starts another one.
         let local_activity_waits = self.update_only_task
+            && !self.wake_rejections.is_empty()
             && self.all_machines.values().any(|machine| {
                 matches!(machine, Machines::LocalActivityMachine(lam)
                     if lam.will_accept_resolve_marker())
