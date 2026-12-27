@@ -94,7 +94,8 @@ const FIRST_RETRY_PAUSE: Duration = Duration::from_millis(50);
 const MAX_RETRY_PAUSE: Duration = Duration::from_secs(10);
 /// A stream that sent no watch is healthy after this time.
 const HEALTHY_AFTER: Duration = Duration::from_secs(10);
-/// How long the notifier goes on without a healthy stream. After that, another Worker can try.
+/// How long the notifier goes on without a healthy stream, or while each `remove_watches` call
+/// fails. After that, another Worker can try.
 const MAX_STORE_OUTAGE: Duration = Duration::from_secs(60);
 /// How long the Store has for the response to a `remove_watches` call.
 const REMOVE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -411,8 +412,8 @@ impl ActivityNotifier {
         ActivityExecutionResult::fail(Failure::application_failure(ended, false))
     }
 
-    /// Wakes the run of each due watch, until there was no healthy stream of them for
-    /// `MAX_STORE_OUTAGE`. Returns the last error.
+    /// Wakes the run of each due watch. Returns the last error after `MAX_STORE_OUTAGE` without a
+    /// healthy stream, or in which each `remove_watches` call failed.
     async fn wake_runs(&self) -> WatchError {
         let notifier = match self.id().await {
             Ok(id) => id.to_string(),
@@ -423,6 +424,8 @@ impl ActivityNotifier {
         // The watches that the notifier has to remove, and the call that removes some of them.
         let mut handled = vec![];
         let mut removal = pin!(Fuse::terminated());
+        // When the first `remove_watches` call failed after the last one that succeeded.
+        let mut failing_since = None;
         loop {
             if removal.is_terminated() && !handled.is_empty() {
                 let watches = mem::take(&mut handled);
@@ -434,20 +437,33 @@ impl ActivityNotifier {
                     Err(error) => return error,
                 },
                 Some(ended) = wakes.calls.join_next() => handled.extend(wakes.ended(self, ended)),
-                kept = &mut removal, if !removal.is_terminated() => handled.extend(kept),
+                removed = &mut removal, if !removal.is_terminated() => match removed {
+                    Ok(()) => failing_since = None,
+                    Err((watches, error)) => {
+                        let since = *failing_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= MAX_STORE_OUTAGE {
+                            return error;
+                        }
+                        handled.extend(watches);
+                    }
+                },
             }
         }
     }
 
-    /// Removes `watches` from the Store. Returns the ones that the next call has to remove.
-    async fn remove_handled(&self, notifier: String, watches: Vec<DueWatch>) -> Vec<DueWatch> {
+    /// Removes `watches` from the Store. If the call fails, this returns them for the next call.
+    async fn remove_handled(
+        &self,
+        notifier: String,
+        watches: Vec<DueWatch>,
+    ) -> Result<(), (Vec<DueWatch>, WatchError)> {
         let request = RemoveWatchesRequest { notifier, watches };
         let Err(error) = remove_watches(&self.runtime, &request, REMOVE_TIMEOUT).await else {
-            return vec![];
+            return Ok(());
         };
         debug!(%error, store = %self.store, "The Store didn't remove the watches of woken runs");
         tokio::time::sleep(REMOVE_PAUSE).await;
-        request.watches
+        Err((request.watches, error))
     }
 
     /// Fails if the Store can't send a due watch to this Worker.
@@ -779,7 +795,28 @@ impl Notifiers {
 mod tests {
     use super::*;
     use crate::{test_help::stream_store::MemoryStore, worker::client::mocks::mock_worker_client};
-    use temporalio_streams::record::StoreLimits;
+    use temporalio_streams::{
+        proto::{ReadRecordsRequest, StreamWatch},
+        record::StoreLimits,
+    };
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    fn notifier_with(store: &Arc<MemoryStore>) -> ActivityNotifier {
+        let mut client = mock_worker_client();
+        client
+            .expect_describe_namespace()
+            .returning(|| Ok(Default::default()));
+        client.expect_connection().returning(|| None);
+        let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
+        ActivityNotifier::new(
+            Arc::new(client),
+            "default".to_string(),
+            "orders".to_string(),
+            ("redis".to_string(), Arc::new(runtime)),
+            CancellationToken::new(),
+        )
+    }
 
     // If the Store can't send a watch to a Worker, that Worker gives the notifier up after a
     // minute. Without that, it would keep the Activity with its heartbeats, and no run of the Task
@@ -790,24 +827,60 @@ mod tests {
     async fn the_notifier_gives_up_after_a_minute_without_the_store() {
         let store = MemoryStore::with_streams(&[]).await;
         store.have_no_watches();
-        let mut client = mock_worker_client();
-        client
-            .expect_describe_namespace()
-            .returning(|| Ok(Default::default()));
-        let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
-        let notifier = ActivityNotifier::new(
-            Arc::new(client),
-            "default".to_string(),
-            "orders".to_string(),
-            ("redis".to_string(), Arc::new(runtime)),
-            CancellationToken::new(),
-        );
         let start = Instant::now();
-        notifier.wake_runs().await;
-        let (minute, ran) = (Duration::from_secs(60), start.elapsed());
-        assert!(ran >= minute && ran <= minute + MAX_RETRY_PAUSE, "{ran:?}");
+        notifier_with(&store).wake_runs().await;
+        let ran = start.elapsed();
+        assert!(ran >= MINUTE && ran <= MINUTE + MAX_RETRY_PAUSE, "{ran:?}");
         // The pauses grow, so a Store that comes back gets no burst of calls.
         let calls = store.due_calls().len();
         assert!(calls < 20, "{calls} calls");
+    }
+
+    // The Store sends a watch again until a call removes it. If each removal failed forever, the
+    // notifier would wake each due run every 10 seconds. So the Worker gives the notifier up after
+    // a minute of failed removals. One removal that succeeds starts the minute again.
+    //
+    // An integration test would have to wait for the minute.
+    #[tokio::test(start_paused = true)]
+    async fn the_notifier_gives_up_after_a_minute_of_failed_removals() {
+        let store = MemoryStore::with_streams(&["s"]).await;
+        let notifier = notifier_with(&store);
+        let watch = StreamWatch {
+            // This id has no run, so the notifier removes the watch without a call to the server.
+            id: "none".to_string(),
+            notifier: notifier.id().await.unwrap().to_string(),
+        };
+        let leave_due_watch = async |number| {
+            let last = store.records("s").pop();
+            let read = ReadRecordsRequest {
+                stream_id: "s".to_string(),
+                after_offset: last.map_or(vec![], |last| last.offset),
+                watch: Some(watch.clone()),
+                ..Default::default()
+            };
+            notifier.runtime.read_records(&read).await.unwrap();
+            store.append_from_client("s", [number]);
+        };
+        store.hold_removals();
+        leave_due_watch(1).await;
+        let fail_again = async {
+            tokio::time::sleep(MINUTE - REMOVE_TIMEOUT).await;
+            store.release_removals();
+            store.wait_until(|store| store.watches().is_empty()).await;
+            store.hold_removals();
+            leave_due_watch(2).await;
+            Instant::now()
+        };
+        let wake_runs = async {
+            let ended = tokio::time::timeout(10 * MINUTE, notifier.wake_runs()).await;
+            ended.expect("The notifier has to give up");
+            Instant::now()
+        };
+        let (failing_since, ended_at) = tokio::join!(fail_again, wake_runs);
+        let ran = ended_at - failing_since;
+        assert!(
+            ran >= MINUTE && ran <= MINUTE + 2 * REMOVE_TIMEOUT,
+            "{ran:?}"
+        );
     }
 }
