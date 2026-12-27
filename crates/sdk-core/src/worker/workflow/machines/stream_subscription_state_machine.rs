@@ -264,6 +264,14 @@ impl StreamSubscriptionMachine {
         matches!(self.state(), StreamSubscriptionMachineState::CaughtUp(_))
     }
 
+    /// Returns true if the read call waits for a Record until a time after `now`.
+    pub(super) fn waits_after(&self, now: Instant) -> bool {
+        matches!(
+            self.state(),
+            StreamSubscriptionMachineState::Reading(Reading { until }) if *until > Some(now)
+        )
+    }
+
     /// Returns true if Core has to make the last read before the Workflow Task can end.
     pub(super) fn needs_last_read(&self) -> bool {
         matches!(
@@ -532,7 +540,8 @@ impl Idle {
         shared: &mut SharedState,
         limits: ReadLimits,
     ) -> StreamSubscriptionMachineTransition<Reading> {
-        TransitionResult::commands([shared.read_call(limits)])
+        let until = limits.until;
+        TransitionResult::ok([shared.read_call(limits)], Reading { until })
     }
 
     fn on_read_last(
@@ -573,8 +582,12 @@ impl CaughtUp {
     }
 }
 
-#[derive(Debug, Default, Clone, derive_more::Display)]
-pub(super) struct Reading;
+#[derive(Debug, Clone, derive_more::Display)]
+#[display("Reading")]
+pub(super) struct Reading {
+    /// Until when the call waits for a Record.
+    until: Option<Instant>,
+}
 
 impl Reading {
     fn on_returned(
@@ -596,8 +609,7 @@ impl Reading {
         shared: &mut SharedState,
         cause: StreamFailure,
     ) -> StreamSubscriptionMachineTransition<PageReady> {
-        let page = PageReady(shared.back_off(cause));
-        TransitionResult::ok([StreamSubscriptionCommand::StopRead], page)
+        ReadingLast.on_back_off(shared, cause)
     }
 
     fn on_read_last(
@@ -636,7 +648,8 @@ impl ReadingLast {
         shared: &mut SharedState,
         cause: StreamFailure,
     ) -> StreamSubscriptionMachineTransition<PageReady> {
-        Reading.on_back_off(shared, cause)
+        let page = PageReady(shared.back_off(cause));
+        TransitionResult::ok([StreamSubscriptionCommand::StopRead], page)
     }
 
     // The read can still leave a watch. Core can't tell if that watch is the reason for the new

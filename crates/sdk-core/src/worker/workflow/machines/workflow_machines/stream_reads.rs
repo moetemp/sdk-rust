@@ -260,7 +260,8 @@ impl WorkflowMachines {
             Some(TaskEnd::Limit | TaskEnd::DueTimer) => Ok(()),
             Some(TaskEnd::Quiet) => {
                 self.start_stream_reads()?;
-                self.make_last_reads(StreamSubscriptionMachine::has_caught_up)
+                // A read that started beside other local work can wait past the read window.
+                self.make_last_reads(|read| read.has_caught_up() || read.waits_after(now))
             }
             Some(TaskEnd::Hurry) => {
                 for mkey in self.awaited_subscriptions() {
@@ -337,7 +338,7 @@ impl WorkflowMachines {
     /// Makes the last read of the Workflow Task for each awaited subscription that `needs_read`.
     fn make_last_reads(
         &mut self,
-        needs_read: fn(&StreamSubscriptionMachine) -> bool,
+        needs_read: impl Fn(&StreamSubscriptionMachine) -> bool,
     ) -> Result<()> {
         let limits = self.read_limits(None);
         for mkey in self.awaited_subscriptions() {

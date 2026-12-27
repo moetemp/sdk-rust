@@ -575,6 +575,32 @@ async fn a_run_parks_on_a_quiet_stream_and_reads_again_in_its_next_workflow_task
     assert_eq!(records(&last), [3]);
 }
 
+// A Local Activity keeps the Workflow Task open after the read window, and Core reads on until the
+// limit of the Workflow Task. If the Local Activity ends before that, the run parks immediately.
+#[tokio::test]
+async fn a_run_parks_when_its_local_activity_ends() {
+    let (store, run) =
+        start_with_window("read_local_parks", &["s"], SHORT_WINDOW, TASK_TIMEOUT).await;
+    let code = |activation: &WorkflowActivation| match &summary(activation)[0][..] {
+        "init" => turn([subscribe(1, "s"), local_activity(1)], [1]),
+        _ => turn([], [1]),
+    };
+    step(&run.lang, code).await;
+    let (_, task_token) = run.next_local_activity().await;
+    let waits_long = |read: &ReadRecordsRequest| {
+        let wait = read.wait.unwrap_or_default();
+        Duration::try_from(wait).unwrap() > SHORT_WINDOW
+    };
+    store
+        .wait_until(|store| store.reads().iter().any(waits_long))
+        .await;
+    let result = ActivityExecutionResult::ok(vec![1].into());
+    run.end_local_activity(task_token, result).await;
+    let last = steps_until_parked(&run, 1, 1, code).await;
+    assert_eq!(summaries(&last), [["local 1"]]);
+    assert_eq!(store.watches().len(), 1);
+}
+
 // A Record can come after the read window and before the watch. The last read then returns it, and
 // Core delivers it in the same Workflow Task.
 #[tokio::test]
