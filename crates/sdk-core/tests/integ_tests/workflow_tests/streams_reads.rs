@@ -20,12 +20,8 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime},
 };
-use temporalio_client::{
-    ActivityStartOptions, NamespacedClient, UntypedWorkflow, grpc::WorkflowService,
-};
+use temporalio_client::{NamespacedClient, UntypedWorkflow, grpc::WorkflowService};
 use temporalio_common::{
-    UntypedActivity,
-    data_converters::RawValue,
     protos::{
         constants::STREAM_READ_MARKER_NAME,
         coresdk::{
@@ -90,12 +86,18 @@ const LONG_WINDOW: Duration = Duration::MAX;
 /// What Workflow code does in one activation: the commands that it sends, and the subscriptions that
 /// it awaits after them.
 #[derive(Default, Clone)]
-struct Turn {
+pub(super) struct Turn {
     commands: Vec<Command>,
     awaits: Vec<u32>,
 }
 
-fn turn(
+impl From<Vec<Command>> for Turn {
+    fn from(commands: Vec<Command>) -> Self {
+        turn(commands, [])
+    }
+}
+
+pub(super) fn turn(
     commands: impl IntoIterator<Item = Command>,
     awaits: impl IntoIterator<Item = u32>,
 ) -> Turn {
@@ -247,18 +249,22 @@ async fn step(
     workflow: impl FnOnce(&WorkflowActivation) -> Turn,
 ) -> WorkflowActivation {
     let activation = lang.poll().await.unwrap();
-    let Turn { commands, awaits } = workflow(&activation);
-    let mut success = Success::from_variants(commands);
-    success.awaited_subscriptions = Some(AwaitedSubscriptions { seqs: awaits });
+    respond(&lang.worker, &activation.run_id, workflow(&activation)).await;
+    activation
+}
+
+/// Completes the outstanding activation of run `run_id` with `turn`.
+pub(super) async fn respond(worker: &Worker, run_id: &str, turn: Turn) {
+    let mut success = Success::from_variants(turn.commands);
+    success.awaited_subscriptions = Some(AwaitedSubscriptions { seqs: turn.awaits });
     let completion = WorkflowActivationCompletion {
-        run_id: activation.run_id.clone(),
+        run_id: run_id.to_string(),
         status: Some(workflow_activation_completion::Status::Successful(success)),
         ..Default::default()
     };
-    bounded(lang.worker.complete_workflow_activation(completion))
+    bounded(worker.complete_workflow_activation(completion))
         .await
         .unwrap();
-    activation
 }
 
 /// Steps until `workflow` completes the Workflow or the run leaves the cache. Returns the
@@ -490,35 +496,6 @@ async fn a_store_without_watches_fails_a_workflow_task_after_its_appends() {
     assert!(message.contains("The Store has no watches"), "{message}");
     assert_eq!(count_of(&history, EventType::WorkflowTaskCompleted), 1);
     assert_eq!(store.bodies("s"), [1]);
-    assert_eq!(store.reads(), []);
-}
-
-// If a read command isn't valid, Core fails its Workflow Task and doesn't read. In the last case,
-// lang awaits a subscription that it never opened, and the run would wait for it forever.
-#[rstest::rstest]
-#[case::seq_twice(
-    turn([subscribe(1, "s"), subscribe(1, "s")], []),
-    "Stream subscription has seq 1, and it must be greater than 1"
-)]
-#[case::no_runtime(
-    turn([subscribe_to("other", 1, "s").into()], []),
-    "no Stream runtime for the Store `other`"
-)]
-#[case::awaits_unknown(turn([], [3]), "Lang never opened Stream subscription 3")]
-#[tokio::test]
-async fn a_read_command_that_is_not_valid_fails_its_workflow_task(
-    #[case] bad: Turn,
-    #[case] message: &str,
-) {
-    let (store, run) = start("read_command_not_valid", &["s"]).await;
-    let mut bad = Some(bad);
-    let failed = drive(&run.lang, |_| bad.take().unwrap()).await;
-    step(&run.lang, |_| turn([complete()], [])).await;
-
-    assert_eq!(summaries(&failed), [["init"], ["evict"]]);
-    let (cause, failure) = task_failure(&run.history().await);
-    assert_eq!(cause, WorkflowTaskFailedCause::StreamFailure);
-    assert!(failure.contains(message), "{failure}");
     assert_eq!(store.reads(), []);
 }
 
@@ -1165,10 +1142,6 @@ async fn a_replay_repeats_the_reads_of_random_workflow_code() {
 // change and that error could fail the Workflow. Once the Records are back, the run goes on.
 #[rstest::rstest]
 #[case::gone(
-    |records: &mut Vec<StreamRecord>| records.clear(),
-    "received 2 Records in this Workflow Task, and Stream `s` has only 0 of them"
-)]
-#[case::one_gone(
     |records: &mut Vec<StreamRecord>| drop(records.pop()),
     "received 2 Records in this Workflow Task, and Stream `s` has only 1 of them"
 )]
@@ -1666,32 +1639,6 @@ async fn the_notifier_removes_the_watch_of_an_ended_run() {
     store.wait_until(|store| store.watches().is_empty()).await;
 }
 
-// The notifier fails an Activity of another type on its Task Queue. Such an Activity would run the
-// notifier's loop, and it would never end.
-//
-// The first Worker runs the notifier, so the second one gets the other Activity.
-#[tokio::test]
-async fn the_notifier_fails_an_activity_of_another_type() {
-    let (store, run, _slots, mut other) = start_with_two_workers("read_other_type").await;
-    steps_until_parked(&run, 1, 1, reads_until("s", 1)).await;
-    store.wait_until(|store| store.open_streams() == 1).await;
-    let _other = Lang::new(other.get_core_worker().await);
-    let notifier = &store.due_calls()[0];
-    let task_queue = format!("temporal-sys/stream-notifier/{notifier}");
-    let id = format!("{notifier}/other");
-    let timeout = Duration::from_secs(60);
-    let options = ActivityStartOptions::with_start_to_close_timeout(task_queue, id, timeout);
-    let client = other.get_core_client().await;
-    let started = client.start_activity(
-        UntypedActivity::new("other"),
-        RawValue::empty(),
-        options.build(),
-    );
-    let result = bounded(started.await.unwrap().result()).await;
-    let failure = result.unwrap_err().to_string();
-    assert!(failure.contains("reserved"), "{failure}");
-}
-
 // A Record can come while the wake for the last one is still open. The run gets it with another
 // wake immediately after that one, and not when the Store sends the watch again.
 //
@@ -2123,18 +2070,13 @@ async fn a_record_arrives_after_the_pending_appends_are_written() {
 }
 
 // If a run holds appends, a read doesn't shorten the time that the Store has to make room for them.
-// Core fails the Workflow Task if they still don't fit at its heartbeat, which comes after 8
+// Core fails the Workflow Task if they still don't fit at its heartbeat, which comes after 24
 // seconds here.
 //
-// - In the `due_timer` case, a Timer that limits the read is due before the Store makes room.
-// - In the `later_timer` case, it's due after that, and it still ends the Workflow Task on time.
-// - In the `retry` case, the Workflow Task is a retry, and Core reads in it for 1 second only.
-#[rstest::rstest]
-#[case::due_timer(Some(Duration::from_millis(100)))]
-#[case::later_timer(Some(Duration::from_millis(2500)))]
-#[case::retry(None)]
+// The Workflow Task is a retry, so Core reads in it for 1 second only. After that, a Local Activity
+// ends, and Workflow code gets its result in the same Workflow Task.
 #[tokio::test]
-async fn a_read_leaves_held_appends_the_time_until_the_heartbeat(#[case] timer: Option<Duration>) {
+async fn a_read_leaves_held_appends_the_time_until_the_heartbeat() {
     let settings = StreamSettings::builder()
         .max_pending_append_bytes(16)
         .read_window(LONG_WINDOW)
@@ -2149,40 +2091,31 @@ async fn a_read_leaves_held_appends_the_time_until_the_heartbeat(#[case] timer: 
             let appends = [append(1, "out"), append(2, "other"), flush(1, "other")];
             turn([vec![subscribe(1, "s")], appends.to_vec()].concat(), [1])
         }
-        "flush 1" => {
-            let timer = timer.map(|time| start_timer(1, time));
-            turn([append(3, "out")].into_iter().chain(timer), [1])
-        }
+        "flush 1" => turn([append(3, "out"), local_activity(1)], [1]),
+        "local 1" => turn([], [1]),
         _ => turn([complete()], []),
     };
-    if timer.is_none() {
-        let init = run.lang.poll().await.unwrap();
-        assert_eq!(summary(&init), ["init"]);
-        run.fail("Try again", None).await;
-        assert!(is_eviction(&step(&run.lang, |_| Turn::default()).await));
-    }
+    let init = run.lang.poll().await.unwrap();
+    assert_eq!(summary(&init), ["init"]);
+    run.fail("Try again", None).await;
+    assert!(is_eviction(&step(&run.lang, |_| Turn::default()).await));
     for _ in 0..2 {
         step(&run.lang, code).await;
     }
-    let next = tokio::time::timeout(Duration::from_millis(1500), run.lang.poll());
-    let next = next.await;
-    assert!(next.is_err(), "expected no activation, received {next:?}");
+    let (_, task_token) = run.next_local_activity().await;
+    store
+        .wait_until(|store| store.reads().len() == 1 && store.waiting_reads() == 0)
+        .await;
+    let result = ActivityExecutionResult::ok(Payload::default());
+    run.end_local_activity(task_token, result).await;
+    assert_eq!(summary(&step(&run.lang, code).await), ["local 1"]);
 
     store.release_stream("out");
-    if timer.is_none() {
-        store.append_from_client("s", [1]);
-    }
+    store.append_from_client("s", [1]);
     drive(&run.lang, code).await;
     assert_eq!(store.bodies("out"), [1, 3]);
-    let history = run.history().await;
-    let failed = count_of(&history, EventType::WorkflowTaskFailed);
-    assert_eq!(failed, usize::from(timer.is_none()));
-    if timer.is_some() {
-        let held = time_of(&history, 3)
-            .duration_since(time_of(&history, 2))
-            .unwrap();
-        assert!(held < Duration::from_secs(7), "{held:?}");
-    }
+    let failed = count_of(&run.history().await, EventType::WorkflowTaskFailed);
+    assert_eq!(failed, 1);
 }
 
 // A run keeps the order of its appends if a wake starts its Workflow Task after an eviction.

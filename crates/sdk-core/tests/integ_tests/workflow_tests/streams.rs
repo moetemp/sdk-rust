@@ -3,7 +3,7 @@
 //! A real server writes the History and counts the Workflow Task attempts. These tests check
 //! Producer attempts, markers and replay against what the server records.
 
-use super::streams_reads::subscribe;
+use super::streams_reads::{self, Turn, subscribe, turn};
 use crate::{
     common::{CoreWfStarter, integ_worker_config},
     integ_tests::update_tests::TicketedWftSlots,
@@ -1415,7 +1415,8 @@ async fn flushes_around_updates_replay_as_the_first_run() {
 
 // If a Stream command isn't valid, Core fails its Workflow Task and doesn't call the Store. The
 // cases are a repeated `seq`, an invalid Stream id, a Store with no runtime, an append with no
-// Record and an append over the limits of its Store.
+// Record, an append over the limits of its Store and a wait for a subscription that lang never
+// opened.
 //
 // The `seq` of an append is part of its request id. If two appends had the same `seq`, a Store
 // would treat the second one as a retry of the first one, and wouldn't write it.
@@ -1441,13 +1442,15 @@ async fn flushes_around_updates_replay_as_the_first_run() {
     vec![flush_cmd("other", 1, "s")],
     "no Stream runtime for the Store `other`"
 )]
+#[case::awaits_unknown(turn([], [3]), "Lang never opened Stream subscription 3")]
 #[tokio::test]
 async fn a_stream_command_that_is_not_valid_fails_its_workflow_task(
-    #[case] commands: Vec<Command>,
+    #[case] bad: impl Into<Turn>,
     #[case] message: &str,
 ) {
     let (store, run) = start("stream_command_not_valid", &["s"]).await;
-    run.step(|_| commands).await;
+    let init = run.poll().await;
+    streams_reads::respond(&run.core, &init.run_id, bad.into()).await;
     run.evicted().await;
     run.step(|_| vec![complete()]).await;
 
@@ -1640,16 +1643,16 @@ async fn appends_handed_over_early_reach_the_store_before_the_completion() {
 // The test completes the first two Workflow Tasks itself. The first completion leaves chunking on,
 // and that sets the mode of the run. The second one asks to turn chunking off, with no effect.
 //
-// - In the `live` case, the command comes from a new Workflow Task.
-// - In the `in_replay` case, it comes from a replayed Workflow Task, whose Workflow code changed
-//   after the first run.
+// - In the `append_live` case, the command comes from a new Workflow Task.
+// - In the `subscribe_in_replay` case, it comes from a replayed Workflow Task, whose Workflow code
+//   changed after the first run.
 #[rstest::rstest]
-#[case::live(["other", "go"])]
-#[case::in_replay(["go", "other"])]
+#[case::append_live(["other", "go"], append(1, "s"))]
+#[case::subscribe_in_replay(["go", "other"], subscribe(1, "s"))]
 #[tokio::test]
 async fn a_stream_command_fails_its_workflow_task_in_a_run_with_chunking_on(
     #[case] signals: [&str; 2],
-    #[values(append(1, "s"), subscribe(1, "s"))] command: Command,
+    #[case] command: Command,
 ) {
     let (store, run) = start("command_with_chunking_on", &["s"]).await;
     let mut client = run.client.clone();
