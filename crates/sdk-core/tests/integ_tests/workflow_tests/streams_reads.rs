@@ -470,7 +470,7 @@ async fn a_refused_read_ends_its_subscription() {
     );
 }
 
-// If the Store has no `poll_watches`, Core fails the Workflow Task and Workflow code gets no error,
+// If the Store has no `due_watches`, Core fails the Workflow Task and Workflow code gets no error,
 // because a deploy can fix the Store. Core checks that before the first read, not only when the run
 // parks for the first time, which can be long after the deploy.
 //
@@ -1624,7 +1624,7 @@ async fn another_worker_takes_the_notifier_after_a_shutdown(#[case] follows: Fol
     other_starter.set_core_cfg_mutator(move |config| config.stream_runtimes = runtimes.clone());
     let run = ReadRun::new(TestRun::start(starter).await);
     steps_until_parked(&run, 1, 1, reads_until("s", 1)).await;
-    store.wait_until(|store| store.waiting_polls() == 1).await;
+    store.wait_until(|store| store.open_streams() == 1).await;
 
     let mut other = None;
     if follows == Follows::Overlaps {
@@ -1634,9 +1634,7 @@ async fn another_worker_takes_the_notifier_after_a_shutdown(#[case] follows: Fol
     assert_matches!(run.lang.poll().await, Err(PollError::ShutDown));
     bounded(run.core.shutdown()).await;
     if follows == Follows::AfterTheActivityEnded {
-        let polls = store.polls();
-        let poll = polls.iter().find(|poll| poll.max_watches > 0).unwrap();
-        let id = format!("temporal-sys/stream-notifier/{}", poll.notifier);
+        let id = format!("temporal-sys/stream-notifier/{}", store.due_calls()[0]);
         let client = other_starter.get_core_client().await;
         let activity = client.get_untyped_activity_handle(id, None);
         activity.terminate(Default::default()).await.unwrap();
@@ -1675,12 +1673,11 @@ async fn the_notifier_removes_the_watch_of_an_ended_run() {
 async fn the_notifier_fails_an_activity_of_another_type() {
     let (store, run, _slots, mut other) = start_with_two_workers("read_other_type").await;
     steps_until_parked(&run, 1, 1, reads_until("s", 1)).await;
-    store.wait_until(|store| store.waiting_polls() == 1).await;
+    store.wait_until(|store| store.open_streams() == 1).await;
     let _other = Lang::new(other.get_core_worker().await);
-    let polls = store.polls();
-    let poll = polls.iter().find(|poll| poll.max_watches > 0).unwrap();
-    let task_queue = format!("temporal-sys/stream-notifier/{}", poll.notifier);
-    let id = format!("{}/other", poll.notifier);
+    let notifier = &store.due_calls()[0];
+    let task_queue = format!("temporal-sys/stream-notifier/{notifier}");
+    let id = format!("{notifier}/other");
     let timeout = Duration::from_secs(60);
     let options = ActivityStartOptions::with_start_to_close_timeout(task_queue, id, timeout);
     let client = other.get_core_client().await;
@@ -1692,6 +1689,160 @@ async fn the_notifier_fails_an_activity_of_another_type() {
     let result = bounded(started.await.unwrap().result()).await;
     let failure = result.unwrap_err().to_string();
     assert!(failure.contains("reserved"), "{failure}");
+}
+
+// A Record can come while the wake for the last one is still open. The run gets it with another
+// wake immediately after that one, and not when the Store sends the watch again.
+//
+// A client appends each Record as soon as the run left a watch. The wake for the Record before it
+// ends a little later, after the server has the completion.
+#[tokio::test]
+async fn a_record_that_comes_during_a_wake_does_not_wait() {
+    let (store, run) =
+        start_with_window("read_two_wakes", &["s"], SHORT_WINDOW, TASK_TIMEOUT).await;
+    let mut code = reads_until("s", 5);
+    step(&run.lang, &mut code).await;
+    store.wait_until(|store| store.watches().len() == 1).await;
+    for record in 1..=5 {
+        store.append_from_client("s", [record]);
+        let woken = tokio::time::timeout(Duration::from_secs(5), step(&run.lang, &mut code));
+        let woken = woken.await.expect("The wake comes within 5 seconds");
+        assert_eq!(records([&woken]), [record]);
+        if record < 5 {
+            let parked = watch_after(&run, &store, "s", record as usize - 1);
+            store
+                .wait_until(|store| store.watches().contains(&parked))
+                .await;
+        }
+    }
+}
+
+// One append can wake more runs than the notifier wakes at the same time.
+#[tokio::test]
+async fn an_append_wakes_all_runs_that_wait_for_it() {
+    const RUNS: usize = 130;
+    let (store, run) =
+        start_with_window("read_many_runs", &["s"], SHORT_WINDOW, TASK_TIMEOUT).await;
+    for index in 1..RUNS {
+        let id = format!("{}/{index}", run.starter.get_wf_id());
+        run.starter.start_wf_with_id(id).await;
+    }
+    let mut code = reads_until("s", 1);
+    let mut turn = |activation: &WorkflowActivation| match is_eviction(activation) {
+        true => Turn::default(),
+        false => code(activation),
+    };
+    for _ in 0..RUNS {
+        step(&run.lang, &mut turn).await;
+    }
+    store
+        .wait_until(|store| store.watches().len() == RUNS)
+        .await;
+    store.append_from_client("s", [1]);
+    let mut woken = 0;
+    while woken < RUNS {
+        let activation = step(&run.lang, &mut turn).await;
+        woken += records([&activation]).len();
+    }
+    store.wait_until(|store| store.watches().is_empty()).await;
+}
+
+// The notifier goes on after a failure of the Store, and the Worker still shuts down.
+//
+// - In the `disconnect` case, the stream of due watches returns an error.
+// - In the `due_watches` and `remove_watches` cases, the Store panics in this call.
+#[rstest::rstest]
+#[case::disconnect(MemoryStore::disconnect)]
+#[case::due_watches(|store: &MemoryStore| {
+    store.panic_in_due_watches();
+    store.disconnect();
+})]
+#[case::remove_watches(MemoryStore::panic_in_remove_watches)]
+#[tokio::test]
+async fn the_notifier_survives_a_failure_of_the_store(#[case] fail: fn(&MemoryStore)) {
+    let (store, run) =
+        start_with_window("read_store_fails", &["s"], SHORT_WINDOW, TASK_TIMEOUT).await;
+    let mut code = reads_until("s", 2);
+    steps_until_parked(&run, 1, 1, &mut code).await;
+    store.wait_until(|store| store.open_streams() == 1).await;
+    fail(&store);
+    for record in 1..=2 {
+        store.append_from_client("s", [record]);
+        assert_eq!(records([&step(&run.lang, &mut code).await]), [record]);
+    }
+    store.wait_until(|store| store.watches().is_empty()).await;
+    let evicted = step(&run.lang, |_| Turn::default()).await;
+    assert!(is_eviction(&evicted), "{evicted}");
+
+    run.core.initiate_shutdown();
+    let shutdown = async {
+        // A Worker with Activities stops only while lang polls for them.
+        let polled = tokio::join!(run.core.shutdown(), run.core.poll_activity_task());
+        assert_matches!(polled.1, Err(PollError::ShutDown));
+    };
+    bounded(shutdown).await;
+}
+
+// If the server refuses a wake, the notifier doesn't remove the watch. The Store sends it again.
+//
+// The run has as many open Updates as the server allows, so the server refuses the wake. A Signal
+// then lets Workflow code complete the Updates, and the next wake succeeds.
+#[tokio::test]
+async fn a_wake_that_the_server_refuses_comes_again() {
+    const MAX_UPDATES: usize = 10;
+    let (store, run) =
+        start_with_window("read_refused_wake", &["s"], SHORT_WINDOW, TASK_TIMEOUT).await;
+    let mut open = vec![];
+    let mut code = |activation: &WorkflowActivation| {
+        let jobs = activation
+            .jobs
+            .iter()
+            .filter_map(|job| job.variant.as_ref());
+        let mut commands = vec![];
+        for job in jobs {
+            match job {
+                Job::InitializeWorkflow(_) => commands.push(subscribe(1, "s")),
+                Job::DoUpdate(update) => {
+                    commands.push(accept(&update.protocol_instance_id));
+                    open.push(update.protocol_instance_id.clone());
+                }
+                Job::SignalWorkflow(_) => {
+                    commands.extend(open.drain(..).map(|update| complete_update(&update)));
+                }
+                _ => {}
+            }
+        }
+        turn(commands, [1])
+    };
+    let updates = (0..MAX_UPDATES).map(|index| {
+        let run = &run;
+        async move { run.update(&format!("open {index}")).await.unwrap() }
+    });
+    let lang = async {
+        let mut accepted = 0;
+        while accepted < MAX_UPDATES {
+            let activation = step(&run.lang, &mut code).await;
+            let jobs = summary(&activation);
+            accepted += jobs.iter().filter(|job| job.starts_with("update")).count();
+        }
+        run.wait_for_events(EventType::WorkflowExecutionUpdateAccepted, MAX_UPDATES)
+            .await;
+        store.append_from_client("s", [1]);
+        // The client of Core repeats the call for about 10 seconds. The Store sends the watch the
+        // second time during that, and the third time only because the wake failed.
+        store
+            .wait_until(|store| store.sent_watches().len() == 3)
+            .await;
+        run.signal("go").await;
+        let signal = step(&run.lang, &mut code).await;
+        let read = step(&run.lang, &mut code).await;
+        assert_eq!(summaries(&[signal, read]), [["signal go"], ["read 1"]]);
+        let parked = watch_after(&run, &store, "s", 0);
+        store
+            .wait_until(|store| store.watches() == [parked.clone()])
+            .await;
+    };
+    tokio::join!(future::join_all(updates), lang);
 }
 
 /// Returns Workflow code that reads Stream `s` until it receives the Record with the number `last`.
@@ -1775,11 +1926,11 @@ async fn an_outage_gives_a_backoff_and_no_error() {
 // A Store that doesn't respond counts as an outage too.
 //
 // - In the `read` case, the Store doesn't answer the read.
-// - In the `watch_check` case, it doesn't answer the `poll_watches` call that Core makes before the
-//   first read of a Worker.
+// - In the `watch_check` case, it doesn't answer the `remove_watches` call that Core makes before
+//   the first read of a Worker.
 #[rstest::rstest]
 #[case::read(|store: &MemoryStore| store.hold_reads("s"))]
-#[case::watch_check(MemoryStore::hold_polls)]
+#[case::watch_check(MemoryStore::hold_removals)]
 #[tokio::test]
 async fn a_store_that_does_not_respond_gives_a_backoff(#[case] hold: fn(&MemoryStore)) {
     let store = MemoryStore::with_streams(&["s"]).await;
@@ -1794,7 +1945,7 @@ async fn a_store_that_does_not_respond_gives_a_backoff(#[case] hold: fn(&MemoryS
     let activations = drive(&run.lang, |activation| {
         if !backoffs([activation]).is_empty() {
             store.accept_reads("s");
-            store.release_polls();
+            store.release_removals();
         }
         code(activation)
     })

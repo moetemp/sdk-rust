@@ -1,11 +1,15 @@
 //! An in-memory Stream Store for Core tests. Tests can make calls hang, fail or panic to exercise
 //! Core against a slow or broken Store.
 
-use futures_util::future::{BoxFuture, poll_fn};
+use futures_util::{
+    future::{BoxFuture, poll_fn, ready},
+    stream::{self, BoxStream},
+};
 use parking_lot::Mutex;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     mem,
+    ops::Bound,
     panic::Location,
     sync::{Arc, mpsc},
     task::Poll,
@@ -22,8 +26,8 @@ use temporalio_streams::{
     proto::{
         AppendRecordsRequest, AppendRecordsResponse, ClientProducer, CreateStreamRequest,
         CreateStreamResponse, DescribeStreamRequest, DescribeStreamResponse, DueWatch,
-        PollWatchesRequest, PollWatchesResponse, Producer, ReadRecordsRequest, ReadRecordsResponse,
-        StreamRecord, producer::Kind, sdk::StreamRef,
+        DueWatchesRequest, Producer, ReadRecordsRequest, ReadRecordsResponse, RemoveWatchesRequest,
+        RemoveWatchesResponse, StreamRecord, producer::Kind, sdk::StreamRef,
     },
 };
 use tokio::{
@@ -100,29 +104,12 @@ impl Stream {
     }
 }
 
-/// A watch that a read left. See [`StreamStore::poll_watches`].
+/// A watch that a read left. See [`StreamStore::due_watches`].
 struct Watch {
     notifier: String,
     watch: DueWatch,
-    /// When a poll last returned the watch.
-    returned_at: Option<Instant>,
-}
-
-/// The calls of one kind that the Store received, except the appends.
-struct Calls<Request> {
-    /// The request of each call, in the order of the calls.
-    requests: Vec<Request>,
-    /// The number of calls that haven't returned and that Core didn't drop.
-    waiting: usize,
-}
-
-impl<Request> Default for Calls<Request> {
-    fn default() -> Self {
-        Self {
-            requests: vec![],
-            waiting: 0,
-        }
-    }
+    /// When the Store last sent the watch.
+    sent_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -158,9 +145,22 @@ struct State {
     panics_past_the_call: bool,
     /// The channels of [`MemoryStore::block_next`].
     blocks: Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>,
-    reads: Calls<ReadRecordsRequest>,
-    polls: Calls<PollWatchesRequest>,
+    /// The request of each read, in the order of the calls.
+    reads: Vec<ReadRecordsRequest>,
+    /// The number of reads that haven't returned and that Core didn't drop.
+    waiting_reads: usize,
     watches: Vec<Watch>,
+    /// The Stream of the last watch that the Store sent. The next one comes from another Stream if
+    /// there is one.
+    last_due: String,
+    /// Each watch that the Store sent, in order.
+    sent: Vec<DueWatch>,
+    /// The notifier of each `due_watches` call, in the order of the calls.
+    due_calls: Vec<String>,
+    /// The number of open streams of due watches.
+    open_streams: usize,
+    /// The number of times that the Store lost its connection. An older stream has failed.
+    connection: u64,
     /// Maps a Stream to the error of each read from it.
     read_errors: HashMap<String, ReadError>,
     /// The Streams whose reads get no response.
@@ -171,12 +171,16 @@ struct State {
     ignores_waits: bool,
     /// Whether the Store says for each page that it kept the watch of the read.
     watches_every_page: bool,
-    /// Whether the Store has no `poll_watches`.
+    /// Whether the Store has no `due_watches` and no `remove_watches`.
     has_no_watches: bool,
-    /// Whether no `poll_watches` returns a watch.
+    /// Whether the Store sends no due watch.
     holds_watches: bool,
-    /// Whether each `poll_watches` gets no response.
-    holds_polls: bool,
+    /// Whether each `remove_watches` gets no response.
+    holds_removals: bool,
+    /// Whether the next `due_watches` call panics.
+    due_watches_panics: bool,
+    /// Whether the next `remove_watches` call with a watch panics.
+    remove_watches_panics: bool,
 }
 
 /// In-memory Store that recognizes repeated Records and fences older attempts.
@@ -188,13 +192,14 @@ struct State {
 /// - Once a later attempt of the Producer writes, the Store refuses any write from an earlier
 ///   attempt as `FENCED`.
 /// - It performs the calls of each Stream one at a time, in the order of the calls.
-/// - It compares the offset of each watch with its Stream in each `poll_watches` call.
+/// - It compares the offset of each watch with its Stream after each change, while a stream of due
+///   watches is open.
 #[derive(Default)]
 pub struct MemoryStore {
-    state: Mutex<State>,
+    state: Arc<Mutex<State>>,
     /// Bumped on every call, release and return, so a waiting call and [`Self::wait_until`] know
     /// when to recheck.
-    changes: watch::Sender<u64>,
+    changes: Arc<watch::Sender<u64>>,
 }
 
 impl MemoryStore {
@@ -442,23 +447,39 @@ impl MemoryStore {
         self.state.lock().watches_every_page = true;
     }
 
-    /// Makes the Store refuse each `poll_watches`, as a Store without this method does.
+    /// Makes the Store refuse `due_watches` and `remove_watches`, as a Store without them does.
     pub fn have_no_watches(&self) {
         self.state.lock().has_no_watches = true;
     }
 
-    /// Gives no response to `poll_watches`, until [`Self::release_polls`].
-    pub fn hold_polls(&self) {
-        self.state.lock().holds_polls = true;
+    /// Gives no response to `remove_watches`, until [`Self::release_removals`].
+    pub fn hold_removals(&self) {
+        self.state.lock().holds_removals = true;
     }
 
-    /// Ends [`Self::hold_polls`].
-    pub fn release_polls(&self) {
-        self.state.lock().holds_polls = false;
+    /// Ends [`Self::hold_removals`].
+    pub fn release_removals(&self) {
+        self.state.lock().holds_removals = false;
         self.changed();
     }
 
-    /// Makes the Store return no due watch. A test can then start the next Workflow Task of a
+    /// Makes the next `due_watches` call panic, as a broken Store would.
+    pub fn panic_in_due_watches(&self) {
+        self.state.lock().due_watches_panics = true;
+    }
+
+    /// Makes the next `remove_watches` call that has a watch panic, as a broken Store would.
+    pub fn panic_in_remove_watches(&self) {
+        self.state.lock().remove_watches_panics = true;
+    }
+
+    /// Fails each open stream of due watches, as a Store that lost its connection does.
+    pub fn disconnect(&self) {
+        self.state.lock().connection += 1;
+        self.changed();
+    }
+
+    /// Makes the Store send no due watch. A test can then start the next Workflow Task of a
     /// parked run itself.
     pub fn hold_watches(&self) {
         self.state.lock().holds_watches = true;
@@ -466,22 +487,28 @@ impl MemoryStore {
 
     /// Returns the request of each read, oldest first. It includes the reads that still wait.
     pub fn reads(&self) -> Vec<ReadRecordsRequest> {
-        self.state.lock().reads.requests.clone()
+        self.state.lock().reads.clone()
     }
 
     /// The number of reads that haven't returned. A read that Core dropped doesn't count.
     pub fn waiting_reads(&self) -> usize {
-        self.state.lock().reads.waiting
+        self.state.lock().waiting_reads
     }
 
-    /// Returns the request of each `poll_watches`, oldest first.
-    pub fn polls(&self) -> Vec<PollWatchesRequest> {
-        self.state.lock().polls.requests.clone()
+    /// Returns the notifier of each `due_watches` call, oldest first.
+    pub fn due_calls(&self) -> Vec<String> {
+        self.state.lock().due_calls.clone()
     }
 
-    /// The number of `poll_watches` calls that haven't returned.
-    pub fn waiting_polls(&self) -> usize {
-        self.state.lock().polls.waiting
+    /// The number of streams of due watches that Core has open.
+    pub fn open_streams(&self) -> usize {
+        self.state.lock().open_streams
+    }
+
+    /// Returns each watch that the Store sent, oldest first. A watch that it sent again is there
+    /// again.
+    pub fn sent_watches(&self) -> Vec<DueWatch> {
+        self.state.lock().sent.clone()
     }
 
     /// Returns each watch that the Store has, also if it's not due.
@@ -525,35 +552,33 @@ impl Drop for Leave<'_> {
     }
 }
 
-/// Counts a read or a `poll_watches` as waiting until it returns or the caller drops it.
-struct Waits<'a, Request> {
-    store: &'a MemoryStore,
-    calls: fn(&mut State) -> &mut Calls<Request>,
-}
+/// Counts a read as waiting until it returns or the caller drops it.
+struct WaitingRead<'a>(&'a MemoryStore);
 
-impl<'a, Request> Waits<'a, Request> {
-    fn new(
-        store: &'a MemoryStore,
-        request: Request,
-        calls: fn(&mut State) -> &mut Calls<Request>,
-    ) -> Self {
-        let mut state = store.state.lock();
-        let made = calls(&mut state);
-        made.requests.push(request);
-        made.waiting += 1;
-        drop(state);
-        store.changed();
-        Self { store, calls }
-    }
-}
-
-impl<Request> Drop for Waits<'_, Request> {
+impl Drop for WaitingRead<'_> {
     fn drop(&mut self) {
-        let mut state = self.store.state.lock();
-        (self.calls)(&mut state).waiting -= 1;
-        drop(state);
-        self.store.changed();
+        self.0.state.lock().waiting_reads -= 1;
+        self.0.changed();
     }
+}
+
+/// A stream of due watches that Core hasn't dropped.
+struct OpenStream {
+    request: DueWatchesRequest,
+    connection: u64,
+    state: Arc<Mutex<State>>,
+    changes: Arc<watch::Sender<u64>>,
+}
+
+impl Drop for OpenStream {
+    fn drop(&mut self) {
+        self.state.lock().open_streams -= 1;
+        self.changes.send_modify(|count| *count += 1);
+    }
+}
+
+fn no_watches() -> WatchError {
+    StreamError::new(AnyReason::Unsupported, "The Store has no watches")
 }
 
 /// Returns when a call that waits up to `wait` ends.
@@ -686,26 +711,24 @@ impl State {
             self.watches.push(Watch {
                 notifier: watch.notifier.clone(),
                 watch: due,
-                returned_at: None,
+                sent_at: None,
             });
         }
         page.watched = true;
         Ok(Some(page))
     }
 
-    /// Returns up to `max_watches` due watches, one of each Stream in turn. If there is none, the
-    /// error is the time when a poll can return a due watch again.
-    fn due_watches(
-        &mut self,
-        request: &PollWatchesRequest,
-    ) -> Result<Vec<DueWatch>, Option<Instant>> {
+    /// Returns the next due watch that `request` can get. The Streams take turns. If there is none,
+    /// the error is the time when the Store can send a watch again.
+    fn next_due(&mut self, request: &DueWatchesRequest) -> Result<DueWatch, Option<Instant>> {
         if self.holds_watches {
             return Err(None);
         }
-        let redeliver_after = request.redeliver_after.unwrap_or_default().try_into();
-        let redeliver_after: Duration = redeliver_after.expect("The runtime checks the time");
+        let redeliver_after = request.redeliver_after.map(TryInto::try_into);
+        let redeliver_after = redeliver_after.unwrap_or(Ok(Duration::from_secs(10)));
+        let redeliver_after = redeliver_after.expect("The runtime checks the time");
         let now = Instant::now();
-        let mut due: BTreeMap<&str, VecDeque<usize>> = BTreeMap::new();
+        let mut due: BTreeMap<&str, usize> = BTreeMap::new();
         let mut again: Option<Instant> = None;
         for (index, kept) in self.watches.iter().enumerate() {
             let DueWatch {
@@ -718,25 +741,23 @@ impl State {
             if !is_due {
                 continue;
             }
-            match kept.returned_at.map(|at| at + redeliver_after) {
+            match kept.sent_at.map(|at| at + redeliver_after) {
                 Some(at) if at > now => again = Some(again.map_or(at, |again| again.min(at))),
-                _ => due.entry(stream_id).or_default().push_back(index),
+                _ => {
+                    due.entry(stream_id).or_insert(index);
+                }
             }
         }
-        let mut turns = vec![];
-        while due.values().any(|watches| !watches.is_empty()) {
-            turns.extend(due.values_mut().filter_map(VecDeque::pop_front));
-        }
-        turns.truncate(request.max_watches as usize);
-        if turns.is_empty() {
+        let after_last = (Bound::Excluded(&self.last_due[..]), Bound::Unbounded);
+        let next = due.range::<str, _>(after_last).next();
+        let Some((_, &index)) = next.or_else(|| due.first_key_value()) else {
             return Err(again);
-        }
-        let watches = turns.into_iter().map(|index| {
-            let kept = &mut self.watches[index];
-            kept.returned_at = Some(now);
-            kept.watch.clone()
-        });
-        Ok(watches.collect())
+        };
+        let kept = &mut self.watches[index];
+        kept.sent_at = Some(now);
+        self.last_due = kept.watch.stream_id.clone();
+        self.sent.push(kept.watch.clone());
+        Ok(kept.watch.clone())
     }
 }
 
@@ -836,7 +857,13 @@ impl StreamStore for MemoryStore {
     ) -> BoxFuture<'a, Result<ReadRecordsResponse, ReadError>> {
         Box::pin(async move {
             let mut changes = self.changes.subscribe();
-            let _waits = Waits::new(self, request.clone(), |state| &mut state.reads);
+            {
+                let mut state = self.state.lock();
+                state.reads.push(request.clone());
+                state.waiting_reads += 1;
+            }
+            let _waiting = WaitingRead(self);
+            self.changed();
             let ends_at = ends_at(request.wait);
             loop {
                 let ends = self.state.lock().ignores_waits || Instant::now() >= ends_at;
@@ -860,40 +887,78 @@ impl StreamStore for MemoryStore {
         unimplemented!("No test describes a Stream of this Store")
     }
 
-    fn poll_watches<'a>(
+    fn due_watches(
+        &self,
+        request: &DueWatchesRequest,
+    ) -> BoxStream<'static, Result<DueWatch, WatchError>> {
+        let mut state = self.state.lock();
+        state.due_calls.push(request.notifier.clone());
+        assert!(!mem::take(&mut state.due_watches_panics), "The Store broke");
+        if state.has_no_watches {
+            return Box::pin(stream::once(ready(Err(no_watches()))));
+        }
+        state.open_streams += 1;
+        let open = OpenStream {
+            request: request.clone(),
+            connection: state.connection,
+            state: self.state.clone(),
+            changes: self.changes.clone(),
+        };
+        drop(state);
+        self.changed();
+        let open = Some((open, self.changes.subscribe()));
+        Box::pin(stream::unfold(open, async |open| {
+            let (open, mut changes) = open?;
+            loop {
+                let next = {
+                    let mut state = open.state.lock();
+                    if state.connection != open.connection {
+                        let lost = StreamError::store_unavailable("The connection is gone");
+                        return Some((Err(lost), None));
+                    }
+                    state.next_due(&open.request)
+                };
+                match next {
+                    Ok(watch) => {
+                        open.changes.send_modify(|count| *count += 1);
+                        return Some((Ok(watch), Some((open, changes))));
+                    }
+                    Err(Some(again)) => {
+                        let _ = tokio::time::timeout_at(again, changes.changed()).await;
+                    }
+                    // The stream has a sender too, so this can't fail.
+                    Err(None) => drop(changes.changed().await),
+                }
+            }
+        }))
+    }
+
+    fn remove_watches<'a>(
         &'a self,
-        request: &'a PollWatchesRequest,
-    ) -> BoxFuture<'a, Result<PollWatchesResponse, WatchError>> {
+        request: &'a RemoveWatchesRequest,
+    ) -> BoxFuture<'a, Result<RemoveWatchesResponse, WatchError>> {
         Box::pin(async move {
             let mut changes = self.changes.subscribe();
-            let _waits = Waits::new(self, request.clone(), |state| &mut state.polls);
-            while self.state.lock().holds_polls {
+            while self.state.lock().holds_removals {
                 let _ = changes.changed().await;
             }
             {
                 let mut state = self.state.lock();
                 if state.has_no_watches {
-                    let message = "The Store has no watches";
-                    return Err(StreamError::new(AnyReason::Unsupported, message));
+                    return Err(no_watches());
                 }
-                let kept = |watch: &Watch| {
-                    watch.notifier != request.notifier || !request.done.contains(&watch.watch)
-                };
-                state.watches.retain(kept);
+                if !request.watches.is_empty() {
+                    assert!(
+                        !mem::take(&mut state.remove_watches_panics),
+                        "The Store broke"
+                    );
+                }
+                state.watches.retain(|kept| {
+                    kept.notifier != request.notifier || !request.watches.contains(&kept.watch)
+                });
             }
             self.changed();
-            let ends_at = ends_at(request.wait);
-            loop {
-                let again = match self.state.lock().due_watches(request) {
-                    Ok(watches) => return Ok(PollWatchesResponse { watches }),
-                    Err(again) => again,
-                };
-                if Instant::now() >= ends_at {
-                    return Ok(PollWatchesResponse::default());
-                }
-                let until = again.map_or(ends_at, |again| again.min(ends_at));
-                let _ = tokio::time::timeout_at(until, changes.changed()).await;
-            }
+            Ok(RemoveWatchesResponse {})
         })
     }
 }
@@ -901,8 +966,11 @@ impl StreamStore for MemoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::{FutureExt, StreamExt};
     use rand::{RngExt, SeedableRng, rngs::StdRng};
     use temporalio_streams::{StreamRuntime, proto::StreamWatch, record::StoreLimits};
+
+    const REDELIVER_AFTER: Duration = Duration::from_secs(10);
 
     /// A run that reads one Stream and leaves a watch when it finds no Record.
     struct Reader {
@@ -912,38 +980,101 @@ mod tests {
         parked: bool,
     }
 
-    // A run that parks with a watch gets each Record of its Stream, for any order of these steps:
+    type DueStream = BoxStream<'static, Result<DueWatch, WatchError>>;
+
+    /// The streams of one notifier, and the runs that it wakes.
+    struct Notifier {
+        store: Arc<MemoryStore>,
+        runtime: StreamRuntime,
+        /// Each open stream, with the watches that it sent and that nobody handled yet.
+        open: Vec<(DueStream, Vec<DueWatch>)>,
+        /// When a stream last sent each watch.
+        sent_at: HashMap<(String, Vec<u8>), Instant>,
+        /// The number of watches that the Store sent again.
+        repeats: usize,
+    }
+
+    impl Notifier {
+        fn open(&mut self) {
+            let request = DueWatchesRequest {
+                notifier: "n".to_string(),
+                redeliver_after: Some(REDELIVER_AFTER.try_into().unwrap()),
+            };
+            let stream = self.runtime.due_watches(&request);
+            self.open.push((stream, vec![]));
+        }
+
+        /// Takes the next watch of the stream at `index`, if the Store sends one now.
+        fn receive(&mut self, index: usize) -> bool {
+            let (stream, received) = &mut self.open[index];
+            let Some(watch) = stream.next().now_or_never() else {
+                return false;
+            };
+            let watch = watch.unwrap().unwrap();
+            let last = self.store.records(&watch.stream_id).pop();
+            let last = last.expect("Only a Stream with a Record has a due watch");
+            assert!(last.offset > watch.after_offset, "{watch:?}");
+            let key = (watch.id.clone(), watch.after_offset.clone());
+            if let Some(at) = self.sent_at.insert(key, Instant::now()) {
+                assert!(at.elapsed() >= REDELIVER_AFTER, "{watch:?}");
+                self.repeats += 1;
+            }
+            received.push(watch);
+            true
+        }
+
+        /// Wakes the runs of the watches that the stream at `index` sent, and removes them.
+        async fn handle(&mut self, index: usize, readers: &mut [Reader]) {
+            let watches = mem::take(&mut self.open[index].1);
+            for watch in &watches {
+                readers[watch.id.parse::<usize>().unwrap()].parked = false;
+            }
+            let request = RemoveWatchesRequest {
+                notifier: "n".to_string(),
+                watches,
+            };
+            self.runtime.remove_watches(&request).await.unwrap();
+        }
+    }
+
+    // A run that parks with a watch gets each Record of its Stream, and the Store sends no watch
+    // twice within `redeliver_after`. That holds for any order of these steps:
     //
     // - A client appends a Record.
     // - A run reads after its cursor. If there is no Record, the read leaves a watch and the run
     //   parks.
-    // - The notifier polls. It wakes the run of each watch that it gets and puts the watch in
-    //   `done`, or it crashes and forgets the watch.
+    // - A Worker opens a stream of due watches. Another Worker can still have one.
+    // - A stream sends a watch.
+    // - A Worker wakes the runs of the watches that it received, and removes the watches.
+    // - A Worker crashes. Its stream ends, and it forgets the watches that it received.
     //
-    // Core and the notifier rely on this rule, and their tests use this Store. A dev server test is
-    // too slow for this many orders.
+    // Core and the notifier rely on these rules, and their tests use this Store. A dev server test
+    // is too slow for this many orders.
     #[tokio::test(start_paused = true)]
     async fn a_run_that_parks_with_a_watch_misses_no_record() {
-        const REDELIVER_AFTER: Duration = Duration::from_secs(10);
         let ids = ["s", "t"];
-        let (mut returned_again, mut waited) = (0, 0);
+        let (mut repeats, mut crashes) = (0, 0);
         for seed in 0..300 {
             let mut rng = StdRng::seed_from_u64(seed);
             let store = MemoryStore::with_streams(&ids).await;
-            let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
+            let mut notifier = Notifier {
+                store: store.clone(),
+                runtime: StreamRuntime::new(store.clone(), StoreLimits::default()),
+                open: vec![],
+                sent_at: HashMap::new(),
+                repeats: 0,
+            };
             let reader = |stream| Reader {
                 stream,
                 cursor: vec![],
                 parked: false,
             };
             let mut readers = [reader("s"), reader("s"), reader("t")];
-            let mut done = vec![];
-            let mut returned: HashMap<Vec<u8>, Instant> = HashMap::new();
-            let steps = rng.random_range(10..60);
-            // The last polls get every due watch, and the notifier doesn't crash any more.
+            let steps = rng.random_range(10..80);
+            // The last steps handle every watch, and no Worker crashes any more.
             for step in 0..steps + 10 {
                 let ends = step >= steps;
-                if !ends && rng.random_bool(0.5) {
+                if !ends && rng.random_bool(0.3) {
                     store.append_from_client(ids[rng.random_range(0..2)], [step]);
                 }
                 for (index, reader) in readers.iter_mut().enumerate() {
@@ -958,45 +1089,32 @@ mod tests {
                             }),
                             ..Default::default()
                         };
-                        let page = runtime.read_records(&read).await.unwrap();
+                        let page = notifier.runtime.read_records(&read).await.unwrap();
                         match page.records.last() {
                             Some(last) => reader.cursor = last.offset.clone(),
                             None => reader.parked = true,
                         }
                     }
                 }
+                if notifier.open.is_empty() || (notifier.open.len() < 2 && rng.random_bool(0.2)) {
+                    notifier.open();
+                }
+                let index = rng.random_range(0..notifier.open.len());
                 if ends {
                     tokio::time::advance(REDELIVER_AFTER).await;
-                } else if rng.random_bool(0.5) {
+                    while notifier.receive(index) {}
+                    notifier.handle(index, &mut readers).await;
                     continue;
                 }
-                let poll = PollWatchesRequest {
-                    notifier: "n".to_string(),
-                    done: mem::take(&mut done),
-                    max_watches: if ends { 10 } else { rng.random_range(0..3) },
-                    wait: Some(
-                        Duration::from_secs(rng.random_range(0..15))
-                            .try_into()
-                            .unwrap(),
-                    ),
-                    redeliver_after: Some(REDELIVER_AFTER.try_into().unwrap()),
-                };
-                let before = Instant::now();
-                let polled = runtime.poll_watches(&poll).await.unwrap();
-                waited += i32::from(before.elapsed() > Duration::ZERO);
-                for watch in polled.watches {
-                    let last = store.records(&watch.stream_id).pop();
-                    let last = last.expect("Only a Stream with a Record has a due watch");
-                    assert!(last.offset > watch.after_offset, "seed {seed}: {watch:?}");
-                    let key = [watch.id.as_bytes(), b"/", &watch.after_offset].concat();
-                    if let Some(at) = returned.insert(key, Instant::now()) {
-                        assert!(at.elapsed() >= REDELIVER_AFTER, "seed {seed}: {watch:?}");
-                        returned_again += 1;
-                    }
-                    if ends || rng.random_bool(0.7) {
-                        readers[watch.id.parse::<usize>().unwrap()].parked = false;
-                        done.push(watch);
-                    }
+                tokio::time::advance(Duration::from_secs(rng.random_range(0..6))).await;
+                if rng.random_bool(0.6) {
+                    notifier.receive(index);
+                }
+                if rng.random_bool(0.3) {
+                    notifier.handle(index, &mut readers).await;
+                } else if rng.random_bool(0.2) {
+                    let (_, lost) = notifier.open.remove(index);
+                    crashes += usize::from(!lost.is_empty());
                 }
             }
             for reader in &readers {
@@ -1007,7 +1125,38 @@ mod tests {
             }
             // Each parked run has one watch, for its next Record.
             assert_eq!(store.watches().len(), readers.len(), "seed {seed}");
+            repeats += notifier.repeats;
         }
-        assert!(returned_again > 0 && waited > 0);
+        assert!(repeats > 0 && crashes > 0);
+    }
+
+    // If many watches of one Stream are due, a watch of another Stream doesn't wait for all of
+    // them.
+    #[tokio::test]
+    async fn the_streams_take_turns() {
+        let store = MemoryStore::with_streams(&["busy", "quiet"]).await;
+        let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
+        for run in 0..10 {
+            let stream = if run == 9 { "quiet" } else { "busy" };
+            let read = ReadRecordsRequest {
+                stream_id: stream.to_string(),
+                watch: Some(StreamWatch {
+                    id: run.to_string(),
+                    notifier: "n".to_string(),
+                }),
+                ..Default::default()
+            };
+            runtime.read_records(&read).await.unwrap();
+        }
+        store.append_from_client("busy", [1]);
+        store.append_from_client("quiet", [1]);
+        let request = DueWatchesRequest {
+            notifier: "n".to_string(),
+            ..Default::default()
+        };
+        let due = runtime.due_watches(&request).take(3);
+        let streams = due.map(|watch| watch.unwrap().stream_id);
+        let streams: Vec<_> = streams.collect().await;
+        assert_eq!(streams, ["busy", "quiet", "busy"]);
     }
 }

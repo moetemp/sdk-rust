@@ -4,10 +4,16 @@ use crate::{
     ids::{MAX_OFFSET_BYTES, validate_offset, validate_stream_id},
     proto::{
         AppendRecordsRequest, AppendRecordsResponse, CreateStreamRequest, CreateStreamResponse,
-        DescribeStreamRequest, DescribeStreamResponse, PollWatchesRequest, PollWatchesResponse,
-        ReadRecordsRequest, ReadRecordsResponse, StreamIdConflictPolicy,
+        DescribeStreamRequest, DescribeStreamResponse, DueWatch, DueWatchesRequest,
+        ReadRecordsRequest, ReadRecordsResponse, RemoveWatchesRequest, RemoveWatchesResponse,
+        StreamIdConflictPolicy,
     },
     record::{StoreLimits, field_len},
+};
+use futures_util::{
+    StreamExt,
+    future::ready,
+    stream::{BoxStream, once},
 };
 use prost::Message;
 use prost_types::Duration;
@@ -211,32 +217,36 @@ impl StreamRuntime {
         fit_page(page, &request.after_offset, max_records, max_bytes)
     }
 
-    /// Removes the watches in `done` from the Store, and returns the due watches of one notifier.
-    /// See [`StreamStore::poll_watches`].
-    pub async fn poll_watches(
+    /// Returns the due watches of one notifier. See [`StreamStore::due_watches`].
+    pub fn due_watches(
         &self,
-        request: &PollWatchesRequest,
-    ) -> Result<PollWatchesResponse, WatchError> {
-        if request.notifier.is_empty() {
-            return Err(StreamError::invalid_argument("The poll has no notifier"));
+        request: &DueWatchesRequest,
+    ) -> BoxStream<'static, Result<DueWatch, WatchError>> {
+        let valid = validate_notifier(&request.notifier)
+            .and_then(|()| validate_time("redeliver_after", request.redeliver_after));
+        if let Err(error) = valid {
+            return once(ready(Err(error))).boxed();
         }
-        if request.max_watches < 0 {
-            return Err(StreamError::invalid_argument(
-                "max_watches must be 0 or more",
-            ));
-        }
-        validate_time("wait", request.wait)?;
-        validate_time("redeliver_after", request.redeliver_after)?;
-        let polled = self.store.poll_watches(request).await?;
-        for watch in &polled.watches {
-            // The notifier sends each watch back in `done`, so a bad one would fail that call.
+        let watches = self.store.due_watches(request).map(|watch| {
+            let watch = watch?;
+            // The notifier sends the watch back to remove it, so a bad one would fail that call.
             validate_offset(
                 &watch.after_offset,
                 "The offset of a watch from the Store",
                 AnyReason::StoreCorrupt,
             )?;
-        }
-        Ok(polled)
+            Ok(watch)
+        });
+        watches.boxed()
+    }
+
+    /// Removes the watches that a notifier handled. See [`StreamStore::remove_watches`].
+    pub async fn remove_watches(
+        &self,
+        request: &RemoveWatchesRequest,
+    ) -> Result<RemoveWatchesResponse, WatchError> {
+        validate_notifier(&request.notifier)?;
+        self.store.remove_watches(request).await
     }
 
     /// Returns the offset of the newest Record of a Stream as `last_offset`.
@@ -267,6 +277,13 @@ pub struct ReadPage {
 /// Maximum length of the id of a watch in bytes. Core builds the id from a Workflow id and a run
 /// id, and the server limits a Workflow id to 1,000 bytes by default.
 const MAX_WATCH_ID_BYTES: usize = 1100;
+
+fn validate_notifier(notifier: &str) -> Result<(), AnyError> {
+    if notifier.is_empty() {
+        return Err(StreamError::invalid_argument("The request has no notifier"));
+    }
+    Ok(())
+}
 
 fn validate_time(field: &str, time: Option<Duration>) -> Result<(), AnyError> {
     let Some(Duration { seconds, nanos }) = time else {
@@ -404,8 +421,8 @@ mod tests {
         }
     }
 
-    fn valid_poll() -> PollWatchesRequest {
-        PollWatchesRequest {
+    fn valid_due() -> DueWatchesRequest {
+        DueWatchesRequest {
             notifier: "n".to_string(),
             ..Default::default()
         }
@@ -505,14 +522,15 @@ mod tests {
                 .map(drop)
                 .map_err(|e| e.to_string())
         };
-        let poll = async |change: fn(&mut PollWatchesRequest)| {
-            let mut request = valid_poll();
+        let due = async |change: fn(&mut DueWatchesRequest)| {
+            let mut request = valid_due();
             change(&mut request);
-            runtime
-                .poll_watches(&request)
-                .await
-                .map(drop)
-                .map_err(|e| e.to_string())
+            let watch = runtime.due_watches(&request).next().await.unwrap();
+            watch.map(drop).map_err(|e| e.to_string())
+        };
+        let remove = async || {
+            let removed = runtime.remove_watches(&Default::default()).await;
+            removed.map(drop).map_err(|e| e.to_string())
         };
         let invalid = |message: &str| AnyError::invalid_argument(message).to_string();
         let no_id = || invalid("The Stream id is empty");
@@ -603,17 +621,14 @@ mod tests {
                 invalid("The watch has no notifier"),
             ),
             (
-                poll(|r| r.notifier.clear()).await,
-                invalid("The poll has no notifier"),
+                due(|r| r.notifier.clear()).await,
+                invalid("The request has no notifier"),
             ),
             (
-                poll(|r| r.max_watches = -1).await,
-                invalid("max_watches must be 0 or more"),
-            ),
-            (
-                poll(|r| r.redeliver_after = seconds(-1)).await,
+                due(|r| r.redeliver_after = seconds(-1)).await,
                 invalid("redeliver_after must be 0 or more"),
             ),
+            (remove().await, invalid("The request has no notifier")),
         ];
         for (result, error) in cases {
             assert_eq!(result, Err(error));
@@ -890,14 +905,13 @@ mod tests {
         }
         let long_watch = "The offset of a watch from the Store has 1025 bytes, more than 1024";
         for (after_offset, corrupt) in [("a", None), (long.as_str(), Some(long_watch))] {
-            let answer = PollWatchesResponse {
-                watches: vec![DueWatch {
-                    after_offset: after_offset.as_bytes().to_vec(),
-                    ..Default::default()
-                }],
+            let watch = DueWatch {
+                after_offset: after_offset.as_bytes().to_vec(),
+                ..Default::default()
             };
-            store.answers.lock().watches = answer.clone();
-            expect(runtime.poll_watches(&valid_poll()).await, answer, corrupt);
+            store.answers.lock().watch = watch.clone();
+            let received = runtime.due_watches(&valid_due()).next().await;
+            expect(received.unwrap(), watch, corrupt);
         }
     }
 }

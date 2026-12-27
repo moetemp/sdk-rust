@@ -23,8 +23,8 @@
 //! several waiting calls in one request.
 //!
 //! A **watch** says that a Workflow run waits for the next Record of a Stream. Core leaves it in
-//! the Store with a read. A **notifier** gets the due watches with [`StreamStore::poll_watches`]
-//! and wakes their runs.
+//! the Store with a read. When the Record comes, the Store sends the watch to a **notifier**, which
+//! wakes the run. See [`StreamStore::due_watches`].
 
 pub mod attempt;
 mod error;

@@ -2,7 +2,7 @@
 //!
 //! A run parks when Workflow code waits for a Record of a quiet Stream. Core then completes the
 //! Workflow Task and leaves a watch in the Store. Nothing in Temporal knows about the next Record,
-//! so a notifier asks the Store for the due watches and wakes their runs.
+//! so the Store sends the due watches to a notifier, which wakes their runs.
 //!
 //! There's one notifier for each Task Queue and Store. The rest of Core uses it only through the
 //! [`Notifier`] trait. [`ActivityNotifier`] runs it in a Temporal Activity, so the server chooses
@@ -13,25 +13,28 @@
 //! 1. A run reads Stream `orders` up to offset 5 and parks. Its watch has the offset 5, the id of
 //!    the run and the id of the notifier.
 //! 2. A client appends the Record with offset 6.
-//! 3. The `poll_watches` call of the notifier returns the watch.
+//! 3. The Store sends the watch on the `due_watches` stream of the notifier.
 //! 4. The notifier sends an Update with the name [`WAKE_UPDATE`] to the run. The Update starts a
 //!    Workflow Task, and Core reads Stream `orders` in it.
 //! 5. Core rejects the Update when it completes the Workflow Task. A rejected Update leaves no
 //!    event in History, so a wake that finds no Record adds none.
-//! 6. The next `poll_watches` call has the watch in `done`, and the Store removes it.
+//! 6. The notifier removes the watch with `remove_watches`. If it crashes before that, the Store
+//!    sends the watch again after 10 seconds.
 
 use crate::worker::{
     PollerBehavior, TaskPollers, Worker, WorkerConfig, WorkerVersioningStrategy,
     client::WorkerClient,
 };
-use futures_util::future::BoxFuture;
+use futures_util::{
+    FutureExt, StreamExt,
+    future::{BoxFuture, Fuse, FusedFuture},
+    stream::BoxStream,
+};
 use parking_lot::Mutex;
 use prost_types::Duration as ProtoDuration;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, hash_map::Entry},
-    sync::Arc,
-    time::Duration,
+    collections::HashMap, mem, panic::AssertUnwindSafe, pin::pin, sync::Arc, time::Duration,
 };
 use temporalio_client::grpc::WorkflowService;
 use temporalio_common::{
@@ -56,11 +59,11 @@ use temporalio_common::{
 };
 use temporalio_streams::{
     AnyError, AnyReason, StreamError, StreamRuntime, WatchError,
-    proto::{DueWatch, PollWatchesRequest},
+    proto::{DueWatch, DueWatchesRequest, RemoveWatchesRequest},
 };
 use tokio::{
     sync::{Notify, OnceCell},
-    task::JoinSet,
+    task::{JoinError, JoinSet},
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
@@ -83,26 +86,32 @@ const ACTIVITY_TIMEOUT: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
 /// How often a Worker starts the Activity again, in case it ended.
 const RESTART_INTERVAL: Duration = Duration::from_secs(60);
 
-/// How long a `poll_watches` call waits for a due watch.
-const POLL_WAIT: Duration = Duration::from_secs(8);
-/// How long the notifier waits for the response to a `poll_watches` call.
-const POLL_TIMEOUT: Duration = Duration::from_secs(18);
-/// The pause between two `poll_watches` calls. The next call can then return several watches that
-/// became due during the pause.
-const POLL_PAUSE: Duration = Duration::from_millis(50);
-/// The longest pause after failed `poll_watches` calls.
-const MAX_POLL_PAUSE: Duration = Duration::from_secs(10);
-/// How long the notifier goes on without a successful `poll_watches` call. After that, another
-/// Worker can try.
-const MAX_STORE_OUTAGE: Duration = Duration::from_secs(60);
-/// How long a Store waits before it returns a watch again that isn't in `done`.
+/// How long a Store waits before it sends a watch again that the notifier didn't remove.
 const REDELIVER_AFTER: Duration = Duration::from_secs(10);
+/// The pause between two streams of due watches. It doubles after each stream that wasn't healthy,
+/// up to the maximum.
+const FIRST_RETRY_PAUSE: Duration = Duration::from_millis(50);
+const MAX_RETRY_PAUSE: Duration = Duration::from_secs(10);
+/// A stream that sent no watch is healthy after this time.
+const HEALTHY_AFTER: Duration = Duration::from_secs(10);
+/// How long the notifier goes on without a healthy stream. After that, another Worker can try.
+const MAX_STORE_OUTAGE: Duration = Duration::from_secs(60);
+/// How long the Store has for the response to a `remove_watches` call.
+const REMOVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the Store has for the response to the check before the first read of a Worker, which is
+/// a `remove_watches` call with no watch. A run waits for it.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(1);
+/// The pause after a `remove_watches` call that failed.
+const REMOVE_PAUSE: Duration = Duration::from_secs(1);
 
 /// Maximum number of wakes at the same time.
 const MAX_WAKES: usize = 100;
 /// How long the server has for the response to a wake Update. The server responds after at most 20
 /// seconds, even if no Worker handled the Update.
 const WAKE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often the notifier sends a wake if no Worker handles it. A run whose Workers are gone would
+/// keep one of the [`MAX_WAKES`] places otherwise.
+const MAX_WAKE_CALLS: usize = 2;
 
 /// Wakes the parked runs of one Task Queue that wait on one Store.
 pub(crate) trait Notifier: Send + Sync {
@@ -164,7 +173,7 @@ impl ActivityNotifier {
     /// Returns the id of the notifier. It's a hash, so it has a fixed length and no character that
     /// a Store has to escape.
     async fn id(&self) -> Result<&str, Status> {
-        let hash = async || {
+        let id = async || {
             let workers = self.client.workers();
             let namespace = workers.namespace_description_source(&self.namespace);
             let namespace = namespace
@@ -174,16 +183,10 @@ impl ActivityNotifier {
             // the id of the Namespace.
             let info = namespace.namespace_info.as_ref();
             let namespace = info.map_or(&self.namespace, |info| &info.id);
-            let mut hash = Sha256::new();
-            for part in [&namespace[..], &self.task_queue, &self.store] {
-                // Without the lengths, the parts `ab` and `c` give the same hash as `a` and `bc`.
-                hash.update((part.len() as u64).to_be_bytes());
-                hash.update(part);
-            }
-            let hash = hash.finalize();
-            Ok(hash.iter().map(|byte| format!("{byte:02x}")).collect())
+            let parts = [&namespace[..], &self.task_queue, &self.store];
+            Ok(hash(parts.map(str::as_bytes)))
         };
-        self.id.get_or_try_init(hash).await.map(|id| &id[..])
+        self.id.get_or_try_init(id).await.map(|id| &id[..])
     }
 
     /// Returns the id of the Activity, which is also the name of its Task Queue.
@@ -301,16 +304,14 @@ impl ActivityNotifier {
     /// Returns `None` if no run can park on this Store, because it has no watches.
     async fn next_worker(&self) -> Option<Worker> {
         loop {
-            match tokio::time::timeout(POLL_TIMEOUT, check_watches(&self.runtime)).await {
-                Ok(Ok(())) => {
-                    if let Ok(task_queue) = self.activity_id().await {
-                        return self.activity_worker(task_queue);
-                    }
+            if let Ok(task_queue) = self.activity_id().await {
+                match self.check_store().await {
+                    Ok(()) => return self.activity_worker(task_queue),
+                    Err(error) if error.reason == AnyReason::Unsupported => return None,
+                    Err(_) => {}
                 }
-                Ok(Err(error)) if error.reason == AnyReason::Unsupported => return None,
-                _ => {}
             }
-            tokio::time::sleep(MAX_POLL_PAUSE).await;
+            tokio::time::sleep(MAX_RETRY_PAUSE).await;
         }
     }
 
@@ -409,57 +410,68 @@ impl ActivityNotifier {
         ActivityExecutionResult::fail(Failure::application_failure(ended, false))
     }
 
-    /// Asks the Store for due watches and wakes their runs, until no `poll_watches` call has
-    /// succeeded for `MAX_STORE_OUTAGE`. Returns the last error.
+    /// Wakes the run of each due watch, until there was no healthy stream of them for
+    /// `MAX_STORE_OUTAGE`. Returns the last error.
     async fn wake_runs(&self) -> WatchError {
         let notifier = match self.id().await {
             Ok(id) => id.to_string(),
-            Err(status) => return StreamError::store_unavailable(status.to_string()),
+            Err(status) => return cant_start(&status),
         };
+        let mut due = DueWatches::new(self.runtime.clone(), notifier.clone());
         let mut wakes = Wakes::default();
-        let mut done: Vec<DueWatch> = vec![];
-        let mut last_success = Instant::now();
-        let mut pause = POLL_PAUSE;
+        // The watches that the notifier has to remove, and the call that removes some of them.
+        let mut handled = vec![];
+        let mut removal = pin!(Fuse::terminated());
         loop {
-            done.extend(wakes.take_finished(self));
-            let request = PollWatchesRequest {
-                notifier: notifier.clone(),
-                done: done.clone(),
-                max_watches: (MAX_WAKES - wakes.runs.len()) as i32,
-                wait: proto(POLL_WAIT),
-                redeliver_after: proto(REDELIVER_AFTER),
-            };
-            let polled = tokio::time::timeout(POLL_TIMEOUT, self.runtime.poll_watches(&request));
-            let polled = polled.await.unwrap_or_else(|_| {
-                Err(StreamError::store_unavailable(
-                    "The Store didn't respond to a poll_watches call",
-                ))
-            });
-            match polled {
-                Ok(due) => {
-                    done.clear();
-                    last_success = Instant::now();
-                    pause = POLL_PAUSE;
-                    for watch in due.watches {
-                        wakes.add(self, watch);
-                    }
-                }
-                Err(error) if last_success.elapsed() >= MAX_STORE_OUTAGE => return error,
-                Err(error) => {
-                    debug!(%error, store = %self.store, "The Store refused a poll_watches call");
-                    pause = (pause * 2).min(MAX_POLL_PAUSE);
-                }
+            if removal.is_terminated() && !handled.is_empty() {
+                let watches = mem::take(&mut handled);
+                removal.set(self.remove_handled(notifier.clone(), watches).fuse());
             }
-            tokio::time::sleep(pause).await;
+            tokio::select! {
+                watch = due.next(), if wakes.calls.len() < MAX_WAKES => match watch {
+                    Ok(watch) => wakes.add(self, watch),
+                    Err(error) => return error,
+                },
+                Some(ended) = wakes.calls.join_next() => handled.extend(wakes.ended(self, ended)),
+                kept = &mut removal, if !removal.is_terminated() => handled.extend(kept),
+            }
         }
     }
 
-    /// Returns a future that wakes the run with this watch `id`. Its result is false if the server
-    /// can't start a Workflow Task for the run now.
-    fn wake(&self, id: &str) -> impl Future<Output = bool> + Send + use<> {
+    /// Removes `watches` from the Store. Returns the ones that the next call has to remove.
+    async fn remove_handled(&self, notifier: String, watches: Vec<DueWatch>) -> Vec<DueWatch> {
+        let request = RemoveWatchesRequest { notifier, watches };
+        let Err(error) = remove_watches(&self.runtime, &request, REMOVE_TIMEOUT).await else {
+            return vec![];
+        };
+        debug!(%error, store = %self.store, "The Store didn't remove the watches of woken runs");
+        tokio::time::sleep(REMOVE_PAUSE).await;
+        request.watches
+    }
+
+    /// Fails if the Store can't send a due watch to this Worker.
+    async fn check_store(&self) -> Result<(), AnyError> {
+        let id = self.id().await.map_err(|status| cant_start(&status))?;
+        let nothing = RemoveWatchesRequest {
+            notifier: id.to_string(),
+            ..Default::default()
+        };
+        remove_watches(&self.runtime, &nothing, CHECK_TIMEOUT).await
+    }
+
+    /// Returns a future that wakes the run of `watch`. Its result is true if the run doesn't need
+    /// the watch any more.
+    fn wake(&self, watch: &DueWatch) -> impl Future<Output = bool> + Send + use<> {
         let connection = self.connection();
         let (namespace, identity) = (self.namespace.clone(), self.client.identity());
-        let id = id.to_string();
+        let id = watch.id.clone();
+        // The Store can send the watch again while the server still has the wake. The same id makes
+        // both one Update.
+        let update_id = hash([
+            id.as_bytes(),
+            watch.stream_id.as_bytes(),
+            &watch.after_offset,
+        ]);
         async move {
             let (Ok(mut connection), Some((run_id, workflow_id))) =
                 (connection, id.split_once('/'))
@@ -467,9 +479,7 @@ impl ActivityNotifier {
                 warn!(%id, "A Stream watch has no run that the notifier can wake");
                 return true;
             };
-            // A repeat with the same Update id doesn't start another Workflow Task.
-            let update_id = Uuid::new_v4().to_string();
-            loop {
+            for _ in 0..MAX_WAKE_CALLS {
                 let mut request = UpdateWorkflowExecutionRequest {
                     namespace: namespace.clone(),
                     workflow_execution: Some(WorkflowExecution {
@@ -495,20 +505,25 @@ impl ActivityNotifier {
                 .into_request();
                 request.set_timeout(WAKE_TIMEOUT);
                 match connection.update_workflow_execution(request).await {
-                    Ok(response) => {
-                        if response.get_ref().stage() >= Stage::Accepted {
-                            return true;
-                        }
-                    }
+                    Ok(response) if response.get_ref().stage() >= Stage::Accepted => return true,
+                    // No Worker handled the Update yet.
+                    Ok(_) => {}
                     // The run ended.
                     Err(status) if status.code() == Code::NotFound => return true,
-                    Err(status) if status.code() == Code::DeadlineExceeded => {}
+                    Err(status)
+                        if matches!(status.code(), Code::DeadlineExceeded | Code::Cancelled) => {}
+                    Err(status) if stays(&status) => {
+                        warn!(%status, %run_id, "The notifier can't wake a run for a Stream");
+                        return false;
+                    }
                     Err(status) => {
                         debug!(%status, %run_id, "Can't wake a run for a Stream now");
                         return false;
                     }
                 }
             }
+            debug!(%run_id, "No Worker handled the wake of a run for a Stream");
+            false
         }
     }
 }
@@ -525,15 +540,9 @@ impl Notifier for ActivityNotifier {
 
     fn start(&self) -> BoxFuture<'_, Result<String, AnyError>> {
         Box::pin(async {
-            check_watches(&self.runtime).await?;
-            self.start_activity().await.map_err(|status| {
-                let message = format!("Core can't start the notifier of the Store: {status}");
-                if stays(&status) {
-                    StreamError::new(AnyReason::Unsupported, message)
-                } else {
-                    StreamError::store_unavailable(message)
-                }
-            })
+            self.check_store().await?;
+            let started = self.start_activity().await;
+            started.map_err(|status| cant_start(&status))
         })
     }
 }
@@ -544,14 +553,45 @@ async fn complete(worker: &Worker, completion: ActivityTaskCompletion) {
     }
 }
 
-/// Fails if the Store has no `poll_watches`, or doesn't respond.
-async fn check_watches(runtime: &StreamRuntime) -> Result<(), WatchError> {
-    // A call that wants no watch returns immediately.
-    let nothing = PollWatchesRequest {
-        notifier: "check".to_string(),
-        ..Default::default()
-    };
-    runtime.poll_watches(&nothing).await.map(drop)
+/// Calls `remove_watches`. A Store that panics or that doesn't respond within `timeout` gives an
+/// error too.
+async fn remove_watches(
+    runtime: &StreamRuntime,
+    request: &RemoveWatchesRequest,
+    timeout: Duration,
+) -> Result<(), WatchError> {
+    let removed = AssertUnwindSafe(runtime.remove_watches(request)).catch_unwind();
+    match tokio::time::timeout(timeout, removed).await {
+        Ok(Ok(removed)) => removed.map(drop),
+        Ok(Err(_)) => Err(StreamError::store_corrupt(
+            "The Store panicked in remove_watches",
+        )),
+        Err(_) => Err(StreamError::store_unavailable(format!(
+            "The Store hasn't responded to remove_watches for {timeout:?}"
+        ))),
+    }
+}
+
+/// Returns the error of a Worker that can't reach the notifier's Activity on the server.
+fn cant_start(status: &Status) -> AnyError {
+    let message = format!("Core can't start the notifier of the Store: {status}");
+    if stays(status) {
+        StreamError::new(AnyReason::Unsupported, message)
+    } else {
+        StreamError::store_unavailable(message)
+    }
+}
+
+/// Returns the hash of `parts`. An id from it has a fixed length.
+fn hash<const N: usize>(parts: [&[u8]; N]) -> String {
+    let mut hash = Sha256::new();
+    for part in parts {
+        // Without the lengths, the parts `ab` and `c` give the same hash as `a` and `bc`.
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part);
+    }
+    let hash = hash.finalize();
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Returns true if a repeat of the call fails in the same way, until somebody changes the server.
@@ -566,12 +606,81 @@ fn proto(duration: Duration) -> Option<ProtoDuration> {
     duration.try_into().ok()
 }
 
+/// The due watches of one notifier. If a stream of the Store fails, they come from a new one.
+struct DueWatches {
+    runtime: Arc<StreamRuntime>,
+    request: DueWatchesRequest,
+    /// The open stream, and when it opened.
+    stream: Option<(BoxStream<'static, Result<DueWatch, WatchError>>, Instant)>,
+    /// When a stream was last healthy. At the start, that's now.
+    healthy_at: Instant,
+    /// When the next stream can open.
+    open_at: Instant,
+    pause: Duration,
+}
+
+impl DueWatches {
+    fn new(runtime: Arc<StreamRuntime>, notifier: String) -> Self {
+        Self {
+            runtime,
+            request: DueWatchesRequest {
+                notifier,
+                redeliver_after: proto(REDELIVER_AFTER),
+            },
+            stream: None,
+            healthy_at: Instant::now(),
+            open_at: Instant::now(),
+            pause: FIRST_RETRY_PAUSE,
+        }
+    }
+
+    /// Returns the next watch. Fails after `MAX_STORE_OUTAGE` without a healthy stream.
+    async fn next(&mut self) -> Result<DueWatch, WatchError> {
+        loop {
+            let (stream, opened_at) = match &mut self.stream {
+                Some(open) => open,
+                closed => {
+                    tokio::time::sleep_until(self.open_at).await;
+                    let (runtime, request) = (self.runtime.clone(), self.request.clone());
+                    // The call can panic too, so it has to run inside of the stream.
+                    let stream = async move { runtime.due_watches(&request) }.flatten_stream();
+                    let stream = AssertUnwindSafe(stream).catch_unwind().map(|watch| {
+                        let panicked = "The Store panicked in due_watches";
+                        watch.unwrap_or_else(|_| Err(StreamError::store_corrupt(panicked)))
+                    });
+                    closed.insert((stream.boxed(), Instant::now()))
+                }
+            };
+            let error = match stream.next().await {
+                Some(Ok(watch)) => {
+                    self.healthy_at = Instant::now();
+                    self.pause = FIRST_RETRY_PAUSE;
+                    return Ok(watch);
+                }
+                Some(Err(error)) => error,
+                None => StreamError::store_unavailable("The Store ended the stream of due watches"),
+            };
+            if opened_at.elapsed() >= HEALTHY_AFTER {
+                self.healthy_at = Instant::now();
+                self.pause = FIRST_RETRY_PAUSE;
+            }
+            self.stream = None;
+            if self.healthy_at.elapsed() >= MAX_STORE_OUTAGE {
+                return Err(error);
+            }
+            debug!(%error, "The stream of due watches failed");
+            self.open_at = Instant::now() + self.pause;
+            self.pause = (self.pause * 2).min(MAX_RETRY_PAUSE);
+        }
+    }
+}
+
 /// The wakes that wait for the response of the server.
 #[derive(Default)]
 struct Wakes {
     /// Maps the `id` of the watches of each run to its wake.
     runs: HashMap<String, Wake>,
-    /// Returns the `id`, and false if the wake failed.
+    /// Returns the `id`, and true if the run doesn't need the watches of the wake any more.
     calls: JoinSet<(String, bool)>,
 }
 
@@ -586,44 +695,42 @@ struct Wake {
 impl Wakes {
     /// Wakes the run of `watch`. A run gets one wake at a time.
     fn add(&mut self, notifier: &ActivityNotifier, watch: DueWatch) {
-        match self.runs.entry(watch.id.clone()) {
-            Entry::Vacant(run) => {
-                let (id, woken) = (watch.id.clone(), notifier.wake(&watch.id));
-                self.calls.spawn(async move { (id, woken.await) });
-                run.insert(Wake {
-                    watches: vec![watch],
-                    later: vec![],
-                });
-            }
-            Entry::Occupied(mut run) => {
-                let wake = run.get_mut();
-                // The Store returns a watch again if its wake takes long.
-                if !wake.watches.contains(&watch) && !wake.later.contains(&watch) {
-                    wake.later.push(watch);
-                }
-            }
+        let Some(wake) = self.runs.get_mut(&watch.id) else {
+            return self.start(notifier, vec![watch]);
+        };
+        // The Store sends a watch again if its wake takes long.
+        if !wake.watches.contains(&watch) && !wake.later.contains(&watch) {
+            wake.later.push(watch);
         }
     }
 
-    /// Returns the watches of the wakes that ended, except for those that failed. The Store returns
-    /// the watches of a failed wake again.
-    fn take_finished(&mut self, notifier: &ActivityNotifier) -> Vec<DueWatch> {
-        let mut done = vec![];
-        while let Some(finished) = self.calls.try_join_next() {
-            let Ok((id, woken)) = finished else {
-                continue;
-            };
-            let Some(wake) = self.runs.remove(&id) else {
-                continue;
-            };
-            if woken {
-                done.extend(wake.watches);
-                for watch in wake.later {
-                    self.add(notifier, watch);
-                }
-            }
-        }
-        done
+    /// Wakes the run of `watches`, which all have the same `id`.
+    fn start(&mut self, notifier: &ActivityNotifier, watches: Vec<DueWatch>) {
+        let Some(first) = watches.first() else {
+            return;
+        };
+        let (id, wake) = (first.id.clone(), notifier.wake(first));
+        let later = vec![];
+        self.runs.insert(id.clone(), Wake { watches, later });
+        self.calls.spawn(async move { (id, wake.await) });
+    }
+
+    /// Returns the watches that the notifier has to remove after a wake `ended`. The Store sends
+    /// the watches of a wake that failed again.
+    fn ended(
+        &mut self,
+        notifier: &ActivityNotifier,
+        ended: Result<(String, bool), JoinError>,
+    ) -> Vec<DueWatch> {
+        // A wake doesn't panic, and nobody stops it.
+        let Ok((id, handled)) = ended else {
+            return vec![];
+        };
+        let Some(wake) = self.runs.remove(&id) else {
+            return vec![];
+        };
+        self.start(notifier, wake.later);
+        if handled { wake.watches } else { vec![] }
     }
 }
 
@@ -673,7 +780,8 @@ mod tests {
     use crate::{test_help::stream_store::MemoryStore, worker::client::mocks::mock_worker_client};
     use temporalio_streams::record::StoreLimits;
 
-    // If a Worker can't reach the Store any more, it gives the notifier up after a minute. Without
+    // If the Store can't send a watch to a Worker, that Worker gives the notifier up after a
+    // minute. Without
     // that, it would keep the Activity with its heartbeats, and no run of the Task Queue would
     // wake.
     //
@@ -697,8 +805,9 @@ mod tests {
         let start = Instant::now();
         notifier.wake_runs().await;
         let (minute, ran) = (Duration::from_secs(60), start.elapsed());
-        assert!(ran >= minute && ran <= minute + MAX_POLL_PAUSE, "{ran:?}");
+        assert!(ran >= minute && ran <= minute + MAX_RETRY_PAUSE, "{ran:?}");
         // The pauses grow, so a Store that comes back gets no burst of calls.
-        assert!(store.polls().len() < 20, "{} calls", store.polls().len());
+        let calls = store.due_calls().len();
+        assert!(calls < 20, "{calls} calls");
     }
 }
