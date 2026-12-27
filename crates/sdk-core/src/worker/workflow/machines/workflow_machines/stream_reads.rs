@@ -36,6 +36,8 @@ use temporalio_streams::{
 
 /// Maximum size of the pages that the read calls of a run ask for together.
 const MAX_RUN_READ_BYTES: i64 = 16 * 1024 * 1024;
+/// The longest read window. A user can set `Duration::MAX`, and an `Instant` has no room for it.
+const MAX_READ_WINDOW: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 /// The minimum time by which Core shortens a Timer. A shorter delay is normal for a Workflow Task
 /// without reads, and a Timer isn't that exact.
 const MIN_HELD_TIME: Duration = Duration::from_millis(10);
@@ -360,7 +362,7 @@ impl WorkflowMachines {
 
     fn extend_read_window(&mut self, mkey: MachineKey, now: Instant) {
         let store = &self.subscription(mkey).subscription().stream.store;
-        let window = self.streams.read_window(store);
+        let window = self.streams.read_window(store).min(MAX_READ_WINDOW);
         self.streams.reads.extend_window(now + window);
     }
 

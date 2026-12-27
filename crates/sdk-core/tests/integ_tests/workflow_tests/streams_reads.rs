@@ -79,8 +79,8 @@ const SHORT_TASK_TIMEOUT: Duration = Duration::from_secs(2);
 /// A read window for the tests in which a run parks.
 const SHORT_WINDOW: Duration = Duration::from_millis(200);
 
-/// A read window that doesn't end during a test.
-const LONG_WINDOW: Duration = Duration::from_secs(300);
+/// A read window that never ends.
+const LONG_WINDOW: Duration = Duration::MAX;
 
 /// What Workflow code does in one activation: the commands that it sends, and the subscriptions that
 /// it awaits after them.
