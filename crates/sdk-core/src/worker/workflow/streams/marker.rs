@@ -240,17 +240,13 @@ fn decode_reads(
         }
         for delivery in &entry.deliveries {
             match &delivery.result {
-                None => {
-                    let seq = entry.seq;
-                    return Err(bad(format!(
-                        "has a delivery to subscription {seq} with no result"
-                    )));
-                }
                 Some(stream_read_delivery::Result::Failure(failure)) => check_reason(failure)?,
+                // The replay reads no Records for an entry with no hash, so it would panic when it
+                // takes them.
                 Some(stream_read_delivery::Result::Records(_)) if version.is_none() => {
                     return Err(bad("has Records with no hash".to_string()));
                 }
-                Some(_) => {}
+                _ => {}
             }
         }
     }
