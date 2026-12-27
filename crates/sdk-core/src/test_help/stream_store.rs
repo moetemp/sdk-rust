@@ -173,6 +173,8 @@ struct State {
     has_no_watches: bool,
     /// Whether no `poll_watches` returns a watch.
     holds_watches: bool,
+    /// Whether each `poll_watches` gets no response.
+    holds_polls: bool,
 }
 
 /// In-memory Store that recognizes repeated Records and fences older attempts.
@@ -435,6 +437,17 @@ impl MemoryStore {
     /// Makes the Store refuse each `poll_watches`, as a Store without this method does.
     pub fn have_no_watches(&self) {
         self.state.lock().has_no_watches = true;
+    }
+
+    /// Gives no response to `poll_watches`, until [`Self::release_polls`].
+    pub fn hold_polls(&self) {
+        self.state.lock().holds_polls = true;
+    }
+
+    /// Ends [`Self::hold_polls`].
+    pub fn release_polls(&self) {
+        self.state.lock().holds_polls = false;
+        self.changed();
     }
 
     /// Returns no due watch until [`Self::release_watches`]. A test can then start the next
@@ -849,6 +862,9 @@ impl StreamStore for MemoryStore {
         Box::pin(async move {
             let mut changes = self.changes.subscribe();
             let _waits = Waits::new(self, request.clone(), |state| &mut state.polls);
+            while self.state.lock().holds_polls {
+                let _ = changes.changed().await;
+            }
             {
                 let mut state = self.state.lock();
                 if state.has_no_watches {

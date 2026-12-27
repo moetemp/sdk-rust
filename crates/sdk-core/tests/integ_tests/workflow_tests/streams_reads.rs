@@ -1696,16 +1696,28 @@ async fn an_outage_gives_a_backoff_and_no_error() {
 }
 
 // A Store that doesn't respond counts as an outage too.
+//
+// - In the `read` case, the Store doesn't answer the read.
+// - In the `watch_check` case, it doesn't answer the `poll_watches` call that Core makes before the
+//   first read of a Worker.
+#[rstest::rstest]
+#[case::read(|store: &MemoryStore| store.hold_reads("s"))]
+#[case::watch_check(MemoryStore::hold_polls)]
 #[tokio::test]
-async fn a_store_that_does_not_respond_gives_a_backoff() {
-    let (store, run) =
-        start_with_window("read_no_response", &["s"], SHORT_WINDOW, SHORT_TASK_TIMEOUT).await;
+async fn a_store_that_does_not_respond_gives_a_backoff(#[case] hold: fn(&MemoryStore)) {
+    let store = MemoryStore::with_streams(&["s"]).await;
     store.append_from_client("s", [1]);
-    store.hold_reads("s");
+    hold(&store);
+    let settings = StreamSettings::builder().read_window(SHORT_WINDOW).build();
+    let runtimes = runtimes([(STORE, store.clone())]).with_settings(settings);
+    let mut starter = starter("read_no_response", runtimes);
+    starter.workflow_options.task_timeout = Some(SHORT_TASK_TIMEOUT);
+    let run = ReadRun::new(TestRun::start(starter).await);
     let mut code = waits_out_backoffs(1);
     let activations = drive(&run.lang, |activation| {
         if !backoffs([activation]).is_empty() {
             store.accept_reads("s");
+            store.release_polls();
         }
         code(activation)
     })

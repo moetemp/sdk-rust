@@ -296,20 +296,6 @@ const LAST_READ_TIMEOUT: Duration = Duration::from_secs(1);
 /// for a Record.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Makes a read call. No response within `timeout` counts as an outage.
-async fn read_within(
-    timeout: Duration,
-    runtime: &StreamRuntime,
-    request: &ReadRecordsRequest,
-) -> Result<ReadRecordsResponse, ReadError> {
-    let read = tokio::time::timeout(timeout, runtime.read_records(request));
-    read.await.unwrap_or_else(|_| {
-        Err(StreamError::store_unavailable(format!(
-            "The Store hasn't responded to a read for {timeout:?}"
-        )))
-    })
-}
-
 type Response = Result<AppendRecordsResponse, AppendError>;
 
 /// The backoff before the task makes a refused call again for the first time.
@@ -521,17 +507,30 @@ impl Task {
                 if let Some(at) = not_before {
                     tokio::time::sleep_until(at.into()).await;
                 }
-                let notifier = notifiers.started(&store).await?;
-                let Some(until) = until else {
-                    request.watch = Some(StreamWatch {
-                        id: watch_id,
-                        notifier,
-                    });
-                    return read_within(LAST_READ_TIMEOUT, &runtime, &request).await;
+                let wait =
+                    until.map(|until| until.saturating_duration_since(std::time::Instant::now()));
+                let timeout = wait.map_or(LAST_READ_TIMEOUT, |wait| wait + READ_TIMEOUT);
+                let read = async {
+                    let notifier = notifiers.started(&store).await?;
+                    match wait {
+                        Some(wait) => request.wait = wait.try_into().ok(),
+                        None => {
+                            request.watch = Some(StreamWatch {
+                                id: watch_id,
+                                notifier,
+                            });
+                        }
+                    }
+                    runtime.read_records(&request).await
                 };
-                let wait = until.saturating_duration_since(std::time::Instant::now());
-                request.wait = wait.try_into().ok();
-                read_within(wait + READ_TIMEOUT, &runtime, &request).await
+                // No response counts as an outage, also if the notifier of the Store can't start.
+                tokio::time::timeout(timeout, read)
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(StreamError::store_unavailable(format!(
+                            "The Store hasn't responded to a read for {timeout:?}"
+                        )))
+                    })
             };
             let response = AssertUnwindSafe(made).catch_unwind().await;
             let response = response.unwrap_or_else(|_| {
