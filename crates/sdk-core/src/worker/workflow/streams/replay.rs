@@ -1,8 +1,8 @@
 //! Reads the Records of a read marker again, for a replay.
 //!
 //! History has no Record data, so a replay needs the Store. Workflow code must not notice a problem
-//! there, because the first run had none. So a failure of these reads fails the Workflow Task, and a
-//! later attempt can succeed.
+//! there, because the first run had none. So a failure of these reads fails the Workflow Task, and
+//! a later attempt can succeed.
 
 use super::{RecordHash, store_response};
 use std::time::Duration;
@@ -34,8 +34,8 @@ pub(super) struct ReplayPage {
 }
 
 impl ReplayPage {
-    /// Returns the Records of all deliveries in `entry`. Fails if the Stream doesn't have the Records
-    /// of the first run any more.
+    /// Returns the Records of all deliveries in `entry`. Fails if the Stream doesn't have the
+    /// Records of the first run any more.
     pub(super) async fn read_again(
         &mut self,
         runtime: &StreamRuntime,

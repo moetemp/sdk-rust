@@ -73,8 +73,8 @@ use tokio::sync::{
 };
 use tonic::IntoRequest;
 
-/// The Workflow Task timeout of the tests that need several Workflow Tasks in one wait. Core completes
-/// a Workflow Task at 80% of it.
+/// The Workflow Task timeout of the tests that need several Workflow Tasks in one wait. Core
+/// completes a Workflow Task at 80% of it.
 const SHORT_TASK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// A read window for the tests in which a run parks.
@@ -83,8 +83,8 @@ pub(super) const SHORT_WINDOW: Duration = Duration::from_millis(200);
 /// A read window that never ends.
 const LONG_WINDOW: Duration = Duration::MAX;
 
-/// What Workflow code does in one activation: the commands that it sends, and the subscriptions that
-/// it awaits after them.
+/// What Workflow code does in one activation: the commands that it sends, and the subscriptions
+/// that it awaits after them.
 #[derive(Default, Clone)]
 pub(super) struct Turn {
     commands: Vec<Command>,
@@ -328,8 +328,8 @@ fn records<'a>(activations: impl IntoIterator<Item = &'a WorkflowActivation>) ->
 
 // Workflow code gets each Record of the Stream once and in order, across pages and Workflow Tasks.
 //
-// The Stream starts with more Records than fit in two pages. After that, a client appends one Record
-// each time that the run waits at the end of the Stream in a new Workflow Task.
+// The Stream starts with more Records than fit in two pages. After that, a client appends one
+// Record each time that the run waits at the end of the Stream in a new Workflow Task.
 //
 // Core completes each Workflow Task at its limit, after 1.6 seconds, and asks for a new one. The
 // new one comes in the response to the completion, until the run has had its slot for 8 seconds.
@@ -480,8 +480,8 @@ async fn a_refused_read_ends_its_subscription() {
 // because a deploy can fix the Store. Core checks that before the first read, not only when the run
 // parks for the first time, which can be long after the deploy.
 //
-// The Workflow Task also has an append. Core completes that Workflow Task and fails the next one, so
-// the retry doesn't append again.
+// The Workflow Task also has an append. Core completes that Workflow Task and fails the next one,
+// so the retry doesn't append again.
 #[tokio::test]
 async fn a_store_without_watches_fails_a_workflow_task_after_its_appends() {
     let (store, run) = start("read_no_watches", &["s"]).await;

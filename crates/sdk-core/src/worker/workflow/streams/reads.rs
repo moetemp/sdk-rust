@@ -188,7 +188,7 @@ pub(in crate::worker::workflow) struct Reads {
     /// Core made the last reads because of [`TaskEnd::Hurry`], and makes no other read in the
     /// Workflow Task until it delivers a page.
     pub(in crate::worker::workflow) made_last_reads: bool,
-    /// Why Core can't read a Stream, if a deploy has to fix it. Core fails the Workflow Task with it.
+    /// Why Core can't read a Stream until a deploy fixes it. Core fails the Workflow Task with it.
     pub(in crate::worker::workflow) setup_failure: Option<String>,
     /// Maps the `seq` of each subscription in the read marker of the replayed Workflow Task to its
     /// deliveries.

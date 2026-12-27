@@ -291,8 +291,8 @@ impl StreamSubscriptionMachine {
         matches!(self.state(), StreamSubscriptionMachineState::Watched(_))
     }
 
-    /// Returns true if `call` is the read call that waits for a response. The response to a call that
-    /// Core stopped can still arrive.
+    /// Returns true if `call` is the read call that waits for a response. The response to a call
+    /// that Core stopped can still arrive.
     pub(super) fn waits_for(&self, call: u32) -> bool {
         self.is_reading() && self.shared_state.call == call
     }
