@@ -340,6 +340,19 @@ impl ActivityNotifier {
         let mut attempt = CancellationToken::new();
         while let Ok(task) = worker.poll_activity_task().await {
             match task.variant {
+                // Anybody can start an Activity on this Task Queue, and no Worker has another type.
+                Some(activity_task::Variant::Start(start))
+                    if start.activity_type != ACTIVITY_TYPE =>
+                {
+                    let message =
+                        format!("The Task Queue is reserved for the Activity type {ACTIVITY_TYPE}");
+                    let failure = Failure::application_failure(message, true);
+                    let completion = ActivityTaskCompletion {
+                        task_token: task.task_token,
+                        result: Some(ActivityExecutionResult::fail(failure)),
+                    };
+                    complete(worker, completion).await;
+                }
                 Some(activity_task::Variant::Start(_)) => {
                     attempt = CancellationToken::new();
                     let (notifier, worker) = (self.clone(), worker.clone());
@@ -351,9 +364,7 @@ impl ActivityNotifier {
                             task_token: token,
                             result: Some(result),
                         };
-                        if let Err(error) = worker.complete_activity_task(completion).await {
-                            warn!(%error, "Can't complete the Activity of the Stream notifier");
-                        }
+                        complete(&worker, completion).await;
                     });
                 }
                 // Another attempt runs, or somebody cancelled the Activity.
@@ -524,6 +535,12 @@ impl Notifier for ActivityNotifier {
                 }
             })
         })
+    }
+}
+
+async fn complete(worker: &Worker, completion: ActivityTaskCompletion) {
+    if let Err(error) = worker.complete_activity_task(completion).await {
+        warn!(%error, "Can't complete an Activity of the Stream notifier");
     }
 }
 

@@ -20,8 +20,12 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime},
 };
-use temporalio_client::{NamespacedClient, UntypedWorkflow, grpc::WorkflowService};
+use temporalio_client::{
+    ActivityStartOptions, NamespacedClient, UntypedWorkflow, grpc::WorkflowService,
+};
 use temporalio_common::{
+    UntypedActivity,
+    data_converters::RawValue,
     protos::{
         constants::STREAM_READ_MARKER_NAME,
         coresdk::{
@@ -1661,6 +1665,33 @@ async fn the_notifier_removes_the_watch_of_an_ended_run() {
 
     store.append_from_client("s", [1]);
     store.wait_until(|store| store.watches().is_empty()).await;
+}
+
+// The notifier fails an Activity of another type on its Task Queue. Such an Activity would run the
+// notifier's loop, and it would never end.
+//
+// The first Worker runs the notifier, so the second one gets the other Activity.
+#[tokio::test]
+async fn the_notifier_fails_an_activity_of_another_type() {
+    let (store, run, _slots, mut other) = start_with_two_workers("read_other_type").await;
+    steps_until_parked(&run, 1, 1, reads_until("s", 1)).await;
+    store.wait_until(|store| store.waiting_polls() == 1).await;
+    let _other = Lang::new(other.get_core_worker().await);
+    let polls = store.polls();
+    let poll = polls.iter().find(|poll| poll.max_watches > 0).unwrap();
+    let task_queue = format!("temporal-sys/stream-notifier/{}", poll.notifier);
+    let id = format!("{}/other", poll.notifier);
+    let timeout = Duration::from_secs(60);
+    let options = ActivityStartOptions::with_start_to_close_timeout(task_queue, id, timeout);
+    let client = other.get_core_client().await;
+    let started = client.start_activity(
+        UntypedActivity::new("other"),
+        RawValue::empty(),
+        options.build(),
+    );
+    let result = bounded(started.await.unwrap().result()).await;
+    let failure = result.unwrap_err().to_string();
+    assert!(failure.contains("reserved"), "{failure}");
 }
 
 /// Returns Workflow code that reads Stream `s` until it receives the Record with the number `last`.
