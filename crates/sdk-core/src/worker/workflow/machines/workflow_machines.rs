@@ -583,9 +583,11 @@ impl WorkflowMachines {
         &mut self.streams
     }
 
-    /// Returns true if the run has a pending append or a flush result to deliver.
+    /// Returns true if the run has a pending append, a flush result to deliver or a subscription.
     pub(crate) fn has_stream_work(&self) -> bool {
-        self.streams.pending_appends() > 0 || self.queued_flush_results() > 0
+        self.streams.pending_appends() > 0
+            || self.queued_flush_results() > 0
+            || self.has_stream_subscriptions()
     }
 
     /// Returns true if the run can start a Local Activity or call a Store now.

@@ -74,7 +74,7 @@ impl WorkflowMachines {
         Ok(())
     }
 
-    pub(crate) fn has_stream_subscriptions(&self) -> bool {
+    pub(super) fn has_stream_subscriptions(&self) -> bool {
         !self.stream_subscriptions.is_empty()
     }
 
