@@ -875,6 +875,23 @@ async fn until_evicted(
     }
 }
 
+/// Drives `run` until its Workflow completes. Returns the activations since the last eviction.
+///
+/// On a slow machine, a Workflow Task can time out, and the run then leaves the cache. New Workflow
+/// code replays it, so the result has each activation of the Workflow in both cases.
+async fn drive_to_end<Code: FnMut(&WorkflowActivation) -> Turn>(
+    run: &ReadRun,
+    code: impl Fn() -> Code,
+) -> Vec<WorkflowActivation> {
+    loop {
+        let (activations, _) = until_evicted(&run.lang, code()).await;
+        let history = run.history().await;
+        if count_of(&history, EventType::WorkflowExecutionCompleted) == 1 {
+            return activations;
+        }
+    }
+}
+
 /// Workflow code that chooses its commands with a random number generator. It makes the same
 /// choices for the same activations, so a replay that delivers something else gives other commands.
 struct RandomReader {
@@ -1152,6 +1169,38 @@ async fn a_replay_waits_for_the_end_of_a_short_outage() {
         count_of(&run.history().await, EventType::WorkflowTaskFailed),
         0
     );
+}
+
+// If the replay takes most of a Workflow Task, Core still delivers a page in it. Otherwise a run
+// that replays in each Workflow Task would never get another Record.
+//
+// The storage service is down at the start of the replay. The calls of the replay come after 0,
+// 0.1, 0.3, 0.7, 1.5 and 2.5 seconds. The sixth one succeeds, after 80% of the Workflow Task
+// timeout.
+#[tokio::test]
+async fn a_workflow_task_with_a_long_replay_delivers_a_page() {
+    let timeout = Duration::from_secs(3);
+    let (store, run) = start_with_window("read_long_replay", &["s"], SHORT_WINDOW, timeout).await;
+    store.hold_watches();
+    store.append_from_client("s", [1]);
+    steps_until_parked(&run, 2, 1, reads_until("s", 2)).await;
+    run.evict().await;
+
+    store.append_from_client("s", [2]);
+    let down = ReadError::store_unavailable("The storage is down");
+    store.fail_reads("s", down);
+    let calls = store.reads().len();
+    let outage = async {
+        store
+            .wait_until(|store| store.reads().len() == calls + 5)
+            .await;
+        store.accept_reads("s");
+    };
+    run.signal("go").await;
+    let ((), activations) = tokio::join!(outage, drive_to_end(&run, || reads_until("s", 2)));
+    assert_eq!(pages(&activations), [[1], [2]]);
+    let markers = read_markers(&run.history().await);
+    assert!(markers.iter().all(|task| !task.is_empty()), "{markers:?}");
 }
 
 // A replay fails as nondeterministic if Workflow code changed its reads and can't receive a

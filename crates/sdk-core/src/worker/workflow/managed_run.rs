@@ -23,7 +23,7 @@ use futures_util::future::AbortHandle;
 use std::{
     collections::HashSet,
     mem,
-    ops::{Add, Sub},
+    ops::Sub,
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -1846,16 +1846,15 @@ fn sink_heartbeat_timeout_start(
     abort_handle
 }
 
-/// Returns when Core completes a Workflow Task that waits for local work. The time is 80% of the
-/// WFT timeout, or the limit of the Stream reads if that comes first.
+/// Returns when Core completes a Workflow Task that waits for local work. The time is the limit of
+/// the Stream reads if there is one, and 80% of the WFT timeout otherwise.
 fn task_deadline(
     machines: &WorkflowMachines,
     wft_start_time: Instant,
     timeout: Duration,
 ) -> Instant {
-    let heartbeat = wft_start_time.add(timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION));
-    let reads = machines.stream_reads_limit();
-    reads.map_or(heartbeat, |limit| limit.min(heartbeat))
+    let limit = machines.stream_reads_limit();
+    limit.unwrap_or(wft_start_time + timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION))
 }
 
 /// Tracks the heartbeat while a workflow task has outstanding local activities.

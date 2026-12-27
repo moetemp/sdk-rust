@@ -96,6 +96,10 @@ const MAX_MARKER_BYTES: usize = 1024 * 1024;
 /// Stream.
 const DELIVERY_BYTES: usize = 200;
 
+/// The part of the Workflow Task timeout that the reads get at least. A long replay can end after
+/// the heartbeat, and without this time, no such Workflow Task would deliver a page.
+const MIN_TIME_FRACTION: f32 = 0.1;
+
 /// The limits of a Workflow Task whose last attempt failed or timed out. Reads can be the reason,
 /// for example if Workflow code needs too long for a page. So the retry records its progress
 /// sooner.
@@ -264,9 +268,11 @@ impl Reads {
         } else {
             now + MAX_TASK_TIME
         };
-        let heartbeat =
-            timeout.map(|timeout| received_at + timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION));
-        self.limit = Some(heartbeat.map_or(limit, |heartbeat| heartbeat.min(limit)));
+        let limit = timeout.map_or(limit, |timeout| {
+            let heartbeat = received_at + timeout.mul_f32(WFT_HEARTBEAT_TIMEOUT_FRACTION);
+            limit.min(heartbeat.max(now + timeout.mul_f32(MIN_TIME_FRACTION)))
+        });
+        self.limit = Some(limit);
         self.delivered = false;
         self.bytes = 0;
         self.marker_bytes = 0;
