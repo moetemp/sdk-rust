@@ -1435,7 +1435,10 @@ async fn flushes_around_updates_replay_as_the_first_run() {
     vec![flush_cmd("other", 1, "s")],
     "no Stream runtime for the Store `other`"
 )]
-#[case::awaits_unknown(turn([], [3]), "Lang never opened Stream subscription 3")]
+#[case::awaits_unknown(
+    turn([subscribe(1, "s"), subscribe(3, "s")], [2]),
+    "Lang never opened Stream subscription 2"
+)]
 #[tokio::test]
 async fn a_stream_command_that_is_not_valid_fails_its_workflow_task(
     #[case] bad: impl Into<Turn>,
