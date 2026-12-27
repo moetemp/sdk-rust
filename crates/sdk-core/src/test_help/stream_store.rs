@@ -151,7 +151,8 @@ struct State {
     due_calls: Vec<String>,
     /// The number of open streams of due watches.
     open_streams: usize,
-    /// The number of times that the Store lost its connection. An older stream has failed.
+    /// The number of times that the Store lost its connection. A stream that opened before the last
+    /// time fails.
     connection: u64,
     /// Maps a Stream to the error of each read from it.
     read_errors: HashMap<String, ReadError>,
@@ -871,7 +872,7 @@ impl StreamStore for MemoryStore {
                     Err(Some(again)) => {
                         let _ = tokio::time::timeout_at(again, changes.changed()).await;
                     }
-                    // The stream has a sender too, so this can't fail.
+                    // `open` has a sender of the channel, so this can't fail.
                     Err(None) => drop(changes.changed().await),
                 }
             }

@@ -1,8 +1,9 @@
 //! Reads a Stream for Workflow code.
 //!
 //! A `SubscribeStream` command opens a subscription, which lasts across Workflow Tasks. In each
-//! completion, lang lists the subscriptions that Workflow code awaits. Core delivers the Records
-//! after the cursor of an awaited subscription, and moves the cursor.
+//! completion, lang lists the subscriptions that Workflow code awaits. Core delivers the next
+//! Records of the Stream to an awaited subscription. The cursor of a subscription is the offset of
+//! the last Record that it received, or its `after_offset` before the first one.
 //!
 //! These parts work together:
 //!
@@ -35,7 +36,8 @@
 //! reasons in [`TaskEnd`]. In a read window, only these reasons end it:
 //!
 //! - The Workflow Task reached its limit, for example 8 seconds or 16 MiB of Records.
-//! - Workflow code issued a command that the server has to see now. A Timer waits until it's due.
+//! - Workflow code issued a command or responded to an Update, and the server has to see that now.
+//!   A Timer waits until it's due.
 //! - The Worker shuts down, or the run has to leave the cache.
 //!
 //! A Local Activity or a `FlushStream` keeps the Workflow Task open too. Then only the limit ends
@@ -96,8 +98,8 @@ const MAX_MARKER_BYTES: usize = 1024 * 1024;
 /// Stream.
 const DELIVERY_BYTES: usize = 200;
 
-/// The part of the Workflow Task timeout that the reads get after a long replay. The replay can end
-/// after the heartbeat, and without this time, no such Workflow Task would deliver a page.
+/// The part of the Workflow Task timeout that the reads get after a long replay. Without this time,
+/// a Workflow Task whose replay ends after the heartbeat would deliver no page.
 const MIN_TIME_FRACTION: f64 = 0.1;
 /// The part of the Workflow Task timeout after which the reads end in any case. The server refuses
 /// a completion that comes after the timeout.
@@ -193,7 +195,7 @@ pub(in crate::worker::workflow) struct Reads {
     /// Maps the `seq` of each subscription in the read marker of the replayed Workflow Task to its
     /// deliveries.
     recorded: BTreeMap<u32, RecordedReads>,
-    /// The run's task has pages in memory from the replay.
+    /// The tokio task of the run has pages in memory from the replay.
     has_replay_pages: bool,
 }
 
@@ -207,7 +209,6 @@ struct ReadTotal {
 
 /// How much a page adds to its Workflow Task.
 pub(in crate::worker::workflow) struct PageSize {
-    /// The number of Records.
     pub(in crate::worker::workflow) records: usize,
     /// The size of the Records.
     pub(in crate::worker::workflow) bytes: usize,
@@ -251,7 +252,6 @@ impl Reads {
         }
     }
 
-    /// Returns the time since Core received the Workflow Task.
     pub(in crate::worker::workflow) fn time_since_received(&self, now: Instant) -> Duration {
         self.received_at.map_or(Duration::ZERO, |at| now - at)
     }
@@ -479,11 +479,12 @@ impl WorkflowStreamState {
         }
     }
 
-    /// Returns a Store whose pending appends hold the Records of the run back, if there is one.
+    /// Returns a Store for which the run has more than half of `max_pending_append_bytes` pending,
+    /// if there is one. Core then delivers no Records to the run.
     ///
     /// Workflow code often appends something for each Record that it reads. If it got more Records
-    /// while the Store is slow, the run would reach `max_pending_append_bytes`, and an append that
-    /// has no room at the Workflow Task heartbeat fails the Workflow Task.
+    /// while the Store is slow, the run would reach the limit. An append that still has no room at
+    /// the Workflow Task heartbeat fails the Workflow Task.
     pub(in crate::worker::workflow) fn store_behind(&self) -> Option<&str> {
         let stores: BTreeSet<&str> = self.streams.keys().map(|(store, _)| &store[..]).collect();
         stores.into_iter().find(|store| {

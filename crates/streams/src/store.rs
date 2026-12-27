@@ -221,24 +221,24 @@ pub trait StreamStore: Send + Sync + 'static {
     /// A read that keeps a watch and an append can't miss each other. Either the read returns the
     /// Record, or this method sends the watch. A Store has two ways to do that:
     ///
-    /// - An append marks its Stream as due, in one atomic step with its Records. Then a read checks
-    ///   for a Record and writes the watch in one atomic step too. So the append finds the watch,
-    ///   or the read finds the Record.
+    /// - An append writes its Records and marks its Stream as due in one atomic step. The read also
+    ///   has to check for a Record and write the watch in one atomic step. So the append finds the
+    ///   watch, or the read finds the Record.
     /// - An append leaves no mark. While a stream of watches is open, the Store compares the
-    ///   offsets of the watches with their Streams on a timer. Then a read can check for a Record
-    ///   and write the watch in two steps, in either order.
+    ///   offsets of the watches with their Streams on a timer. The read can check for a Record and
+    ///   write the watch in two steps, in either order.
     ///
     /// A watch can also become due while no stream is open. So a new stream first sends each watch
     /// that is already due.
     ///
-    /// A read finds the Records of each append that returned before the read started.
+    /// A read must find the Records of each append that returned before the read started.
     ///
     /// # How often a Store sends a watch
     ///
-    /// The `id`, the Stream and the offset together identify a watch. Keep it until
-    /// [`Self::remove_watches`] has it, because a notifier can crash after it received the watch.
-    /// Wait for `redeliver_after` before you send it again, also on another stream. If the request
-    /// has no `redeliver_after`, wait for 10 seconds.
+    /// The `id`, the Stream and the offset together identify a watch. Keep the watch until a
+    /// [`Self::remove_watches`] request has it, because a notifier can crash after it received the
+    /// watch. Wait for `redeliver_after` before you send it again, also on another stream. If the
+    /// request has no `redeliver_after`, wait for 10 seconds.
     ///
     /// For example, a run left a watch on Stream `orders` after offset 5:
     ///
@@ -248,12 +248,12 @@ pub trait StreamStore: Send + Sync + 'static {
     /// 4. The notifier wakes the run and removes the watch.
     ///
     /// Two Workers can each have a stream of the same notifier for a short time. Send a watch on
-    /// one of them.
+    /// only one of them.
     ///
-    /// If the run leaves a watch after offset 6 before the notifier removes this one, keep both,
-    /// because two Workers can have the same run for a short time.
+    /// Two Workers can also have the same run for a short time. So if the run leaves a watch after
+    /// offset 6 before the notifier removes the one after offset 5, keep both.
     ///
-    /// A watch that isn't due can go when its Stream expires.
+    /// When a Stream expires, the Store can drop its watches that aren't due.
     ///
     /// # Many watches and failures
     ///
@@ -272,10 +272,10 @@ pub trait StreamStore: Send + Sync + 'static {
 
     /// Remove the watches that a notifier handled. Ignore a watch that the Store doesn't have.
     ///
-    /// Core also makes this call with no watch, before the first read of a Worker and before a
-    /// Worker runs the notifier. Then check that the Store responds, and that this process has what
+    /// If the request has no watch, check that the Store responds, and that this process has what
     /// [`Self::due_watches`] needs. In a Store on Redis, that's the right to subscribe to a
-    /// channel.
+    /// channel. Core makes this call before the first read of a Worker, and before a Worker runs
+    /// the notifier.
     fn remove_watches<'a>(
         &'a self,
         _request: &'a RemoveWatchesRequest,

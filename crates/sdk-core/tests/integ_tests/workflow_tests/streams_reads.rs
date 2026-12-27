@@ -541,7 +541,8 @@ async fn a_run_parks_on_a_quiet_stream_and_reads_again_in_its_next_workflow_task
     assert_eq!(summaries(&first), [["init"], ["read 1"]]);
     assert_eq!(store.watches(), [watch_after(&run, &store, "s", 1)]);
     let parked = run.history().await;
-    // Core asks for a new Workflow Task in the same call, so its event would be here already.
+    // If Core asked for a new Workflow Task, it did so in the same call, and its event would be
+    // here already.
     assert_eq!(count_of(&parked, EventType::WorkflowTaskScheduled), 1);
 
     let reads = store.reads().len();
@@ -905,7 +906,7 @@ struct RandomReader {
     rng: StdRng,
     /// The number of activations until the Workflow completes.
     turns: u32,
-    /// The highest `seq` of each kind of command.
+    /// The last `seq`. Each turn takes the next one for all of its new commands.
     last_seq: u32,
     open: BTreeMap<u32, &'static str>,
     awaited: Vec<u32>,
@@ -1316,8 +1317,9 @@ async fn a_replay_with_other_reads_is_nondeterministic() {
     }
 }
 
-// A replay also fails if the delivery without a subscription is all that its Workflow Task has, as
-// after a wake. Workflow code gets no activation then, so no completion can find the change.
+// A replay also fails if a Workflow Task has only a delivery, as after a wake, and Workflow code
+// didn't open the subscription. Workflow code gets no activation then, so no completion can find
+// the change.
 #[tokio::test]
 async fn a_replay_without_the_subscription_of_a_wake_is_nondeterministic() {
     let (store, run) =

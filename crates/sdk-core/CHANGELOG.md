@@ -55,7 +55,7 @@ relevant information.
   with `StreamRuntimes::with_settings` or `StreamRuntimes::with_store_settings`.
 * [lang-internal] The new `SubscribeStream` command reads a Stream for Workflow code, until lang
   sends `CancelStreamSubscription`. In `awaited_subscriptions` of each completion, lang lists the
-  subscriptions that Workflow code awaits. It receives Records, a backoff or a failure in the new
+  subscriptions that Workflow code awaits. Lang receives Records, a backoff or a failure in the new
   `ResolveStreamRead` job. For a backoff, lang starts a Timer and awaits the subscription after it.
   Core sets `continue_as_new_suggested` also after a run read a lot from Streams.
 * [lang-internal] While Workflow code awaits a Stream, Core keeps the Workflow Task open until

@@ -515,7 +515,7 @@ impl Task {
                 }
                 runtime.read_records(&request).await
             };
-            // No response counts as an outage, also if the notifier of the Store can't start.
+            // The timeout includes the start of the notifier. No response counts as an outage.
             let response = store_response("a read", Some(timeout), read).await;
             let outcome = Outcome::Read {
                 seq,

@@ -79,8 +79,8 @@ const ACTIVITY_TYPE: &str = "temporal-sys/stream-notifier";
 /// How long the server waits for a heartbeat before it starts the Activity on another Worker. A
 /// killed Worker delays the wakes by this time.
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
-/// The Activity runs for as long as a Worker has the Store. The server needs a limit, so this one
-/// is 10 years.
+/// The start-to-close timeout of the Activity. The server needs one, and the Activity runs for as
+/// long as a Worker has the Store, so it's 10 years.
 const ACTIVITY_TIMEOUT: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
 /// How often a Worker starts the Activity again, in case it ended.
 const RESTART_INTERVAL: Duration = Duration::from_secs(60);
@@ -98,8 +98,8 @@ const HEALTHY_AFTER: Duration = Duration::from_secs(10);
 const MAX_STORE_OUTAGE: Duration = Duration::from_secs(60);
 /// How long the Store has for the response to a `remove_watches` call.
 const REMOVE_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long the Store has for the response to the check before the first read of a Worker, which is
-/// a `remove_watches` call with no watch. A run waits for it.
+/// How long the Store has to respond to the check, which is a `remove_watches` call with no watch.
+/// The first read of a Worker waits for the check.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(1);
 /// The pause after a `remove_watches` call that failed.
 const REMOVE_PAUSE: Duration = Duration::from_secs(1);
@@ -109,8 +109,8 @@ const MAX_WAKES: usize = 100;
 /// How long the server has for the response to a wake Update. The server responds after at most 20
 /// seconds, even if no Worker handled the Update.
 const WAKE_TIMEOUT: Duration = Duration::from_secs(30);
-/// How many times the notifier sends a wake if no Worker handles it. A run whose Workers are gone
-/// would keep one of the [`MAX_WAKES`] places otherwise.
+/// How many times the notifier sends a wake if no Worker handles it. Without this limit, a run
+/// whose Workers are gone would keep one of the [`MAX_WAKES`] places.
 const MAX_WAKE_CALLS: usize = 2;
 
 /// Wakes the parked runs of one Task Queue that wait on one Store.
@@ -121,8 +121,8 @@ pub(crate) trait Notifier: Send + Sync {
     /// Starts the notifier if it doesn't run yet, and returns its id. Each watch needs the id, so
     /// no run of the Worker reads a Stream before this succeeded once.
     ///
-    /// The error is `Unsupported` if the Store has no watches, or if only a change of the server or
-    /// of its rights can help. It's `StoreUnavailable` if a later call can succeed.
+    /// The error is `Unsupported` if the Store has no watches, or if the server refuses the call in
+    /// a way that a retry can't fix. It's `StoreUnavailable` if a later call can succeed.
     fn start(&self) -> BoxFuture<'_, Result<String, AnyError>>;
 }
 
@@ -134,9 +134,9 @@ pub(super) fn watch_id(run_id: &str, workflow_id: &str) -> String {
 
 /// A notifier in a standalone Activity with a fixed id.
 ///
-/// Each Worker with the Store polls the Activity's Task Queue with an internal Worker, so lang has
-/// no part in it. If the Worker that runs the Activity shuts down, crashes, or can't reach the
-/// Store any more, the server gives the next attempt to another Worker.
+/// Each Worker with the Store polls the Activity's Task Queue with an internal Worker, so lang
+/// never sees the Activity. If the Worker that runs the Activity shuts down, crashes, or can't
+/// reach the Store any more, the server gives the next attempt to another Worker.
 pub(crate) struct ActivityNotifier {
     /// The client of the internal Worker.
     client: Arc<dyn WorkerClient>,
@@ -179,8 +179,8 @@ impl ActivityNotifier {
             let namespace = namespace
                 .resolve(|| self.client.describe_namespace())
                 .await?;
-            // Two servers can share a Store, and both can have a Namespace `default`. So the id has
-            // the id of the Namespace.
+            // Two servers can share a Store, and both can have a Namespace `default`. So the hash
+            // uses the id of the Namespace and not its name.
             let info = namespace.namespace_info.as_ref();
             let namespace = info.map_or(&self.namespace, |info| &info.id);
             let parts = [&namespace[..], &self.task_queue, &self.store];
@@ -283,8 +283,8 @@ impl ActivityNotifier {
                 return;
             };
             let worker = Arc::new(worker);
-            // The attempt ends either for a shutdown or for a Store outage. In both cases, the next
-            // attempt has to run on another Worker.
+            // A shutdown or a Store outage cancels this token. In both cases, the next attempt has
+            // to run on another Worker.
             let stop = CancellationToken::new();
             let shut_down = async {
                 tokio::select! {
@@ -301,7 +301,7 @@ impl ActivityNotifier {
     /// Returns the internal Worker that polls the Activity's Task Queue, once the Store responds. A
     /// Worker that can't reach the Store must not take the Activity from another one.
     ///
-    /// Returns `None` if no run can park on this Store, because it has no watches.
+    /// Returns `None` if the Store has no watches, or if Core can't create the internal Worker.
     async fn next_worker(&self) -> Option<Worker> {
         loop {
             if let Ok(task_queue) = self.activity_id().await {
@@ -341,7 +341,8 @@ impl ActivityNotifier {
         let mut attempt = CancellationToken::new();
         while let Ok(task) = worker.poll_activity_task().await {
             match task.variant {
-                // Anybody can start an Activity on this Task Queue, and no Worker has another type.
+                // Any client can start an Activity on this Task Queue, and this Worker runs only
+                // the notifier.
                 Some(activity_task::Variant::Start(start))
                     if start.activity_type != ACTIVITY_TYPE =>
                 {
@@ -410,8 +411,8 @@ impl ActivityNotifier {
         ActivityExecutionResult::fail(Failure::application_failure(ended, false))
     }
 
-    /// Wakes the run of each due watch. Returns the last error after `MAX_STORE_OUTAGE` without a
-    /// healthy stream, or in which each `remove_watches` call failed.
+    /// Wakes the run of each due watch. Returns the last error if no stream was healthy for
+    /// `MAX_STORE_OUTAGE`, or if each `remove_watches` call failed for that time.
     async fn wake_runs(&self) -> WatchError {
         let notifier = match self.id().await {
             Ok(id) => id.to_string(),
@@ -572,7 +573,7 @@ async fn complete(worker: &Worker, completion: ActivityTaskCompletion) {
     }
 }
 
-/// Returns the error of a Worker that can't reach the notifier's Activity on the server.
+/// Converts the error of a server call into the error of [`Notifier::start`].
 fn cant_start(status: &Status) -> AnyError {
     let message = format!("Core can't start the notifier of the Store: {status}");
     if stays(status) {
@@ -582,7 +583,7 @@ fn cant_start(status: &Status) -> AnyError {
     }
 }
 
-/// Returns the hash of `parts`. An id from it has a fixed length.
+/// Returns the SHA-256 of `parts` in hex.
 fn hash<const N: usize>(parts: [&[u8]; N]) -> String {
     let mut hash = Sha256::new();
     for part in parts {

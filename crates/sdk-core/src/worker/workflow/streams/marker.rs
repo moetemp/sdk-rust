@@ -148,7 +148,7 @@ impl RecordHash {
     pub(crate) fn add(&mut self, record: &StreamRecord) {
         let empty = Payload::default();
         let body = record.body.as_ref().unwrap_or(&empty);
-        // A map has no order, and the order of `str` is the order of its UTF-8 bytes.
+        // The metadata has no fixed order, so sort it by key. A `str` sorts by its UTF-8 bytes.
         let metadata = body.metadata.iter();
         let metadata: BTreeMap<_, _> = metadata.map(|(key, value)| (&key[..], value)).collect();
         self.add_bytes(&record.offset);

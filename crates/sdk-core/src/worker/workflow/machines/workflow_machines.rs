@@ -683,7 +683,8 @@ impl WorkflowMachines {
 
     pub(crate) fn preview_wft_response(&mut self) -> WFTResponsePreview<'_> {
         // A Local Activity that waits since the replay can't start in a Workflow Task that the
-        // server can drop. If the Workflow Task has a wake, maybe nothing else starts another one.
+        // server can drop. If only a wake started the Workflow Task, maybe nothing else starts the
+        // next one, so Core has to ask for it.
         let local_activity_waits = self.update_only_task
             && !self.wake_rejections.is_empty()
             && self.all_machines.values().any(|machine| {
@@ -961,7 +962,8 @@ impl WorkflowMachines {
             return Ok(0);
         }
 
-        // The run also gets here again in the same Workflow Task, after lang handled a page.
+        // After lang handled a page, the run gets here again in the same Workflow Task. A wake from
+        // the first time isn't a new one.
         let old_wakes = self.wake_rejections.len();
         let last_handled_wft_started_id = self.current_started_event_id;
         let (events, has_final_event) = match self

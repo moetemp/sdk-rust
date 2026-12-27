@@ -222,8 +222,8 @@ impl WorkflowMachines {
         let end = self.stream_task_end(now);
         self.back_off_stream_reads(end)?;
         if self.delivers_stream_pages(end) {
-            // The start time comes from the server, because the clock of the Worker can differ from
-            // it.
+            // The clock of the Worker can differ from the server's, so the Workflow time starts at
+            // the start time that the server gave the Workflow Task.
             let started = self.wft_start_time.unwrap_or(SystemTime::UNIX_EPOCH);
             let delivery = Delivery {
                 activation_index: self.activation_order.current_index(),
@@ -548,8 +548,8 @@ impl WorkflowMachines {
         }))
     }
 
-    /// Returns true if the run can have work for reads now. Reads must not cost a run without a
-    /// subscription anything, or change how its Workflow Tasks end.
+    /// Returns true if the run can have work for reads now. Core checks this first, so reads don't
+    /// change how the Workflow Tasks of a run without a subscription end.
     fn has_live_subscriptions(&self) -> bool {
         self.has_stream_subscriptions() && self.can_read_streams()
     }

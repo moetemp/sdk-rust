@@ -16,7 +16,7 @@ pub enum AnyReason {
     /// append or a create that fails this way may still have taken effect.
     StoreCorrupt,
     /// The Store doesn't support something that the call needs. The runtime returns it for a read
-    /// with a watch if the Store didn't keep the watch.
+    /// with a watch if the Store returned no Record and didn't keep the watch.
     Unsupported,
     /// The Stream was written with a newer format version than this build understands.
     FormatTooNew,

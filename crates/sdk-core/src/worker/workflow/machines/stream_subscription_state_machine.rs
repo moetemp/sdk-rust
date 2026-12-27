@@ -302,8 +302,7 @@ impl StreamSubscriptionMachine {
         self.shared_state.outage.as_ref()
     }
 
-    /// Returns true if the subscription had a backoff since the last delivery of Records and the
-    /// last read that found none.
+    /// Returns true after a backoff, until Core delivers Records or a read finds no Record.
     pub(super) fn has_backed_off(&self) -> bool {
         self.shared_state.backoffs > 0
     }
@@ -361,7 +360,8 @@ pub(super) struct SharedState {
     failures: u32,
     /// The failure of the last one of those calls.
     outage: Option<StreamFailure>,
-    /// The number of backoffs since the last delivery of Records and the last read that found none.
+    /// The number of backoffs in a row. A delivery of Records or a read that finds no Record resets
+    /// it.
     backoffs: u32,
     /// The entry of the subscription in the next read marker, with the hash of its Records so far.
     delivered: Option<(StreamReadEntry, RecordHash)>,
@@ -403,7 +403,7 @@ impl SharedState {
         } = limits;
         self.call += 1;
         let subscription = &self.subscription;
-        // The last read doesn't wait for more Records after a small page.
+        // The last read starts immediately, also after a small page or an outage.
         let not_before = self.not_before.take().filter(|_| until.is_some());
         StreamSubscriptionCommand::Read(ReadCall {
             seq: subscription.seq,
