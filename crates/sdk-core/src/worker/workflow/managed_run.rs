@@ -222,6 +222,20 @@ impl ManagedRun {
             });
             return evicted.into_run_update_resp();
         }
+        if self.missed_a_task_with_stream_work(&pwft.work.update) {
+            // The run could deliver Stream results in other activations than History has. A replay
+            // for the same Workflow Task corrects that, so the Workflow Task doesn't have to fail.
+            self.task_buffer.buffer(pwft);
+            let evicted = self.request_eviction(RequestEvictMsg {
+                run_id: self.run_id().to_string(),
+                message: "Another Worker completed a Workflow Task of this run, and the run has \
+                          Stream work in flight"
+                    .to_string(),
+                reason: EvictionReason::Unspecified,
+                auto_reply_fail: None,
+            });
+            return evicted.into_run_update_resp();
+        }
         let res = self._incoming_wft(pwft);
         self.update_to_acts(res.map(Into::into))
     }
@@ -233,6 +247,17 @@ impl ManagedRun {
         // `_incoming_wft` fails a query that's older than the run.
         let expired_query = update.wft_started_id == 0 && update.previous_wft_started_id < handled;
         self.wfm.machines.has_stream_subscriptions()
+            && update.previous_wft_started_id != handled
+            && !expired_query
+    }
+
+    /// Returns true if the run has Stream work and isn't at the last completed Workflow Task of
+    /// `update`.
+    fn missed_a_task_with_stream_work(&self, update: &HistoryUpdate) -> bool {
+        let handled = self.wfm.machines.get_last_wft_started_id();
+        // `_incoming_wft` fails a query that's older than the run.
+        let expired_query = update.wft_started_id == 0 && update.previous_wft_started_id < handled;
+        self.wfm.machines.has_stream_work()
             && update.previous_wft_started_id != handled
             && !expired_query
     }

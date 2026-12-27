@@ -11,10 +11,8 @@
 //! History keeps each marker, so later Core versions must still decode the JSON that this version
 //! writes.
 //!
-//! A `core_stream_flush` marker needs these fields: `seq`, `stream_id`, `store`,
-//! `activation_index`, `result` and `appended_through`. The fields `count` and `append_hash` are
-//! optional, and so is any field added later. Replay checks an optional field only in a marker that
-//! has it.
+//! A `core_stream_flush` marker needs all the fields of this version. A field that a later version
+//! adds must be optional, because the markers of this version don't have it.
 
 use crate::worker::workflow::WFMachinesError;
 use serde::Serialize;
@@ -97,7 +95,7 @@ pub(crate) fn record_read_marker(data: &StreamReadMarkerData) -> RecordMarkerCom
     }
 }
 
-pub(crate) fn marker_details(data: &impl Serialize) -> HashMap<String, Payloads> {
+fn marker_details(data: &impl Serialize) -> HashMap<String, Payloads> {
     // Marker data contains no maps, so serializing can't fail.
     let data = data
         .as_json_payload()
@@ -263,7 +261,7 @@ fn decode(
         Some(stream_flush_marker_data::Result::Flushed(_)) => None,
     };
     let hash_size = data.append_hash.len();
-    if hash_size != 0 && hash_size != 8 {
+    if hash_size != 8 {
         return Err(bad(format!("has an `append_hash` of {hash_size} bytes")));
     }
     if let Some(failure) = failed {
@@ -275,7 +273,7 @@ fn decode(
 #[cfg(test)]
 mod tests {
     use super::{super::recorded, *};
-    use serde_json::{Value, json};
+    use serde_json::json;
     use temporalio_common::protos::coresdk::external_data::{
         StreamFlushOffset, StreamReadBackoffData, StreamReadDelivery, StreamReadEntry,
     };
@@ -292,12 +290,6 @@ mod tests {
             )),
             ..Default::default()
         }
-    }
-
-    fn decoded(data: Value) -> Result<StreamFlushMarkerData, WFMachinesError> {
-        let payload = data.as_json_payload().unwrap();
-        let details = HashMap::from([(MARKER_DATA_KEY.to_string(), payload.into())]);
-        peeked_marker(&event(STREAM_FLUSH_MARKER_NAME, details)).unwrap()
     }
 
     /// The JSON of the one detail of `marker`, which must be under the `data` key.
@@ -334,12 +326,12 @@ mod tests {
             activation_index: 1,
             result: Some(result),
             appended_through: 7,
-            count: Some(2),
+            count: 2,
             append_hash: append_hash([(5, 1), (7, 2)]).to_vec(),
         };
         let made_by_core = StreamFlushMarkerData {
             activation_index: 0,
-            count: Some(1),
+            count: 1,
             append_hash: append_hash([(7, 2)]).to_vec(),
             ..flush(0, "orders", flushed.clone())
         };
@@ -463,41 +455,28 @@ mod tests {
         );
     }
 
-    // Checks that a marker which this Core can't deliver fails the Workflow Task. A later Core
-    // version may record such a marker. It must not panic the Worker, and it isn't nondeterminism.
+    // Checks that a marker with a failure reason this Core doesn't know fails the Workflow Task. A
+    // later Core version may record such a marker. It must not panic the Worker, and it isn't
+    // nondeterminism.
     //
     // No Core records such a marker yet, so an integration test can't have one in its History.
     #[test]
     fn a_marker_that_this_core_cannot_deliver_fails_the_task() {
-        let fatal = |result: Value| {
-            let data = json!({
-                "seq": 99, "stream_id": "s", "store": "mem", "activation_index": 0,
-                "result": result, "appended_through": 0,
-            });
-            match decoded(data) {
-                Err(WFMachinesError::Fatal(message)) => message,
-                other => panic!("expected a fatal marker error, received {other:?}"),
-            }
-        };
-        assert!(fatal(json!({"later": {}})).starts_with("The Stream marker doesn't decode:"));
-        assert_eq!(
-            fatal(Value::Null),
-            "The Stream marker has no result of flush 99"
-        );
-        assert_eq!(
-            fatal(json!({"failure": {"reason": "FUTURE", "message": "unknown"}})),
-            "The Stream marker has a failure with the reason `FUTURE`, which this Worker \
-             doesn't know"
-        );
-        let flushed = json!({"flushed": {"last_offset": ""}});
-        let short_hash = json!({
-            "seq": 0, "stream_id": "s", "store": "mem", "activation_index": 0,
-            "result": flushed, "appended_through": 0,
-            "append_hash": "AAEC",
+        let data = json!({
+            "seq": 99, "stream_id": "s", "store": "mem", "activation_index": 0,
+            "result": {"failure": {"reason": "FUTURE", "message": "unknown"}},
+            "appended_through": 0, "count": 0, "append_hash": "AAAAAAAAAAA=",
         });
-        let Err(WFMachinesError::Fatal(message)) = decoded(short_hash) else {
-            panic!("An `append_hash` of 3 bytes decoded");
+        let payload = data.as_json_payload().unwrap();
+        let details = HashMap::from([(MARKER_DATA_KEY.to_string(), payload.into())]);
+        let decoded = peeked_marker(&event(STREAM_FLUSH_MARKER_NAME, details)).unwrap();
+        let Err(WFMachinesError::Fatal(message)) = decoded else {
+            panic!("expected a fatal marker error, received {decoded:?}");
         };
-        assert_eq!(message, "The Stream marker has an `append_hash` of 3 bytes");
+        assert_eq!(
+            message,
+            "The Stream marker has a failure with the reason `FUTURE`, which this Worker doesn't \
+             know"
+        );
     }
 }

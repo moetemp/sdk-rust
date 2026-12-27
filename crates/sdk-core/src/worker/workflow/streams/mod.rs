@@ -69,10 +69,7 @@
 //! 3. If the Store refuses a call with several appends, Core immediately makes a call with the
 //!    oldest one alone. No `FlushStream` fails with this refusal. After the Store wrote the oldest
 //!    append, a call can have several appends again.
-//! 4. If the Store refuses a call with several appends as `TooLarge`, its limits are lower than its
-//!    `StoreLimits`. Core logs a warning, and makes one call for each append of the run to the
-//!    Stream while the run stays in the cache.
-//! 5. If an append isn't valid, Core fails its Workflow Task and makes no call for it.
+//! 4. If an append isn't valid, Core fails its Workflow Task and makes no call for it.
 //!
 //! If the cause of a refusal stays, the Store writes no append of the run to the Stream after the
 //! refused one. Core logs a warning for the refused append, one time for each load of the run in
@@ -105,7 +102,7 @@
 //! The limit has three exceptions:
 //!
 //! - A Store with no other pending append isn't over its limit, so a run can make progress even if
-//!   one append is larger than the limit.
+//!   its new appends are larger than the limit.
 //! - Core doesn't hold the appends of replayed Workflow Tasks. Those Workflow Tasks already
 //!   completed, so Core can't keep them open or fail them. When replay ends, Core sends each of
 //!   their appends that has no result in History.
@@ -177,8 +174,6 @@ mod replay;
 mod runtimes;
 
 pub(crate) use manager::{StreamManager, StreamResolution};
-#[cfg(test)]
-pub(crate) use marker::marker_details;
 pub(crate) use marker::{
     RecordHash, append_hash, flush_job, peeked_marker, peeked_read_marker, read_failure,
     record_marker, record_read_marker,
@@ -284,8 +279,9 @@ impl StreamProgress {
     /// Removes the uncounted appends up to `through`, and returns their number and the hash for
     /// the marker that counts them.
     fn count_through(&mut self, through: u32) -> (u32, [u8; 8]) {
-        let counted = self.uncounted.partition_point(|(seq, _)| *seq <= through);
-        (counted as u32, append_hash(self.uncounted.drain(..counted)))
+        let (count, hash) = self.counted(through);
+        self.uncounted.drain(..count as usize);
+        (count, hash)
     }
 
     /// Returns the number and the hash of the uncounted appends up to `through`, without
@@ -874,7 +870,7 @@ impl WorkflowStreamState {
                     activation_index: 0,
                     result: Some(stream_flush_marker_data::Result::Flushed(flushed)),
                     appended_through: progress.recorded,
-                    count: Some(count),
+                    count,
                     append_hash: append_hash.to_vec(),
                 });
             }
@@ -940,7 +936,8 @@ impl WorkflowStreamState {
     /// `max_pending_append_bytes`.
     ///
     /// A Store with no other pending append isn't over its limit, so a run can make progress with
-    /// any limit.
+    /// any limit. The run doesn't send only the unsent appends that fit, because the retry of a
+    /// Workflow Task that fails at its heartbeat would write them a second time.
     fn over_limit(&self) -> Option<String> {
         let mut unsent: BTreeMap<&str, usize> = BTreeMap::new();
         for call in &self.calls {
@@ -952,15 +949,21 @@ impl WorkflowStreamState {
             }
         }
         unsent.into_iter().find_map(|(store, unsent)| {
-            let (mut pending, mut bytes) = (0, 0);
-            for ((name, _), progress) in &self.streams {
-                if name == store {
-                    pending += progress.pending.len();
-                    bytes += progress.pending_bytes;
-                }
-            }
+            let (pending, bytes) = self.pending_in(store);
             let limit = self.runtimes.settings(store).max_pending_append_bytes;
             (pending > unsent && bytes > limit).then(|| store.to_string())
+        })
+    }
+
+    /// Returns the number and the total size of the pending appends to Store `store`.
+    fn pending_in(&self, store: &str) -> (usize, usize) {
+        let streams = self.streams.iter();
+        let of_store = streams.filter(|((name, _), _)| name == store);
+        of_store.fold((0, 0), |(count, bytes), (_, progress)| {
+            (
+                count + progress.pending.len(),
+                bytes + progress.pending_bytes,
+            )
         })
     }
 

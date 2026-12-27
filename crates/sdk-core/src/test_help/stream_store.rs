@@ -126,8 +126,6 @@ struct State {
     refusal: Option<AnyError>,
     /// Refuses each append to a Stream.
     refused_streams: HashMap<String, AnyError>,
-    /// The most Records that the Store takes in one append.
-    max_records: Option<usize>,
     /// Whether the next append loses its response.
     loses_response: bool,
     /// The first write whose response omits the offset, counting from 1.
@@ -140,8 +138,6 @@ struct State {
     dropped: usize,
     /// Whether the next call panics.
     panics: bool,
-    /// Whether the next call panics with [`PanicsOnDrop`].
-    panics_past_the_call: bool,
     /// The channels of [`MemoryStore::block_next`].
     blocks: Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>,
     /// The request of each read, in the order of the calls.
@@ -251,11 +247,6 @@ impl MemoryStore {
         self.state.lock().refused_streams.remove(id);
     }
 
-    /// Refuses each append with more than `count` Records as `TOO_LARGE`.
-    pub fn refuse_over(&self, count: usize) {
-        self.state.lock().max_records = Some(count);
-    }
-
     /// Writes the next append that the Store performs, and then fails its call with
     /// `StoreUnavailable`, as if the response was lost.
     pub fn lose_next_response(&self) {
@@ -271,12 +262,6 @@ impl MemoryStore {
     /// Makes the next call panic, as a broken Store would.
     pub fn panic_once(&self) {
         self.state.lock().panics = true;
-    }
-
-    /// Makes the next call panic with a payload that panics again when Core drops it. The second
-    /// panic is outside the Store call, so it ends the run's tokio task like a bug in Core would.
-    pub fn panic_past_the_call(&self) {
-        self.state.lock().panics_past_the_call = true;
     }
 
     /// Makes the next call block the thread that polls it, so Core can't drop the call.
@@ -511,15 +496,6 @@ impl MemoryStore {
     }
 }
 
-/// A panic payload that panics again when it's dropped.
-struct PanicsOnDrop;
-
-impl Drop for PanicsOnDrop {
-    fn drop(&mut self) {
-        panic!("The payload of the Store's panic broke");
-    }
-}
-
 /// Takes a call out of the line of its Stream when the caller drops it.
 struct Leave<'a> {
     store: &'a MemoryStore,
@@ -577,7 +553,6 @@ fn ends_at(wait: Option<prost_types::Duration>) -> Instant {
 
 const NOT_CREATED: &str = "Nobody created the Stream";
 const FENCED: &str = "A later attempt of the Producer wrote";
-const TOO_LARGE: &str = "The append has too many Records";
 const OUT_OF_SEQUENCE: &str = "The append leaves a gap or starts too early";
 
 impl State {
@@ -585,12 +560,6 @@ impl State {
         &mut self,
         request: &AppendRecordsRequest,
     ) -> Result<AppendRecordsResponse, AppendError> {
-        if self
-            .max_records
-            .is_some_and(|max| request.records.len() > max)
-        {
-            return Err(AppendError::operation(AppendReason::TooLarge, TOO_LARGE));
-        }
         let stream = self.streams.get_mut(&request.stream_id);
         let stream =
             stream.ok_or_else(|| AppendError::operation(AppendReason::NotFound, NOT_CREATED))?;
@@ -771,9 +740,6 @@ impl StreamStore for MemoryStore {
         let ticket = {
             let mut state = self.state.lock();
             assert!(!mem::take(&mut state.panics), "The Store broke");
-            if mem::take(&mut state.panics_past_the_call) {
-                std::panic::panic_any(PanicsOnDrop);
-            }
             if let Some((entered, unblocked)) = state.blocks.take() {
                 let _ = entered.send(());
                 return Box::pin(poll_fn(move |_| {
