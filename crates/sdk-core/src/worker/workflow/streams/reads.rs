@@ -158,8 +158,9 @@ pub(in crate::worker::workflow) struct RunState {
 /// The values that all subscriptions of a run share.
 #[derive(Default)]
 pub(in crate::worker::workflow) struct Reads {
-    /// The `seq` of the last `SubscribeStream` command. A new subscription's `seq` must be greater.
-    last_seq: u32,
+    /// The `seq` of each subscription that Workflow code opened, also after its end. A new
+    /// subscription's `seq` must be greater than the last one.
+    opened: BTreeSet<u32>,
     pub(in crate::worker::workflow) run: RunState,
     /// When Core received the last Workflow Task.
     received_at: Option<Instant>,
@@ -338,12 +339,17 @@ impl Reads {
         self.full || self.setup_failure.is_some() || self.limit.is_none_or(|limit| now >= limit)
     }
 
+    /// Returns the `seq` of the last subscription that Workflow code opened, or 0 if there is none.
+    fn last_seq(&self) -> u32 {
+        self.opened.last().copied().unwrap_or(0)
+    }
+
     /// Fails if Workflow code never opened subscription `seq`.
     pub(in crate::worker::workflow) fn check_opened(
         &self,
         seq: u32,
     ) -> Result<(), WFMachinesError> {
-        if seq == 0 || seq > self.last_seq {
+        if !self.opened.contains(&seq) {
             return Err(WFMachinesError::Stream(format!(
                 "Lang never opened Stream subscription {seq}"
             )));
@@ -411,7 +417,8 @@ impl WorkflowStreamState {
         activation: u64,
     ) -> Vec<(u32, RecordedDelivery)> {
         let mut due = vec![];
-        for (seq, recorded) in self.reads.recorded.range_mut(..=self.reads.last_seq) {
+        let last_seq = self.reads.last_seq();
+        for (seq, recorded) in self.reads.recorded.range_mut(..=last_seq) {
             let RecordedReads { entry, records } = recorded;
             let Some(records) = records else {
                 continue;
@@ -449,7 +456,7 @@ impl WorkflowStreamState {
     /// Returns the index of the first activation with a recorded delivery to a subscription that
     /// Workflow code opened.
     pub(super) fn next_recorded_read(&self) -> Option<u64> {
-        let opened = self.reads.recorded.range(..=self.reads.last_seq);
+        let opened = self.reads.recorded.range(..=self.reads.last_seq());
         let deliveries = opened.flat_map(|(_, recorded)| &recorded.entry.deliveries);
         deliveries.map(|delivery| delivery.activation_index).min()
     }
@@ -508,13 +515,13 @@ impl WorkflowStreamState {
             max_records,
             max_bytes,
         } = command;
-        if seq <= self.reads.last_seq {
+        let last_seq = self.reads.last_seq();
+        if seq <= last_seq {
             return Err(WFMachinesError::Stream(format!(
-                "Stream subscription has seq {seq}, and it must be greater than {}",
-                self.reads.last_seq
+                "Stream subscription has seq {seq}, and it must be greater than {last_seq}"
             )));
         }
-        self.reads.last_seq = seq;
+        self.reads.opened.insert(seq);
         let stream = checked(stream, || format!("Stream subscription {seq}"))?;
         // A replay reads the Records again, so it needs the Store too.
         self.runtimes.check_store(&stream)?;
