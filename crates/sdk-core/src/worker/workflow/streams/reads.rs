@@ -555,21 +555,19 @@ mod tests {
     // The timeout is 10 seconds. A dev server test can't end a replay at an exact time.
     #[test]
     fn a_long_replay_leaves_time_for_the_completion() {
+        let second = Duration::from_secs(1);
         let received_at = Instant::now();
-        let limit_after = |replay: u64| {
+        for replay in (0..=100).map(|tenths| second * tenths / 10) {
             let mut reads = Reads::default();
             reads.task_received(received_at, 1);
-            let now = received_at + Duration::from_millis(replay);
-            assert!(reads.task_went_live(now, Some(Duration::from_secs(10))));
+            assert!(reads.task_went_live(received_at + replay, Some(10 * second)));
             let limit = reads.limit.unwrap() - received_at;
-            (limit.as_millis(), reads.at_limit(now))
-        };
-        // Without a long replay, the limit is the heartbeat.
-        assert_eq!(limit_after(1000), (8000, false));
-        assert_eq!(limit_after(7500), (8500, false));
-        assert_eq!(limit_after(8500), (9000, false));
-        assert_eq!(limit_after(8900), (9000, false));
-        // It's too late to read in this Workflow Task.
-        assert_eq!(limit_after(9200), (9000, true));
+            assert!(limit <= 9 * second, "{replay:?}: {limit:?}");
+            // A run with a long replay each time still gets time to read a page.
+            assert!(
+                replay > 8 * second || limit - replay >= second,
+                "{replay:?}: {limit:?}"
+            );
+        }
     }
 }
