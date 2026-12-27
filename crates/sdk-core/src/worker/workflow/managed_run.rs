@@ -313,7 +313,7 @@ impl ManagedRun {
         }
 
         let reads = &mut self.wfm.machines.streams_mut().reads;
-        reads.task_received(start_time, attempt);
+        reads.task_received(work.received_at, attempt);
         // The update field is only populated in the event we hit the cache
         let activation = if work.update.is_real() {
             if is_incremental {

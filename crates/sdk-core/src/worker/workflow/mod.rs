@@ -1126,6 +1126,8 @@ struct WFTWithPaginator {
 struct PreparedWFT {
     task_token: TaskToken,
     attempt: u32,
+    /// When the Worker received the task. It can wait for a place in the cache after that.
+    received_at: Instant,
     started_time: Option<SystemTime>,
     execution: WorkflowExecution,
     workflow_type: String,

@@ -1415,6 +1415,9 @@ async fn take_a_workflow_task(
 // If another Worker completed a Workflow Task of a cached run with a subscription, the cached run
 // can't go on with its old cursor. Core evicts it and replays it for the same Workflow Task, and no
 // Workflow Task fails.
+//
+// That Workflow Task waits in Core until lang handled the eviction. The Workflow time of a delivery
+// counts that wait too.
 #[tokio::test]
 async fn a_cached_run_that_missed_a_read_replays_for_the_same_workflow_task() {
     let (store, run, slots, other) = start_with_two_workers("read_missed_task").await;
@@ -1431,14 +1434,26 @@ async fn a_cached_run_that_missed_a_read_replays_for_the_same_workflow_task() {
     store.append_from_client("s", [3]);
     slots.grant_all();
     run.signal("go").await;
-    let evicted = step(&run.lang, |_| Turn::default()).await;
+    let evicted = run.lang.poll().await.unwrap();
     assert!(is_eviction(&evicted), "{evicted}");
+    let wait = Duration::from_millis(500);
+    let next = tokio::time::timeout(wait, run.lang.poll()).await;
+    assert!(next.is_err(), "expected no activation, received {next:?}");
+    let handled = WorkflowActivationCompletion::empty(&evicted.run_id);
+    let handled = run.core.complete_workflow_activation(handled);
+    handled.await.unwrap();
+
     let retry = drive(&run.lang, reads_until("s", 3)).await;
     assert_eq!(pages(&retry), [[1], [2], [3]]);
-    assert_eq!(
-        count_of(&run.history().await, EventType::WorkflowTaskFailed),
-        0
-    );
+    let history = run.history().await;
+    assert_eq!(count_of(&history, EventType::WorkflowTaskFailed), 0);
+    let types = Vec::from_iter(history.events.iter().map(|event| event.event_type()));
+    let started = types
+        .iter()
+        .rposition(|event| *event == EventType::WorkflowTaskStarted);
+    let started = time_of(&history, started.unwrap());
+    let delivered: SystemTime = retry.last().unwrap().timestamp.unwrap().try_into().unwrap();
+    assert!(delivered >= started + wait, "{started:?}, {delivered:?}");
 }
 
 // A query can replay the first read of a run that is in the cache.
