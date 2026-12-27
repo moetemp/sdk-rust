@@ -196,14 +196,18 @@ use crate::{
         workflow_stream::{LocalInput, LocalInputs},
     },
 };
-use futures_util::future::{AbortRegistration, Abortable};
+use futures_util::{
+    FutureExt,
+    future::{AbortRegistration, Abortable},
+};
 use manager::{Outcome, RunCalls, StreamCall};
 use prost::Message;
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     mem,
+    panic::AssertUnwindSafe,
     sync::Arc,
-    time::{Instant, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 use temporalio_common::protos::{
     coresdk::{
@@ -216,14 +220,14 @@ use temporalio_common::protos::{
     temporal::api::{common::v1::Payload, stream::v1::WorkflowTaskAttempt},
 };
 use temporalio_streams::{
-    StreamError,
+    AnyReason, StreamError,
     ids::validate_stream_id,
     proto::{
         AppendRecord, AppendRecordsRequest, Producer, StreamErrorReason, WorkflowProducer,
         producer::Kind, sdk::StreamRef,
     },
 };
-use tracing::Span;
+use tracing::{Span, warn};
 
 /// A Stream, by Store name and Stream id.
 pub(in crate::worker::workflow) type StreamKey = (String, String);
@@ -1142,6 +1146,31 @@ impl WorkflowTask {
             },
         }
     }
+}
+
+/// Returns the `response` of a Store to `call`. If the Store panics, or doesn't respond within
+/// `timeout`, the result is an error too.
+async fn store_response<T, R: From<AnyReason>>(
+    call: &str,
+    timeout: Option<Duration>,
+    response: impl Future<Output = Result<T, StreamError<R>>>,
+) -> Result<T, StreamError<R>> {
+    let response = AssertUnwindSafe(response).catch_unwind();
+    let response = response.map(|response| {
+        response.unwrap_or_else(|_| {
+            let message = format!("The Store panicked in {call}");
+            warn!("{message}");
+            Err(StreamError::store_corrupt(message))
+        })
+    });
+    let Some(timeout) = timeout else {
+        return response.await;
+    };
+    let response = tokio::time::timeout(timeout, response).await;
+    response.unwrap_or_else(|_| {
+        let message = format!("The Store hasn't responded to {call} for {timeout:?}");
+        Err(StreamError::store_unavailable(message))
+    })
 }
 
 /// Maximum length in bytes of a failure message in a marker. A Store can return an error message

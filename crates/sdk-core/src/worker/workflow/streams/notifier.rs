@@ -21,6 +21,7 @@
 //! 6. The notifier removes the watch with `remove_watches`. If it crashes before that, the Store
 //!    sends the watch again after 10 seconds.
 
+use super::store_response;
 use crate::worker::{
     PollerBehavior, TaskPollers, Worker, WorkerConfig, WorkerVersioningStrategy,
     client::WorkerClient,
@@ -33,9 +34,7 @@ use futures_util::{
 use parking_lot::Mutex;
 use prost_types::Duration as ProtoDuration;
 use sha2::{Digest, Sha256};
-use std::{
-    collections::HashMap, mem, panic::AssertUnwindSafe, pin::pin, sync::Arc, time::Duration,
-};
+use std::{collections::HashMap, mem, pin::pin, sync::Arc, time::Duration};
 use temporalio_client::grpc::WorkflowService;
 use temporalio_common::{
     protos::{
@@ -457,7 +456,9 @@ impl ActivityNotifier {
         watches: Vec<DueWatch>,
     ) -> Result<(), (Vec<DueWatch>, WatchError)> {
         let request = RemoveWatchesRequest { notifier, watches };
-        let Err(error) = remove_watches(&self.runtime, &request, REMOVE_TIMEOUT).await else {
+        let removed = self.runtime.remove_watches(&request);
+        let removed = store_response("remove_watches", Some(REMOVE_TIMEOUT), removed).await;
+        let Err(error) = removed else {
             return Ok(());
         };
         debug!(%error, store = %self.store, "The Store didn't remove the watches of woken runs");
@@ -472,7 +473,9 @@ impl ActivityNotifier {
             notifier: id.to_string(),
             ..Default::default()
         };
-        remove_watches(&self.runtime, &nothing, CHECK_TIMEOUT).await
+        let removed = self.runtime.remove_watches(&nothing);
+        let removed = store_response("remove_watches", Some(CHECK_TIMEOUT), removed).await;
+        removed.map(drop)
     }
 
     /// Returns a future that wakes the run of `watch`. Its result is true if the run doesn't need
@@ -569,25 +572,6 @@ async fn complete(worker: &Worker, completion: ActivityTaskCompletion) {
     }
 }
 
-/// Calls `remove_watches`. A Store that panics or that doesn't respond within `timeout` gives an
-/// error too.
-async fn remove_watches(
-    runtime: &StreamRuntime,
-    request: &RemoveWatchesRequest,
-    timeout: Duration,
-) -> Result<(), WatchError> {
-    let removed = AssertUnwindSafe(runtime.remove_watches(request)).catch_unwind();
-    match tokio::time::timeout(timeout, removed).await {
-        Ok(Ok(removed)) => removed.map(drop),
-        Ok(Err(_)) => Err(StreamError::store_corrupt(
-            "The Store panicked in remove_watches",
-        )),
-        Err(_) => Err(StreamError::store_unavailable(format!(
-            "The Store hasn't responded to remove_watches for {timeout:?}"
-        ))),
-    }
-}
-
 /// Returns the error of a Worker that can't reach the notifier's Activity on the server.
 fn cant_start(status: &Status) -> AnyError {
     let message = format!("Core can't start the notifier of the Store: {status}");
@@ -660,21 +644,20 @@ impl DueWatches {
                     let (runtime, request) = (self.runtime.clone(), self.request.clone());
                     // The call can panic too, so it has to run inside of the stream.
                     let stream = async move { runtime.due_watches(&request) }.flatten_stream();
-                    let stream = AssertUnwindSafe(stream).catch_unwind().map(|watch| {
-                        let panicked = "The Store panicked in due_watches";
-                        watch.unwrap_or_else(|_| Err(StreamError::store_corrupt(panicked)))
-                    });
                     closed.insert((stream.boxed(), Instant::now()))
                 }
             };
-            let error = match stream.next().await {
-                Some(Ok(watch)) => {
+            let next = stream.next().map(|next| {
+                let ended = "The Store ended the stream of due watches";
+                next.unwrap_or_else(|| Err(StreamError::store_unavailable(ended)))
+            });
+            let error = match store_response("due_watches", None, next).await {
+                Ok(watch) => {
                     self.healthy_at = Instant::now();
                     self.pause = FIRST_RETRY_PAUSE;
                     return Ok(watch);
                 }
-                Some(Err(error)) => error,
-                None => StreamError::store_unavailable("The Store ended the stream of due watches"),
+                Err(error) => error,
             };
             if opened_at.elapsed() >= HEALTHY_AFTER {
                 self.healthy_at = Instant::now();

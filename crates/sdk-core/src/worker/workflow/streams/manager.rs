@@ -67,6 +67,7 @@ use super::{
     notifier::{ActivityNotifier, Notifier, Notifiers, watch_id},
     recorded,
     replay::ReplayPage,
+    store_response,
 };
 use crate::worker::{
     WorkerConfig,
@@ -84,7 +85,6 @@ use futures_util::{
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     future::pending,
-    panic::AssertUnwindSafe,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -498,51 +498,30 @@ impl Task {
         } = read;
         let runtime = self.runtimes.get(&store).cloned();
         let runtime = runtime.expect("The run hands over no read from a Store with no runtime");
-        let run_id = self.run_id.clone();
         let watch_id = watch_id(&self.run_id, &self.workflow_id);
         let notifiers = self.notifiers.clone();
         async move {
-            let made = async {
-                if let Some(at) = not_before {
-                    tokio::time::sleep_until(at.into()).await;
-                }
-                let wait =
-                    until.map(|until| until.saturating_duration_since(std::time::Instant::now()));
-                let timeout = wait.map_or(LAST_READ_TIMEOUT, |wait| wait + READ_TIMEOUT);
-                let read = async {
-                    let notifier = notifiers.started(&store).await?;
-                    match wait {
-                        Some(wait) => request.wait = wait.try_into().ok(),
-                        None => {
-                            request.watch = Some(StreamWatch {
-                                id: watch_id,
-                                notifier,
-                            });
-                        }
+            if let Some(at) = not_before {
+                tokio::time::sleep_until(at.into()).await;
+            }
+            let wait =
+                until.map(|until| until.saturating_duration_since(std::time::Instant::now()));
+            let timeout = wait.map_or(LAST_READ_TIMEOUT, |wait| wait + READ_TIMEOUT);
+            let read = async {
+                let notifier = notifiers.started(&store).await?;
+                match wait {
+                    Some(wait) => request.wait = wait.try_into().ok(),
+                    None => {
+                        request.watch = Some(StreamWatch {
+                            id: watch_id,
+                            notifier,
+                        });
                     }
-                    runtime.read_records(&request).await
-                };
-                // No response counts as an outage, also if the notifier of the Store can't start.
-                tokio::time::timeout(timeout, read)
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(StreamError::store_unavailable(format!(
-                            "The Store hasn't responded to a read for {timeout:?}"
-                        )))
-                    })
+                }
+                runtime.read_records(&request).await
             };
-            let response = AssertUnwindSafe(made).catch_unwind().await;
-            let response = response.unwrap_or_else(|_| {
-                warn!(
-                    run_id = %run_id,
-                    store = %store,
-                    stream_id = %request.stream_id,
-                    "The Store panicked in a Stream read"
-                );
-                Err(StreamError::store_corrupt(
-                    "The Store panicked in this read",
-                ))
-            });
+            // No response counts as an outage, also if the notifier of the Store can't start.
+            let response = store_response("a read", Some(timeout), read).await;
             let outcome = Outcome::Read {
                 seq,
                 call,
@@ -584,22 +563,10 @@ impl Task {
             if last != first {
                 request_id += &format!("-{last}");
             }
-            let (run_id, stream) = (self.run_id.clone(), stream.clone());
+            let stream = stream.clone();
             self.calls.push(Box::pin(async move {
                 let append = async { runtime.append_records(&request, &request_id).await };
-                let Ok(response) = AssertUnwindSafe(append).catch_unwind().await else {
-                    // The Store may have written the Records before it panicked.
-                    warn!(
-                        run_id = %run_id,
-                        store = %stream.0,
-                        stream_id = %stream.1,
-                        request_id = %request_id,
-                        "The Store panicked in a Stream append"
-                    );
-                    let message = "The Store panicked in this append";
-                    return (stream, Err(StreamError::store_corrupt(message)));
-                };
-                (stream, response)
+                (stream, store_response("an append", None, append).await)
             }));
         }
     }

@@ -4,9 +4,8 @@
 //! there, because the first run had none. So a failure of these reads fails the Workflow Task, and a
 //! later attempt can succeed.
 
-use super::RecordHash;
-use futures_util::FutureExt;
-use std::{panic::AssertUnwindSafe, time::Duration};
+use super::{RecordHash, store_response};
+use std::time::Duration;
 use temporalio_common::protos::coresdk::external_data::{StreamReadEntry, stream_read_delivery};
 use temporalio_streams::{
     AnyReason, ReadError, ReadReason, StreamRuntime,
@@ -120,12 +119,11 @@ async fn read_page(
     let deadline = Instant::now() + MAX_OUTAGE;
     let mut pause = FIRST_RETRY_PAUSE;
     loop {
-        let read = AssertUnwindSafe(runtime.read_records(&request)).catch_unwind();
-        let error = match tokio::time::timeout_at(deadline, read).await {
-            Ok(Ok(Ok(page))) => return Ok(page.records),
-            Ok(Ok(Err(error))) => error,
-            Ok(Err(_)) => ReadError::store_corrupt("The Store panicked in this read"),
-            Err(_) => ReadError::store_unavailable("The Store didn't respond to a read"),
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        let read = runtime.read_records(&request);
+        let error = match store_response("a read", Some(timeout), read).await {
+            Ok(page) => return Ok(page.records),
+            Err(error) => error,
         };
         let retries = error.reason == ReadReason::Other(AnyReason::StoreUnavailable);
         if !retries || Instant::now() + pause >= deadline {
