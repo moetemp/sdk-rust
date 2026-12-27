@@ -500,11 +500,12 @@ impl Task {
                 tokio::time::sleep_until(at.into()).await;
             }
             let wait =
-                until.map(|until| until.saturating_duration_since(std::time::Instant::now()));
-            let timeout = wait.map_or(LAST_READ_TIMEOUT, |wait| wait + READ_TIMEOUT);
+                || until.map(|until| until.saturating_duration_since(std::time::Instant::now()));
+            let timeout = wait().map_or(LAST_READ_TIMEOUT, |wait| wait + READ_TIMEOUT);
             let read = async {
                 let notifier = notifiers.started(&store).await?;
-                match wait {
+                // The start of the notifier can take a part of the wait.
+                match wait() {
                     Some(wait) => request.wait = wait.try_into().ok(),
                     None => {
                         request.watch = Some(StreamWatch {
