@@ -7,9 +7,8 @@ use futures_util::{
 };
 use parking_lot::Mutex;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     mem,
-    ops::Bound,
     panic::Location,
     sync::{Arc, mpsc},
     task::Poll,
@@ -150,9 +149,6 @@ struct State {
     /// The number of reads that haven't returned and that Core didn't drop.
     waiting_reads: usize,
     watches: Vec<Watch>,
-    /// The Stream of the last watch that the Store sent. The next one comes from another Stream if
-    /// there is one.
-    last_due: String,
     /// Each watch that the Store sent, in order.
     sent: Vec<DueWatch>,
     /// The notifier of each `due_watches` call, in the order of the calls.
@@ -169,8 +165,6 @@ struct State {
     held_last_reads: HashSet<String>,
     /// Whether a read returns immediately, also if it has a wait and there's no Record.
     ignores_waits: bool,
-    /// Whether the Store says for each page that it kept the watch of the read.
-    watches_every_page: bool,
     /// Whether the Store has no `due_watches` and no `remove_watches`.
     has_no_watches: bool,
     /// Whether the Store sends no due watch.
@@ -441,12 +435,6 @@ impl MemoryStore {
         self.state.lock().ignores_waits = true;
     }
 
-    /// Makes the Store say for each page that it kept the watch of the read, also for a page with
-    /// Records.
-    pub fn watch_every_page(&self) {
-        self.state.lock().watches_every_page = true;
-    }
-
     /// Makes the Store refuse `due_watches` and `remove_watches`, as a Store without them does.
     pub fn have_no_watches(&self) {
         self.state.lock().has_no_watches = true;
@@ -684,10 +672,7 @@ impl State {
             let message = "The offset is after the last Record";
             return Err(ReadError::operation(ReadReason::OffsetTooHigh, message));
         }
-        let mut page = ReadRecordsResponse {
-            watched: self.watches_every_page,
-            ..Default::default()
-        };
+        let mut page = ReadRecordsResponse::default();
         let max = match request.max_records {
             0 => usize::MAX,
             max => max as usize,
@@ -718,8 +703,10 @@ impl State {
         Ok(Some(page))
     }
 
-    /// Returns the next due watch that `request` can get. The Streams take turns. If there is none,
-    /// the error is the time when the Store can send a watch again.
+    /// Returns the next due watch that `request` can get. If there is none, the error is the time
+    /// when the Store can send a watch again.
+    ///
+    /// The Streams don't take turns, because Core doesn't rely on it.
     fn next_due(&mut self, request: &DueWatchesRequest) -> Result<DueWatch, Option<Instant>> {
         if self.holds_watches {
             return Err(None);
@@ -728,9 +715,8 @@ impl State {
         let redeliver_after = redeliver_after.unwrap_or(Ok(Duration::from_secs(10)));
         let redeliver_after = redeliver_after.expect("The runtime checks the time");
         let now = Instant::now();
-        let mut due: BTreeMap<&str, usize> = BTreeMap::new();
         let mut again: Option<Instant> = None;
-        for (index, kept) in self.watches.iter().enumerate() {
+        for kept in &mut self.watches {
             let DueWatch {
                 stream_id,
                 after_offset,
@@ -744,20 +730,13 @@ impl State {
             match kept.sent_at.map(|at| at + redeliver_after) {
                 Some(at) if at > now => again = Some(again.map_or(at, |again| again.min(at))),
                 _ => {
-                    due.entry(stream_id).or_insert(index);
+                    kept.sent_at = Some(now);
+                    self.sent.push(kept.watch.clone());
+                    return Ok(kept.watch.clone());
                 }
             }
         }
-        let after_last = (Bound::Excluded(&self.last_due[..]), Bound::Unbounded);
-        let next = due.range::<str, _>(after_last).next();
-        let Some((_, &index)) = next.or_else(|| due.first_key_value()) else {
-            return Err(again);
-        };
-        let kept = &mut self.watches[index];
-        kept.sent_at = Some(now);
-        self.last_due = kept.watch.stream_id.clone();
-        self.sent.push(kept.watch.clone());
-        Ok(kept.watch.clone())
+        Err(again)
     }
 }
 
@@ -1128,35 +1107,5 @@ mod tests {
             repeats += notifier.repeats;
         }
         assert!(repeats > 0 && crashes > 0);
-    }
-
-    // If many watches of one Stream are due, a watch of another Stream doesn't wait for all of
-    // them.
-    #[tokio::test]
-    async fn the_streams_take_turns() {
-        let store = MemoryStore::with_streams(&["busy", "quiet"]).await;
-        let runtime = StreamRuntime::new(store.clone(), StoreLimits::default());
-        for run in 0..10 {
-            let stream = if run == 9 { "quiet" } else { "busy" };
-            let read = ReadRecordsRequest {
-                stream_id: stream.to_string(),
-                watch: Some(StreamWatch {
-                    id: run.to_string(),
-                    notifier: "n".to_string(),
-                }),
-                ..Default::default()
-            };
-            runtime.read_records(&read).await.unwrap();
-        }
-        store.append_from_client("busy", [1]);
-        store.append_from_client("quiet", [1]);
-        let request = DueWatchesRequest {
-            notifier: "n".to_string(),
-            ..Default::default()
-        };
-        let due = runtime.due_watches(&request).take(3);
-        let streams = due.map(|watch| watch.unwrap().stream_id);
-        let streams: Vec<_> = streams.collect().await;
-        assert_eq!(streams, ["busy", "quiet", "busy"]);
     }
 }

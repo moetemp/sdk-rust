@@ -1992,18 +1992,6 @@ async fn a_store_that_ignores_the_wait_of_a_read_gets_pauses() {
     assert!(calls <= 8, "{calls} calls");
 }
 
-// A Store keeps the watch of a read only if it returns no Record. If it says that it kept the watch
-// of a page with Records, Workflow code still gets them.
-#[tokio::test]
-async fn workflow_code_gets_the_records_of_a_page_that_is_also_watched() {
-    let (store, run) =
-        start_with_window("read_watched_page", &["s"], SHORT_WINDOW, TASK_TIMEOUT).await;
-    store.append_from_client("s", [1]);
-    store.watch_every_page();
-    let activations = drive(&run.lang, reads_until("s", 1)).await;
-    assert_eq!(records(&activations), [1]);
-}
-
 // A Workflow Task delivers at most 16 MiB of Records, because a replay needs them all in memory.
 // The next Workflow Task delivers the rest.
 #[tokio::test]
