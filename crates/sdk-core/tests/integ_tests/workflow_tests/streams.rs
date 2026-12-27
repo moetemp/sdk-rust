@@ -359,7 +359,7 @@ impl TestRun {
     }
 
     /// Sends `commands` to Core before the completion of the outstanding activation.
-    fn hand_over(&self, commands: impl IntoIterator<Item = Command>) {
+    pub(super) fn hand_over(&self, commands: impl IntoIterator<Item = Command>) {
         let commands = commands.into_iter().map(Into::into).collect();
         self.core.submit_stream_commands(&self.run_id, commands);
     }

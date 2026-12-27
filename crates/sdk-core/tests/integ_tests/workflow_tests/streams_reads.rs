@@ -2081,41 +2081,64 @@ async fn a_read_leaves_held_appends_the_time_until_the_heartbeat() {
         .max_pending_append_bytes(16)
         .read_window(LONG_WINDOW)
         .build();
-    let ids = ["s", "out", "other"];
-    let (store, run) = start_with("read_holds_appends", &ids, settings, TASK_TIMEOUT).await;
+    let (store, run) = start_with("read_holds", &["s", "out"], settings, TASK_TIMEOUT).await;
     let run = ReadRun::new(run);
     store.hold_stream("out");
-    // Append 1 stays pending, so append 3 has no room.
-    let code = |activation: &WorkflowActivation| match &summary(activation)[0][..] {
-        "init" => {
-            let appends = [append(1, "out"), append(2, "other"), flush(1, "other")];
-            turn([vec![subscribe(1, "s")], appends.to_vec()].concat(), [1])
-        }
-        "flush 1" => turn([append(3, "out"), local_activity(1)], [1]),
-        "local 1" => turn([], [1]),
-        _ => turn([complete()], []),
-    };
     let init = run.lang.poll().await.unwrap();
     assert_eq!(summary(&init), ["init"]);
     run.fail("Try again", None).await;
     assert!(is_eviction(&step(&run.lang, |_| Turn::default()).await));
-    for _ in 0..2 {
-        step(&run.lang, code).await;
-    }
+    step(&run.lang, |_| {
+        // Append 1 stays pending, so append 2 has no room.
+        run.hand_over([append(1, "out")]);
+        turn(
+            [subscribe(1, "s"), append(2, "out"), local_activity(1)],
+            [1],
+        )
+    })
+    .await;
     let (_, task_token) = run.next_local_activity().await;
     store
         .wait_until(|store| store.reads().len() == 1 && store.waiting_reads() == 0)
         .await;
     let result = ActivityExecutionResult::ok(Payload::default());
     run.end_local_activity(task_token, result).await;
-    assert_eq!(summary(&step(&run.lang, code).await), ["local 1"]);
+    let local = step(&run.lang, |_| turn([], [1])).await;
+    assert_eq!(summary(&local), ["local 1"]);
 
     store.release_stream("out");
     store.append_from_client("s", [1]);
-    drive(&run.lang, code).await;
-    assert_eq!(store.bodies("out"), [1, 3]);
+    drive(&run.lang, |_| turn([complete()], [])).await;
+    assert_eq!(store.bodies("out"), [1, 2]);
     let failed = count_of(&run.history().await, EventType::WorkflowTaskFailed);
     assert_eq!(failed, 1);
+}
+
+// Once the Store made room for held appends, a Timer that limits a read ends the Workflow Task on
+// time again. Without that, the Timer would wait until the read ends after 8 seconds.
+#[tokio::test]
+async fn a_timer_is_on_time_after_the_store_made_room() {
+    let settings = StreamSettings::builder()
+        .max_pending_append_bytes(16)
+        .read_window(LONG_WINDOW)
+        .build();
+    let (store, run) = start_with("read_room", &["s", "out"], settings, TASK_TIMEOUT).await;
+    let run = ReadRun::new(run);
+    store.hold_stream("out");
+    step(&run.lang, |_| {
+        run.hand_over([append(1, "out")]);
+        let timer = start_timer(1, Duration::from_millis(500));
+        turn([subscribe(1, "s"), append(2, "out"), timer], [1])
+    })
+    .await;
+    store.release_stream("out");
+    let fired = step(&run.lang, |_| turn([complete()], [])).await;
+    assert_eq!(summary(&fired), ["timer 1"]);
+    let history = run.history().await;
+    let held = time_of(&history, 3)
+        .duration_since(time_of(&history, 2))
+        .unwrap();
+    assert!(held < Duration::from_secs(5), "{held:?}");
 }
 
 // A run keeps the order of its appends if a wake starts its Workflow Task after an eviction.
