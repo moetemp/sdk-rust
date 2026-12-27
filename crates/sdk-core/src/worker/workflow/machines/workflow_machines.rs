@@ -208,8 +208,8 @@ pub(crate) struct WorkflowMachines {
 
     /// Contains extra local-activity related data
     local_activity_data: LocalActivityData,
-    /// Per-run Stream state, kept with the machines so live and replayed flush results share
-    /// activation ordering.
+    /// The Stream state of the run. The machines keep it because they decide which activation
+    /// delivers each flush result.
     streams: WorkflowStreamState,
     /// Maps the `seq` of each `FlushStream` that waits for its result to its machine.
     stream_flushes: BTreeMap<u32, MachineKey>,
@@ -1051,7 +1051,7 @@ impl WorkflowMachines {
         }
 
         // Replay creates the machines of the completion markers that lookahead found in this
-        // batch, so each marker event meets a command.
+        // batch, so each marker event has a command to match.
         if let Some(last) = events.last() {
             self.streams.recorded_reads_are_delivered()?;
             let markers = self
