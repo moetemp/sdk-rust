@@ -63,6 +63,8 @@ relevant information.
   Then the run waits without a Workflow Task. An Activity with the type
   `temporal-sys/stream-notifier` wakes it with an Update that leaves no event in History. This needs
   a server with standalone Activities, and a Store with `poll_watches`.
+* [lang-internal] Each Worker with Workflows has one more Activity poller for each Store that has
+  `poll_watches`, also if its Workflows only append.
 * The Update `__temporal_stream_wake` and the Activity type `temporal-sys/stream-notifier` are
   reserved for reads of Streams. Core rejects this Update in every Workflow run.
 * [lang-internal] A replay of a run that read a Stream reads the same Records again. If the Stream
