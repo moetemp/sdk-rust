@@ -775,7 +775,9 @@ impl ManagedRun {
         // The Records of a replay arrive while lang has no activation, so a failure can come
         // outside a completion. A replay Worker reports the result of its replay by this reason.
         let reason = match cause {
-            WorkflowTaskFailedCause::NonDeterministicError if is_auto_fail => {
+            WorkflowTaskFailedCause::NonDeterministicError
+                if is_auto_fail && self.config.replay_only =>
+            {
                 EvictionReason::Nondeterminism
             }
             _ => reason,
