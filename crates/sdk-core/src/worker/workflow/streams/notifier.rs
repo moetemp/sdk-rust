@@ -146,7 +146,7 @@ pub(crate) struct ActivityNotifier {
     runtime: Arc<StreamRuntime>,
     shutdown: CancellationToken,
     id: OnceCell<String>,
-    /// Tells [`Notifier::serve`] that this Worker started the Activity.
+    /// Tells [`Notifier::serve`] that this Worker started the Activity, or that it runs it.
     started: Notify,
 }
 
@@ -236,7 +236,8 @@ impl ActivityNotifier {
     ///
     /// A Worker that parked no run also does this if the server knows the Activity. Otherwise the
     /// runs that parked before a deploy could stay parked. An application that only appends has no
-    /// such Activity, and this doesn't start one.
+    /// such Activity, and this doesn't start one. A Worker that gets an attempt of the Activity
+    /// also starts it again from then on, because the Worker that started it first can be gone.
     async fn keep_started(&self) {
         let known = async {
             loop {
@@ -368,6 +369,7 @@ impl ActivityNotifier {
                     complete(worker, completion).await;
                 }
                 Some(activity_task::Variant::Start(_)) => {
+                    self.started.notify_one();
                     attempt = CancellationToken::new();
                     let (notifier, worker) = (self.clone(), worker.clone());
                     let (attempt, stop) = (attempt.clone(), stop.clone());
@@ -795,11 +797,14 @@ mod tests {
         test_help::stream_store::MemoryStore,
         worker::client::mocks::{MockManualWorkerClient, mock_manual_worker_client},
     };
+    use futures_util::future;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use temporalio_common::protos::temporal::api::workflowservice;
     use temporalio_streams::{
         proto::{ReadRecordsRequest, StreamWatch},
         record::StoreLimits,
     };
+    use tokio::sync::mpsc;
 
     const MINUTE: Duration = Duration::from_secs(60);
 
@@ -918,5 +923,48 @@ mod tests {
         // Each internal Worker makes two polls here, and a new one comes after 10 seconds.
         let polls = polls.load(Ordering::Relaxed);
         assert!((5..20).contains(&polls), "{polls} polls");
+    }
+
+    // A Worker that ran the Activity starts it again after it ended, even if another Worker started
+    // it first. Otherwise nothing wakes the runs once that other Worker is gone.
+    //
+    // An integration test would have to wait for the minute. The client of this test has no
+    // connection, so each call to the server only asks for one and fails.
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_that_ran_the_activity_starts_it_again() {
+        let store = MemoryStore::with_streams(&[]).await;
+        let mut client = mock_manual_worker_client();
+        let mut task = Some(workflowservice::v1::PollActivityTaskQueueResponse {
+            task_token: vec![1],
+            activity_type: Some(ActivityType {
+                name: ACTIVITY_TYPE.to_string(),
+            }),
+            ..Default::default()
+        });
+        client
+            .expect_poll_activity_task()
+            .returning(move |_, _| match task.take() {
+                Some(task) => async { Ok(task) }.boxed(),
+                None => future::pending().boxed(),
+            });
+        client
+            .expect_record_activity_heartbeat()
+            .returning(|_, _| async { Ok(Default::default()) }.boxed());
+        let (call, mut calls) = mpsc::unbounded_channel();
+        client.expect_connection().returning(move || {
+            call.send(Instant::now()).unwrap();
+            None
+        });
+        let notifier = Arc::new(notifier_with(&store, client));
+        let restarted = async {
+            let described_at = calls.recv().await.unwrap();
+            calls.recv().await.unwrap() - described_at
+        };
+        let after = tokio::select! {
+            () = notifier.serve() => unreachable!(),
+            after = tokio::time::timeout(2 * MINUTE, restarted) => after,
+        };
+        let after = after.expect("The Worker has to start the Activity again");
+        assert!(after >= RESTART_INTERVAL, "{after:?}");
     }
 }
