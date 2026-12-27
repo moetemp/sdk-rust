@@ -21,9 +21,9 @@ const FIRST_RETRY_PAUSE: Duration = Duration::from_millis(100);
 const MAX_RETRY_PAUSE: Duration = Duration::from_secs(1);
 /// Maximum number of Records that a replay asks for in one call. It's more than in a live read,
 /// because one page can have the Records of many deliveries.
-const MAX_PAGE_RECORDS: i32 = 1000;
+const MAX_REPLAY_PAGE_RECORDS: i32 = 1000;
 /// Maximum size of the Records that a replay asks for in one call.
-const MAX_PAGE_BYTES: i64 = 4 * 1024 * 1024;
+const MAX_REPLAY_PAGE_BYTES: i64 = 4 * 1024 * 1024;
 
 /// The last page of a Stream that the replay of a run read.
 #[derive(Default)]
@@ -112,8 +112,8 @@ async fn read_page(
     let request = ReadRecordsRequest {
         stream_id: stream_id.to_string(),
         after_offset: after_offset.to_vec(),
-        max_records: MAX_PAGE_RECORDS,
-        max_bytes: MAX_PAGE_BYTES,
+        max_records: MAX_REPLAY_PAGE_RECORDS,
+        max_bytes: MAX_REPLAY_PAGE_BYTES,
         ..Default::default()
     };
     let deadline = Instant::now() + MAX_OUTAGE;

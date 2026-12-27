@@ -41,9 +41,9 @@ use futures_util::{
 /// may still take effect. Handle a resend even when the first try is still running. Reuse a
 /// connection only after consuming its pending response.
 ///
-/// Return [`AnyReason::StoreUnavailable`](crate::AnyReason::StoreUnavailable) from a create, a
-/// describe, a read or a poll for watches for an outage that a retry may resolve. The caller tries
-/// the call again. A Store retries an append through an outage instead (see
+/// If a retry may resolve an outage, return
+/// [`AnyReason::StoreUnavailable`](crate::AnyReason::StoreUnavailable), and the caller tries the
+/// call again. An append is different. The Store itself retries it through an outage (see
 /// [`Self::append_records`]).
 ///
 /// # Runtime checks
@@ -55,7 +55,8 @@ use futures_util::{
 ///   Request ids have no length limit.
 /// - A read has a valid offset length, nonnegative page limits and a nonnegative wait. A read with
 ///   a watch has no wait.
-/// - A poll for watches has a notifier, a nonnegative maximum and nonnegative times.
+/// - A `due_watches` request has a notifier and a nonnegative `redeliver_after`. A
+///   `remove_watches` request has a notifier.
 /// - A create has a known conflict policy.
 /// - An append has a complete Producer, at least one Record and a body for each Record. A
 ///   Workflow Producer has a `sequence` of 1 or more, and any other Producer has 0.
