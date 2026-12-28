@@ -342,7 +342,7 @@ impl Reads {
     }
 
     /// Returns the `seq` of the last subscription that Workflow code opened, or 0 if there is none.
-    fn last_seq(&self) -> u32 {
+    pub(super) fn last_seq(&self) -> u32 {
         self.opened.last().copied().unwrap_or(0)
     }
 

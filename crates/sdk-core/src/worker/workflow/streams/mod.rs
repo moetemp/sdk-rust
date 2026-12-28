@@ -835,6 +835,12 @@ impl WorkflowStreamState {
         self.work == Work::Running && !self.waiting.is_empty()
     }
 
+    /// Returns true if Workflow code sent a Stream command in the run. Only such a run can have a
+    /// Stream marker in the completion of a Workflow Task.
+    pub(crate) fn has_commands(&self) -> bool {
+        self.last_append > 0 || self.last_flush > 0 || self.reads.last_seq() > 0
+    }
+
     /// Returns the index of the first activation with a result from History to deliver.
     pub(crate) fn next_ready_activation(&self) -> Option<u64> {
         let issued = self.peeked_flushes.range(..=self.last_flush);

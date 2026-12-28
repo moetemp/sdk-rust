@@ -617,7 +617,7 @@ impl WorkflowMachines {
 
     /// Returns true if the last History came with a legacy query and ends in an open Workflow Task.
     ///
-    /// Workflow code then handled the activations of that Workflow Task without the Stream results
+    /// Workflow code then handled the activations of that Workflow Task without the Stream markers
     /// that its completion will record.
     pub(crate) fn query_applied_open_task(&self) -> bool {
         let history = &self.last_history_from_server;

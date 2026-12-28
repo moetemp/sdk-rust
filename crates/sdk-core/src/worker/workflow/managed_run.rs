@@ -631,14 +631,16 @@ impl ManagedRun {
                 resp_chan,
             );
             let machines = &self.wfm.machines;
-            if !machines.has_stream_work() || !machines.query_applied_open_task() {
+            // `has_stream_work` misses the commands that a replay holds, and a subscription that
+            // Workflow code cancelled.
+            if !machines.streams().has_commands() || !machines.query_applied_open_task() {
                 return Ok(None);
             }
             // The run leaves the cache after Core sent the answer.
             let evicted = self.request_eviction(RequestEvictMsg {
                 run_id: self.run_id().to_string(),
-                message: "A query applied a Workflow Task that is still open, and the run has \
-                          Stream work in flight"
+                message: "A query applied a Workflow Task that is still open, and Workflow code \
+                          of the run used a Stream"
                     .to_string(),
                 reason: EvictionReason::Unspecified,
                 auto_reply_fail: None,
