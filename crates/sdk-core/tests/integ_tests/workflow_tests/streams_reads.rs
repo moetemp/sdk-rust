@@ -1827,7 +1827,7 @@ async fn both_stores_of_a_worker_wake_a_run() {
 }
 
 // Two Task Queues can share a Store. Each one has a separate notifier, which receives only the
-// watches of its runs. So the runs of one Task Queue still wake if the other one has no Worker.
+// watches of its runs.
 //
 // One run on each Task Queue parks on the same Stream. One append then wakes both.
 #[tokio::test]

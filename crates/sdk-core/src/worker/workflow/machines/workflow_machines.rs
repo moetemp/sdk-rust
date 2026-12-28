@@ -1274,7 +1274,9 @@ impl WorkflowMachines {
                     self.streams.peeked(event_id, data);
                 }
                 DelayedAction::StreamReadMarker(event_id, data) => {
-                    let timeout = self.workflow_task_timeout();
+                    // A replay Worker has as much time as it needs, also if it shares its turns.
+                    let is_live = !self.worker_config.replay_only;
+                    let timeout = self.workflow_task_timeout().filter(|_| is_live);
                     self.streams.peeked_reads(event_id, data, timeout)?;
                 }
             }

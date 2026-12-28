@@ -24,9 +24,9 @@ const MAX_RETRY_PAUSE: Duration = Duration::from_secs(1);
 const MAX_REPLAY_PAGE_RECORDS: i32 = 1000;
 /// Maximum size of the Records that a replay asks for in one call.
 const MAX_REPLAY_PAGE_BYTES: i64 = 4 * 1024 * 1024;
-/// Maximum number of runs of a Worker that replay from a Store at the same time. After a deploy,
-/// every run replays. If they all did it together, each one would get a small share of the Store,
-/// and none would finish before its Workflow Task times out.
+/// Maximum number of runs that replay from a Store at the same time, for all Workers that share a
+/// `StreamRuntimes`. After a deploy, every run replays. If they all did it together, each one would
+/// get a small share of the Store, and none would finish before its Workflow Task times out.
 pub(super) const MAX_REPLAYS: usize = 4;
 
 /// The last page of a Stream that the replay of a run read.

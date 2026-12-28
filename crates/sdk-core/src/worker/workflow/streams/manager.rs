@@ -484,7 +484,7 @@ impl Task {
     ) -> impl Future<Output = (StreamKey, Outcome)> + use<> {
         let runtime = self.runtimes.get(&entry.store).cloned();
         let runtime = runtime.expect("The run hands over no read from a Store with no runtime");
-        let turns = self.runtimes.replays(&entry.store).cloned();
+        let turns = self.runtimes.replay_turns(&entry.store).cloned();
         let turns = turns.expect("Each Store with a runtime has turns");
         let turn = self.replay_turn.clone();
         let stream = (entry.store.clone(), entry.stream_id.clone());
@@ -682,8 +682,8 @@ impl Task {
     }
 }
 
-/// Waits for one of the `turns` to replay from `store`, until `turn_by`. After that, the server has
-/// started another attempt of the Workflow Task and drops the result of this one.
+/// Waits for one of the `turns` to replay from `store`, until `turn_by`. The Workflow Task is over
+/// its timeout then, so the server drops its result.
 async fn replay_turn(
     turns: Arc<Semaphore>,
     store: &str,

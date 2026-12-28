@@ -362,7 +362,8 @@ impl Reads {
 
 impl WorkflowStreamState {
     /// Keeps the read marker that lookahead found in the completion of the replayed Workflow Task,
-    /// and asks the Store for its Records. `timeout` is the Workflow Task timeout of the run.
+    /// and asks the Store for its Records. `timeout` is the time that the Workflow Task has, if it
+    /// has a limit.
     pub(in crate::worker::workflow) fn peeked_reads(
         &mut self,
         event_id: i64,

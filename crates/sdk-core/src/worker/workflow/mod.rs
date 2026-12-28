@@ -488,8 +488,8 @@ impl Workflows {
                             .complete_workflow_task(completion, self.shutdown_token.clone())
                     };
                     let mut completed = complete(completion).await;
-                    // The server schedules a Workflow Task at the unpause, so the run needs no
-                    // other one. Without the second call, the work of this Workflow Task is lost.
+                    // The server schedules a Workflow Task at the unpause, so Core doesn't have to
+                    // ask for one. Without the second call, the work of this one is lost.
                     if let Some(completion) = without_new_task
                         && completed.as_ref().is_err_and(is_paused)
                     {
