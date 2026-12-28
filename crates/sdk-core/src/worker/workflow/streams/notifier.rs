@@ -112,6 +112,10 @@ const WAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How many times the notifier sends a wake if no Worker handles it. Without this limit, a run
 /// whose Workers are gone would keep one of the [`MAX_WAKES`] places.
 const MAX_WAKE_CALLS: usize = 2;
+/// When this many watches wait for their removal, the notifier takes no new one, and the runs of
+/// the other due watches wait for their wake. Otherwise the number would grow in the Worker and in
+/// each `remove_watches` request while the Store is slow or fails.
+const MAX_HANDLED: usize = 1000;
 
 /// Wakes the parked runs of one Task Queue that wait on one Store.
 pub(crate) trait Notifier: Send + Sync {
@@ -447,15 +451,22 @@ impl ActivityNotifier {
         // The watches that the notifier has to remove, and the call that removes some of them.
         let mut handled = vec![];
         let mut removal = pin!(Fuse::terminated());
+        // The number of watches in that call.
+        let mut removing = 0;
         // When the first `remove_watches` call failed after the last one that succeeded.
         let mut failing_since = None;
         loop {
-            if removal.is_terminated() && !handled.is_empty() {
+            if removal.is_terminated() {
                 let watches = mem::take(&mut handled);
-                removal.set(self.remove_handled(notifier.clone(), watches).fuse());
+                removing = watches.len();
+                if removing > 0 {
+                    removal.set(self.remove_handled(notifier.clone(), watches).fuse());
+                }
             }
+            let takes_watches =
+                wakes.calls.len() < MAX_WAKES && handled.len() + removing < MAX_HANDLED;
             tokio::select! {
-                watch = due.next(), if wakes.calls.len() < MAX_WAKES => match watch {
+                watch = due.next(), if takes_watches => match watch {
                     Ok(watch) => wakes.add(self, watch),
                     Err(error) => return error,
                 },
@@ -902,6 +913,42 @@ mod tests {
             ran >= MINUTE && ran <= MINUTE + 2 * REMOVE_TIMEOUT,
             "{ran:?}"
         );
+    }
+
+    // While the Store removes no watch, the notifier takes a limited number of new ones. Once the
+    // Store removes them, the notifier goes on with the rest.
+    //
+    // An integration test would need a run for each of these watches.
+    #[tokio::test(start_paused = true)]
+    async fn the_notifier_takes_no_watch_while_too_many_wait_for_their_removal() {
+        let store = MemoryStore::with_streams(&["s"]).await;
+        let notifier = notifier_with(&store, mock_manual_worker_client());
+        for number in 0..3 * MAX_HANDLED {
+            let read = ReadRecordsRequest {
+                stream_id: "s".to_string(),
+                watch: Some(StreamWatch {
+                    // This id has no run, so the notifier needs no call to the server.
+                    id: format!("none {number}"),
+                    notifier: notifier.id().await.unwrap().to_string(),
+                }),
+                ..Default::default()
+            };
+            notifier.runtime.read_records(&read).await.unwrap();
+        }
+        store.append_from_client("s", [1]);
+        store.hold_removals();
+        let removals = async {
+            // Until then, each call fails after `REMOVE_TIMEOUT`, and the notifier makes it again.
+            tokio::time::sleep(MAX_STORE_OUTAGE - REMOVE_TIMEOUT).await;
+            let sent = store.sent_watches().len();
+            assert!(sent <= MAX_HANDLED + MAX_WAKES, "{sent} watches");
+            store.release_removals();
+            store.wait_until(|store| store.watches().is_empty()).await;
+        };
+        tokio::select! {
+            error = notifier.wake_runs() => panic!("The notifier ended: {error}"),
+            () = removals => {}
+        }
     }
 
     // A Worker can shut down after the server refused the polls of its notifier. Until then, the
