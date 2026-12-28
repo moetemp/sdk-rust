@@ -253,7 +253,9 @@ pub trait StreamStore: Send + Sync + 'static {
     /// Two Workers can also have the same run for a short time. So if the run leaves a watch after
     /// offset 6 before the notifier removes the one after offset 5, keep both.
     ///
-    /// When a Stream expires, the Store can drop its watches that aren't due.
+    /// When a Stream expires, the Store can drop its watches that aren't due. An expiry makes no
+    /// watch due. So a run that waits for a Record of that Stream gets the refusal of its read only
+    /// in its next Workflow Task.
     ///
     /// # Many watches and failures
     ///

@@ -46,7 +46,8 @@
 //! # Failures
 //!
 //! - If the Store refuses a read, for example because the Stream expired, Workflow code gets the
-//!   error, and the subscription ends.
+//!   error, and the subscription ends. An expiry wakes no run, so a parked run gets the error in
+//!   its next Workflow Task. Workflow code needs a Timer if it must not wait that long.
 //! - If the storage service is down, Workflow code gets a backoff. Lang starts a Timer for it and
 //!   awaits the subscription again after that.
 //! - If the setup is wrong, for example the Store has no watches, Core fails the Workflow Task. The

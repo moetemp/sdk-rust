@@ -146,6 +146,7 @@ impl RecordHash {
     const BYTES: usize = 16;
 
     pub(crate) fn add(&mut self, record: &StreamRecord) {
+        // The Producer stays out of the hash. The proto doc of `StreamReadEntry.hash` says why.
         let empty = Payload::default();
         let body = record.body.as_ref().unwrap_or(&empty);
         // The metadata has no fixed order, so sort it by key. A `str` sorts by its UTF-8 bytes.

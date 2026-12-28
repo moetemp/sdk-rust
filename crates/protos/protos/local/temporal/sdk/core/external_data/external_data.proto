@@ -158,7 +158,7 @@ message StreamReadEntry {
   //
   // Any other number has 4 bytes with the most significant byte first. A byte string has its length
   // before it, as such a number. The Producer isn't a part of the hash, because an SDK upgrade can
-  // add a kind of Producer.
+  // add a kind of Producer or a field to one.
   bytes hash = 6;
 }
 
