@@ -145,8 +145,8 @@ struct State {
     /// The number of reads that haven't returned and that Core didn't drop.
     waiting_reads: usize,
     watches: Vec<Watch>,
-    /// Each watch that the Store sent, in order.
-    sent: Vec<DueWatch>,
+    /// Each watch that the Store sent, with the notifier that received it, in order.
+    sent: Vec<(String, DueWatch)>,
     /// The notifier of each `due_watches` call, in the order of the calls.
     due_calls: Vec<String>,
     /// The number of open streams of due watches.
@@ -479,9 +479,9 @@ impl MemoryStore {
         self.state.lock().open_streams
     }
 
-    /// Returns each watch that the Store sent, oldest first. A watch that it sent again is there
-    /// again.
-    pub fn sent_watches(&self) -> Vec<DueWatch> {
+    /// Returns each watch that the Store sent, with the notifier that received it, oldest first. A
+    /// watch that it sent again is there again.
+    pub fn sent_watches(&self) -> Vec<(String, DueWatch)> {
         self.state.lock().sent.clone()
     }
 
@@ -701,7 +701,7 @@ impl State {
                 Some(at) if at > now => again = Some(again.map_or(at, |again| again.min(at))),
                 _ => {
                     kept.sent_at = Some(now);
-                    self.sent.push(kept.watch.clone());
+                    self.sent.push((kept.notifier.clone(), kept.watch.clone()));
                     return Ok(kept.watch.clone());
                 }
             }

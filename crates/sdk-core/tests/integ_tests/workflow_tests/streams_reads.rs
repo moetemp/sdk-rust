@@ -1694,6 +1694,44 @@ async fn both_stores_of_a_worker_wake_a_run() {
     assert_ne!(stores[0].due_calls(), stores[1].due_calls());
 }
 
+// Two Task Queues can share a Store. Each one has a separate notifier, which receives only the
+// watches of its runs. So the runs of one Task Queue still wake if the other one has no Worker.
+//
+// One run on each Task Queue parks on the same Stream. One append then wakes both.
+#[tokio::test]
+async fn an_append_wakes_the_runs_of_two_task_queues() {
+    let store = MemoryStore::with_streams(&["s"]).await;
+    let settings = StreamSettings::builder().read_window(SHORT_WINDOW).build();
+    let start = async |name| {
+        let runtimes = runtimes([(STORE, store.clone())]).with_settings(settings);
+        ReadRun::new(TestRun::start(starter(name, runtimes)).await)
+    };
+    let runs = [start("read_queue_1").await, start("read_queue_2").await];
+    for run in &runs {
+        steps_until_parked(run, 1, 1, reads_until("s", 1)).await;
+    }
+    let left = store.reads().into_iter().filter_map(|read| {
+        let watch = read.watch?;
+        let due = DueWatch {
+            id: watch.id,
+            stream_id: read.stream_id,
+            after_offset: read.after_offset,
+        };
+        Some((watch.notifier, due))
+    });
+    let left: HashMap<_, _> = left.collect();
+    assert_eq!(left.len(), 2, "{left:?}");
+
+    store.append_from_client("s", [1]);
+    for run in &runs {
+        let woken = step(&run.lang, reads_until("s", 1)).await;
+        assert_eq!(records([&woken]), [1]);
+    }
+    let sent = store.sent_watches();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(HashMap::from_iter(sent), left);
+}
+
 // One append can wake more runs than the notifier wakes at the same time.
 #[tokio::test]
 async fn an_append_wakes_all_runs_that_wait_for_it() {
