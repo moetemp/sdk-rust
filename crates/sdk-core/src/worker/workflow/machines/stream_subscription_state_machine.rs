@@ -566,6 +566,12 @@ impl Replaying {
 
     // Workflow code awaited the subscription again, and History has no delivery after that. Most
     // likely the read found no Record, so the next backoff is a first one.
+    //
+    // History has nothing for such a read, so this is a guess. It's wrong if that Workflow Task
+    // ended before a read returned, for example for a command during an outage. The next backoff
+    // is then shorter than in a run that stayed in the cache, which costs one more Workflow Task.
+    // Without the reset, one failed read after a long quiet time would delay a Record by the
+    // backoff of the last outage.
     fn on_new_task(self, shared: &mut SharedState) -> StreamSubscriptionMachineTransition<Idle> {
         if shared.waited {
             shared.backoffs = 0;
