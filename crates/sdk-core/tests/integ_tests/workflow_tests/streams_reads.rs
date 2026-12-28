@@ -4,11 +4,12 @@
 //! its Workflow code and the subscriptions that the code awaits.
 
 use super::streams::{
-    STORE, TASK_TIMEOUT, TestRun, accept, append, bounded, complete, complete_update, count_of,
-    eviction_reason, flush, flush_results, is_eviction, local_activity, reject, replay_worker,
-    runtimes, start_with, start_with_two_workers, starter, summaries, summary, task_failure,
+    HEARTBEAT_TASK_TIMEOUT, STORE, TASK_TIMEOUT, TestRun, accept, append, bounded, complete,
+    complete_update, count_of, eviction_reason, flush, flush_results, is_eviction, local_activity,
+    reject, replay_worker, runtimes, start_with, start_with_two_workers, starter, summaries,
+    summary, task_failure,
 };
-use crate::common::CoreWfStarter;
+use crate::common::{CoreWfStarter, eventually};
 use assert_matches::assert_matches;
 use futures_util::future;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -55,7 +56,10 @@ use temporalio_common::{
             history::v1::{History, history_event::Attributes},
             sdk::v1::StreamRef,
             update::v1::UpdateRef,
-            workflowservice::v1::PollWorkflowExecutionUpdateRequest,
+            workflowservice::v1::{
+                PauseWorkflowExecutionRequest, PollWorkflowExecutionUpdateRequest,
+                UnpauseWorkflowExecutionRequest,
+            },
         },
     },
     worker::WorkerTaskTypes,
@@ -2212,6 +2216,72 @@ async fn a_workflow_task_delivers_a_limited_number_of_bytes() {
         entries.map(|entry| entry.deliveries.len()).sum()
     });
     assert_eq!(Vec::<usize>::from_iter(delivered), [5, 2]);
+}
+
+// A pause during a Workflow Task loses nothing, also if Core asks for a new Workflow Task in the
+// completion. The server refuses to create one for a paused Workflow.
+//
+// 1. Workflow code receives Record 1, and the Workflow is paused before lang completes the
+//    activation. Workflow code awaits the next Record.
+// 2. The Workflow Task ends at its limit. History gets the read marker.
+// 3. After the unpause, the cached run gets Record 2.
+#[tokio::test]
+async fn a_pause_during_a_workflow_task_keeps_its_reads() {
+    let (store, run) =
+        start_with_window("read_pause", &["s"], LONG_WINDOW, HEARTBEAT_TASK_TIMEOUT).await;
+    store.append_from_client("s", [1]);
+    let mut code = reads_until("s", 2);
+    step(&run.lang, &mut code).await;
+    let page = run.lang.poll().await.unwrap();
+    assert_eq!(records([&page]), [1]);
+    let mut service = run.client.connection().workflow_service();
+    let pause = PauseWorkflowExecutionRequest {
+        namespace: run.client.namespace(),
+        workflow_id: run.starter.get_wf_id().to_string(),
+        run_id: run.run_id.clone(),
+        request_id: "pause".to_string(),
+        ..Default::default()
+    };
+    let paused = service.pause_workflow_execution(pause.into_request());
+    paused.await.unwrap();
+    respond(&run.core, &run.run_id, code(&page)).await;
+    // The server doesn't long-poll the History of a paused Workflow.
+    let paused = async || {
+        let history = run.history().await;
+        let is_paused = count_of(&history, EventType::WorkflowExecutionPaused) == 1;
+        is_paused
+            .then_some(history)
+            .ok_or("The Workflow Task is open")
+    };
+    let history = tokio::select! {
+        history = eventually(paused, TASK_TIMEOUT) => history.unwrap(),
+        activation = run.lang.poll() => panic!("expected no activation, received {activation:?}"),
+    };
+    let types = history.events.iter().map(|event| event.event_type());
+    let expected = [
+        EventType::WorkflowExecutionStarted,
+        EventType::WorkflowTaskScheduled,
+        EventType::WorkflowTaskStarted,
+        EventType::WorkflowTaskCompleted,
+        EventType::MarkerRecorded,
+        EventType::WorkflowExecutionPaused,
+    ];
+    assert_eq!(Vec::from_iter(types), expected);
+    assert_eq!(read_markers(&history)[0].len(), 1);
+
+    store.append_from_client("s", [2]);
+    let unpause = UnpauseWorkflowExecutionRequest {
+        namespace: run.client.namespace(),
+        workflow_id: run.starter.get_wf_id().to_string(),
+        run_id: run.run_id.clone(),
+        request_id: "unpause".to_string(),
+        ..Default::default()
+    };
+    let unpaused = service.unpause_workflow_execution(unpause.into_request());
+    unpaused.await.unwrap();
+    let resumed = drive(&run.lang, code).await;
+    assert_eq!(summaries(&resumed), [["read 1"]]);
+    assert_eq!(records(&resumed), [2]);
 }
 
 // If a Workflow Task failed, its retry gets smaller pages. Workflow code can fail because it takes

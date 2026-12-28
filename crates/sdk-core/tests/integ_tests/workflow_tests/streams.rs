@@ -93,7 +93,7 @@ pub(super) const TASK_TIMEOUT: Duration = Duration::from_secs(30);
 /// Core completes or fails the Workflow Task at 80% of the timeout, and the server times it out at
 /// 100%. The second between the two keeps a slow runner from a timeout, which would give the append
 /// another attempt.
-const HEARTBEAT_TASK_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const HEARTBEAT_TASK_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(super) fn append(seq: u32, id: &str) -> Command {
     append_cmd(STORE, seq, id)
