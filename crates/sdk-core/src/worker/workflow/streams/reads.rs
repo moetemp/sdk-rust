@@ -65,7 +65,7 @@
 use super::{PeekedMarker, Work, WorkflowStreamState, checked, manager::StreamCall};
 use crate::worker::workflow::{WFMachinesError, WFT_HEARTBEAT_TIMEOUT_FRACTION, nondeterminism};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     mem,
     time::{Duration, Instant, SystemTime},
 };
@@ -217,8 +217,9 @@ pub(in crate::worker::workflow) struct PageSize {
 /// What a read marker says about one subscription, without the deliveries that the replay made.
 struct RecordedReads {
     entry: StreamReadEntry,
-    /// The Records of the deliveries, or `None` until the Store returned them.
-    records: Option<Vec<StreamRecord>>,
+    /// The Records of the deliveries, or `None` until the Store returned them. They're in a queue,
+    /// because each delivery takes its Records from the front.
+    records: Option<VecDeque<StreamRecord>>,
 }
 
 /// A delivery that a replay repeats.
@@ -379,7 +380,7 @@ impl WorkflowStreamState {
                 }
                 let recorded = RecordedReads {
                     entry: entry.clone(),
-                    records: (!has_records).then(Vec::new),
+                    records: (!has_records).then(VecDeque::new),
                 };
                 self.reads.recorded.insert(entry.seq, recorded);
             }
@@ -404,7 +405,7 @@ impl WorkflowStreamState {
     ) -> Result<(), WFMachinesError> {
         let records = records.map_err(WFMachinesError::Stream)?;
         if let Some(recorded) = self.reads.recorded.get_mut(&seq) {
-            recorded.records = Some(records);
+            recorded.records = Some(records.into());
         }
         Ok(())
     }
