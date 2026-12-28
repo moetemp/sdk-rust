@@ -1,52 +1,66 @@
-//! A test for Workflow Stream appends and flushes with many generated runs, which would take too
-//! long on a dev server.
+//! Tests of Workflow Streams that need a mock server.
 //!
-//! The mock server writes each completion into History, so a replay Worker can replay the same run.
+//! One test has appends and flushes with many generated runs, which would take too long on a dev
+//! server. Its mock server writes each completion into History, so a replay Worker can replay the
+//! same run.
 
 use crate::{
     StreamRuntimes, Worker, init_replay_worker,
+    internal_flags::CoreInternalFlags,
     replay::{HistoryForReplay, ReplayWorkerInput, TestHistoryBuilder, default_act_sched},
     test_help::{
         MockPollCfg, PollWFTRespExt, ResponseType, WorkerExt, build_mock_pollers,
-        hist_to_poll_resp, mock_worker, schedule_local_activity_cmd, start_timer_cmd,
+        hist_to_poll_resp, mock_worker, query_ok, schedule_local_activity_cmd, start_timer_cmd,
         stream_store::{MemoryStore, append_cmd, flush_cmd},
         test_worker_cfg,
     },
-    worker::client::WorkflowTaskCompletion,
+    worker::client::{WorkflowTaskCompletion, mocks::mock_worker_client},
 };
 use futures_util::stream;
 use parking_lot::Mutex;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 use temporalio_common::protos::{
+    constants::STREAM_READ_MARKER_NAME,
     coresdk::{
-        ActivityTaskCompletion,
+        ActivityTaskCompletion, AsJsonPayloadExt,
         activity_result::ActivityExecutionResult,
         activity_task::activity_task,
+        external_data::{
+            StreamFailure, StreamReadDelivery, StreamReadEntry, StreamReadMarkerData,
+            stream_read_delivery,
+        },
         workflow_activation::{
             WorkflowActivation, remove_from_cache::EvictionReason, resolve_stream_flush,
             workflow_activation_job::Variant as Job,
         },
         workflow_commands::{
             ActivityCancellationType, CompleteWorkflowExecution, QueryResult, QuerySuccess,
-            RequestCancelActivity, ScheduleActivity, UpdateResponse, query_result, update_response,
-            workflow_command::Variant as Command,
+            RequestCancelActivity, ScheduleActivity, SubscribeStream, UpdateResponse, query_result,
+            update_response, workflow_command::Variant as Command,
         },
-        workflow_completion::WorkflowActivationCompletion,
+        workflow_completion::{AwaitedSubscriptions, Success, WorkflowActivationCompletion},
     },
     temporal::api::{
         command::v1::command::Attributes,
+        common::v1::Payload,
         enums::v1::CommandType,
         failure::v1::Failure,
         history::v1::{MarkerRecordedEventAttributes, history_event},
         query::v1::WorkflowQuery,
+        sdk::v1::StreamRef,
         workflowservice::v1::{
             PollWorkflowTaskQueueResponse, RespondWorkflowTaskCompletedResponse,
         },
     },
 };
 use temporalio_streams::{
-    AnyReason, StreamError, StreamRuntime, StreamStore, attempt::attempt_key, record::StoreLimits,
+    AnyReason, StreamError, StreamRuntime, StreamStore, attempt::attempt_key,
+    proto::StreamErrorReason, record::StoreLimits,
 };
 use tokio::sync::Notify;
 
@@ -701,4 +715,106 @@ async fn a_replay_gives_the_activations_of_the_first_run() {
         taken_over,
     ];
     assert!(counts.iter().all(|count| *count > 0), "{counts:?}");
+}
+
+// Core evicts a run with a subscription after a legacy query whose History ends in an open Workflow
+// Task. If the run stayed, it couldn't go on with the next task, because it already handled the
+// activations of that Workflow Task, without the results that another Worker received in them.
+//
+// 1. Workflow Task 2 is open. For the query, Workflow code handles its Signal and awaits the
+//    subscription.
+// 2. Another Worker completes Workflow Task 2, in which the subscription got a refusal.
+// 3. Workflow Task 3 comes to the first Worker, which has to replay the refusal.
+//
+// The server sends such a History if the Workflow Task starts after the dispatch of the query and
+// before the poll that takes it. A dev server test can't see when a query is between the two.
+#[tokio::test]
+async fn a_run_replays_after_a_query_during_a_workflow_task() {
+    let mut t = history();
+    t.add_workflow_task_completed();
+    t.set_flags_first_wft(&[CoreInternalFlags::DisableWorkflowTaskChunking], &[]);
+    t.add_we_signaled("go", vec![]);
+    t.add_workflow_task_scheduled_and_started();
+    let mut query = hist_to_poll_resp(&t, "fake_wf_id", ResponseType::AllHistory).resp;
+    query.previous_started_event_id = 3;
+    query.started_event_id = 0;
+    query.query = Some(WorkflowQuery::default());
+    let refusal = StreamReadDelivery {
+        activation_index: 1,
+        time: Some(SystemTime::UNIX_EPOCH.into()),
+        result: Some(stream_read_delivery::Result::Failure(StreamFailure {
+            reason: StreamErrorReason::NotFound.as_str_name().to_string(),
+            message: "refused".to_string(),
+        })),
+    };
+    let data = StreamReadMarkerData {
+        subscriptions: vec![StreamReadEntry {
+            seq: 1,
+            stream_id: "s".to_string(),
+            store: STORE.to_string(),
+            deliveries: vec![refusal],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    t.add_workflow_task_completed();
+    let completed = t.current_event_id();
+    let data = data.as_json_payload().unwrap().into();
+    t.add(MarkerRecordedEventAttributes {
+        marker_name: STREAM_READ_MARKER_NAME.to_string(),
+        details: HashMap::from([("data".to_string(), data)]),
+        workflow_task_completed_event_id: completed,
+        ..Default::default()
+    });
+    t.add_we_signaled("end", vec![]);
+    t.add_workflow_task_scheduled_and_started();
+    let next = hist_to_poll_resp(&t, "fake_wf_id", ResponseType::AllHistory).resp;
+
+    let tasks = [query, next];
+    let mut cfg = MockPollCfg::from_resp_batches("fake_wf_id", t, tasks, mock_worker_client());
+    cfg.num_expected_legacy_query_resps = 1;
+    let mut mock = build_mock_pollers(cfg);
+    let runtimes = runtimes(MemoryStore::with_streams(&["s"]).await);
+    mock.worker_cfg(|wc| {
+        wc.max_cached_workflows = 1;
+        wc.stream_runtimes = runtimes;
+    });
+    let worker = mock_worker(mock);
+    let subscribe = SubscribeStream {
+        seq: 1,
+        stream: Some(StreamRef {
+            id: "s".to_string(),
+            store: STORE.to_string(),
+        }),
+        ..Default::default()
+    };
+    let mut seen = vec![];
+    while seen.last() != Some(&"end") {
+        let activation = worker.poll_workflow_activation().await.unwrap();
+        let (job, commands, awaited) = match &variants(&activation)[..] {
+            [Job::InitializeWorkflow(_)] => ("init", vec![subscribe.clone().into()], vec![]),
+            [Job::SignalWorkflow(signal)] if signal.signal_name == "go" => ("go", vec![], vec![1]),
+            [Job::SignalWorkflow(_)] => ("end", vec![complete()], vec![]),
+            [Job::QueryWorkflow(query)] => {
+                let answer = query_ok(&query.query_id, Payload::default());
+                ("query", vec![answer], vec![])
+            }
+            [Job::ResolveStreamRead(_)] => ("read", vec![], vec![]),
+            [Job::RemoveFromCache(_)] => ("evict", vec![], vec![]),
+            jobs => panic!("expected one job, received {jobs:?} after {seen:?}"),
+        };
+        let mut success = Success::from_variants(commands);
+        success.awaited_subscriptions = Some(AwaitedSubscriptions { seqs: awaited });
+        let completion = WorkflowActivationCompletion {
+            run_id: activation.run_id,
+            status: Some(success.into()),
+            ..Default::default()
+        };
+        let completed = worker.complete_workflow_activation(completion);
+        completed.await.unwrap();
+        seen.push(job);
+    }
+    let expected = ["init", "go", "query", "evict", "init", "go", "read", "end"];
+    assert_eq!(seen, expected);
+    worker.drain_pollers_and_shutdown().await;
 }

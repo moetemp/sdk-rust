@@ -630,7 +630,20 @@ impl ManagedRun {
                 }),
                 resp_chan,
             );
-            Ok(None)
+            let machines = &self.wfm.machines;
+            if !machines.has_stream_work() || !machines.query_applied_open_task() {
+                return Ok(None);
+            }
+            // The run leaves the cache after Core sent the answer.
+            let evicted = self.request_eviction(RequestEvictMsg {
+                run_id: self.run_id().to_string(),
+                message: "A query applied a Workflow Task that is still open, and the run has \
+                          Stream work in flight"
+                    .to_string(),
+                reason: EvictionReason::Unspecified,
+                auto_reply_fail: None,
+            });
+            Ok(evicted.into_run_update_resp())
         } else {
             let (commands, query_responses) = self.preprocess_command_sequence(commands);
 
