@@ -134,7 +134,15 @@ impl WorkflowMachines {
             return Ok(());
         }
         let activation = self.activation_order.current_index();
+        let mut last_seq = None;
         for (seq, delivery) in self.streams.take_due_reads(activation) {
+            // Lang gets at most one page of a subscription in an activation.
+            if last_seq.replace(seq) == Some(seq) {
+                return Err(nondeterminism!(
+                    "History has two deliveries to Stream subscription {seq} that are due in one \
+                     activation, so Workflow code opened it later than in History"
+                ));
+            }
             let open = self.stream_subscriptions.get(&seq).copied();
             let open = open.filter(|mkey| !self.subscription(*mkey).has_ended());
             let Some(mkey) = open else {

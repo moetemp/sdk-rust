@@ -1317,6 +1317,45 @@ async fn a_replay_with_other_reads_is_nondeterministic() {
     }
 }
 
+// A replay fails as nondeterministic if two deliveries to one subscription are due in the same
+// activation. Lang gets at most one page of a subscription in an activation.
+//
+// 1. In the first run, Workflow code reads Records 1 and 2 of Stream `s`, one at a time. In the
+//    same Workflow Task, it then gets the result of a flush and completes.
+// 2. The changed code opens the subscription only after the flush, when both Records are due.
+#[tokio::test]
+async fn a_replay_that_opens_a_subscription_too_late_is_nondeterministic() {
+    let (store, run) = start("read_opened_late", &["s", "out"]).await;
+    store.append_from_client("s", [1, 2]);
+    store.hold_stream("out");
+    let open = Command::from(SubscribeStream {
+        max_records: 1,
+        ..subscribe_to(STORE, 1, "s")
+    });
+    let first = drive(&run.lang, |activation| match &summary(activation)[0][..] {
+        "init" => turn([append(1, "out"), flush(1, "out"), open.clone()], [1]),
+        "read 1" => {
+            if records([activation]) == [2] {
+                store.release_stream("out");
+            }
+            turn([], [1])
+        }
+        _ => turn([complete()], []),
+    })
+    .await;
+    let expected = [["init"], ["read 1"], ["read 1"], ["flush 1"]];
+    assert_eq!(summaries(&first), expected);
+
+    let history = run.history().await;
+    let changed = |activation: &WorkflowActivation| match &summary(activation)[0][..] {
+        "init" => turn([append(1, "out"), flush(1, "out")], []),
+        "flush 1" => turn([open.clone()], [1]),
+        _ => turn([complete()], []),
+    };
+    let (_, reason) = replay(&history, &store, changed).await;
+    assert_eq!(reason, EvictionReason::Nondeterminism);
+}
+
 // A replay also fails if a Workflow Task has only a delivery, as after a wake, and Workflow code
 // didn't open the subscription. Workflow code gets no activation then, so no completion can find
 // the change.
