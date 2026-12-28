@@ -17,6 +17,7 @@ use crate::{
     worker::{
         LEGACY_QUERY_ID,
         client::{WorkflowTaskCompletion, mocks::mock_worker_client},
+        streams::{append_hash, record_marker, record_read_marker},
     },
 };
 use futures_util::stream;
@@ -28,9 +29,8 @@ use std::{
     time::{Duration, SystemTime},
 };
 use temporalio_common::protos::{
-    constants::{STREAM_FLUSH_MARKER_NAME, STREAM_READ_MARKER_NAME},
     coresdk::{
-        ActivityTaskCompletion, AsJsonPayloadExt,
+        ActivityTaskCompletion,
         activity_result::ActivityExecutionResult,
         activity_task::activity_task,
         external_data::{
@@ -49,7 +49,7 @@ use temporalio_common::protos::{
         workflow_completion::{AwaitedSubscriptions, Success, WorkflowActivationCompletion},
     },
     temporal::api::{
-        command::v1::command::Attributes,
+        command::v1::{RecordMarkerCommandAttributes, command::Attributes},
         common::v1::Payload,
         enums::v1::CommandType,
         failure::v1::Failure,
@@ -734,9 +734,9 @@ fn subscribe() -> Command {
     .into()
 }
 
-/// Returns the name and the data of the marker of a Workflow Task in which the activation with this
-/// index gave a refusal to subscription 1.
-fn refusal_marker(activation_index: u64) -> (&'static str, Payload) {
+/// Returns the marker of a Workflow Task in which the activation with this index gave a refusal to
+/// subscription 1.
+fn refusal_marker(activation_index: u64) -> RecordMarkerCommandAttributes {
     let refusal = StreamReadDelivery {
         activation_index,
         time: Some(SystemTime::UNIX_EPOCH.into()),
@@ -745,7 +745,7 @@ fn refusal_marker(activation_index: u64) -> (&'static str, Payload) {
             message: "refused".to_string(),
         })),
     };
-    let data = StreamReadMarkerData {
+    record_read_marker(&StreamReadMarkerData {
         subscriptions: vec![StreamReadEntry {
             seq: 1,
             stream_id: "s".to_string(),
@@ -754,18 +754,12 @@ fn refusal_marker(activation_index: u64) -> (&'static str, Payload) {
             ..Default::default()
         }],
         ..Default::default()
-    };
-    (STREAM_READ_MARKER_NAME, data.as_json_payload().unwrap())
+    })
 }
 
-/// Returns the name and the data of the marker of a Workflow Task that had append 1 to Stream `s`.
-fn append_marker() -> (&'static str, Payload) {
-    // The 64-bit FNV-1a hash of the `seq` 1 and its number of Records, 1.
-    let bytes = [1u32, 1].into_iter().flat_map(u32::to_le_bytes);
-    let hash = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
-        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
-    });
-    let data = StreamFlushMarkerData {
+/// Returns the marker of a Workflow Task that had append 1 to Stream `s`, with one Record.
+fn append_marker() -> RecordMarkerCommandAttributes {
+    record_marker(&StreamFlushMarkerData {
         stream_id: "s".to_string(),
         store: STORE.to_string(),
         result: Some(stream_flush_marker_data::Result::Flushed(
@@ -773,10 +767,9 @@ fn append_marker() -> (&'static str, Payload) {
         )),
         appended_through: 1,
         count: 1,
-        append_hash: hash.to_be_bytes().to_vec(),
+        append_hash: append_hash([(1, 1)]).to_vec(),
         ..Default::default()
-    };
-    (STREAM_FLUSH_MARKER_NAME, data.as_json_payload().unwrap())
+    })
 }
 
 // Core evicts a run that used a Stream after a legacy query whose History ends in an open Workflow
@@ -810,7 +803,7 @@ async fn a_run_replays_after_a_query_during_a_workflow_task(
     #[case] init: Vec<Command>,
     #[case] go: Vec<Command>,
     #[case] awaited: &[u32],
-    #[case] (marker_name, data): (&str, Payload),
+    #[case] marker: RecordMarkerCommandAttributes,
     #[case] replayed: &[&str],
 ) {
     let mut t = history();
@@ -825,8 +818,8 @@ async fn a_run_replays_after_a_query_during_a_workflow_task(
     t.add_workflow_task_completed();
     let completed = t.current_event_id();
     t.add(MarkerRecordedEventAttributes {
-        marker_name: marker_name.to_string(),
-        details: HashMap::from([("data".to_string(), data.into())]),
+        marker_name: marker.marker_name,
+        details: marker.details,
         workflow_task_completed_event_id: completed,
         ..Default::default()
     });

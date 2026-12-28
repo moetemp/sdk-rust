@@ -682,8 +682,7 @@ impl Task {
     }
 }
 
-/// Waits for one of the `turns` to replay from `store`, until `turn_by`. The Workflow Task is over
-/// its timeout then, so the server drops its result.
+/// Waits for one of the `turns` to replay from `store`, until `turn_by`.
 async fn replay_turn(
     turns: Arc<Semaphore>,
     store: &str,

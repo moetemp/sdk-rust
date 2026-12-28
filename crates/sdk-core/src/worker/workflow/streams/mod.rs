@@ -835,8 +835,8 @@ impl WorkflowStreamState {
         self.work == Work::Running && !self.waiting.is_empty()
     }
 
-    /// Returns true if Workflow code sent a Stream command in the run. Only such a run can have a
-    /// Stream marker in the completion of a Workflow Task.
+    /// Returns true if Workflow code sent a Stream command in the run. The completion of an open
+    /// Workflow Task can have a Stream marker for such a run.
     pub(crate) fn has_commands(&self) -> bool {
         self.last_append > 0 || self.last_flush > 0 || self.reads.last_seq() > 0
     }
