@@ -1900,6 +1900,84 @@ async fn an_outage_gives_a_backoff_and_no_error() {
     assert_eq!(repeated(&replayed), repeated(&live));
 }
 
+/// When a run leaves the cache in the test of its backoffs.
+#[derive(Debug, PartialEq)]
+enum Replays {
+    Never,
+    AfterThePark,
+    InTheOutage,
+}
+
+// A run gets the same backoffs whether it stays in the cache or replays. A read that finds no
+// Record resets the backoff, and it leaves nothing in History.
+//
+// 1. The storage service is down from the start. Workflow code gets a backoff of 10 seconds.
+// 2. The storage service is back, and the Stream has no Record. The run parks.
+// 3. In the `replayed_after_the_park` case, the run leaves the cache here.
+// 4. The storage service is down again, and a Signal starts a Workflow Task. Workflow code gets a
+//    backoff of 10 seconds.
+// 5. In the `replayed_in_the_outage` case, the run leaves the cache here, while its Timer runs.
+// 6. The storage service is still down when the Timer fires. Workflow code gets a backoff of 20
+//    seconds.
+#[rstest::rstest]
+#[case::cached(Replays::Never)]
+#[case::replayed_after_the_park(Replays::AfterThePark)]
+#[case::replayed_in_the_outage(Replays::InTheOutage)]
+#[tokio::test]
+async fn a_replay_does_not_change_the_next_backoff(#[case] replays: Replays) {
+    let (store, run) =
+        start_with_window("read_backoffs", &["s"], SHORT_WINDOW, SHORT_TASK_TIMEOUT).await;
+    let down = || store.fail_reads("s", ReadError::store_unavailable("The storage is down"));
+    down();
+    let mut code = waits_out_backoffs(1);
+    let parked = steps_until_parked(&run, 3, 2, |activation| {
+        if !backoffs([activation]).is_empty() {
+            store.accept_reads("s");
+        }
+        code(activation)
+    })
+    .await;
+    assert_eq!(summaries(&parked), [["init"], ["read 1"], ["timer 1"]]);
+    let mut steps = 2;
+    if replays == Replays::AfterThePark {
+        run.evict().await;
+        code = waits_out_backoffs(1);
+        steps += parked.len();
+    }
+
+    down();
+    run.signal("go").await;
+    let mut last = vec![];
+    for number in 1..=steps {
+        let leaves = replays == Replays::InTheOutage && number == steps;
+        let activation = step(&run.lang, |activation| {
+            if leaves {
+                // The Timer of the backoff must not fire before the run left the cache.
+                run.core.request_workflow_eviction(&run.run_id);
+            }
+            code(activation)
+        });
+        last.push(activation.await);
+    }
+    if replays == Replays::InTheOutage {
+        let evicted = step(&run.lang, |_| Turn::default()).await;
+        assert!(is_eviction(&evicted), "{evicted}");
+        code = waits_out_backoffs(1);
+        last.clear();
+    }
+    let ends = drive(&run.lang, |activation| match backoffs([activation])[..] {
+        [(20..)] => turn([complete()], []),
+        _ => code(activation),
+    });
+    last.extend(ends.await);
+    // A replay repeats the backoffs from the start.
+    let expected: &[i64] = match replays {
+        Replays::Never => &[10, 20],
+        _ => &[10, 10, 20],
+    };
+    assert_eq!(backoffs(&last), expected);
+}
+
 // A Store that doesn't respond counts as an outage too.
 //
 // - In the `read` case, the Store doesn't answer the read.

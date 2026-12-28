@@ -62,7 +62,7 @@ fsm! {
     // In a replay, each delivery comes from History. The first live Workflow Task ends this state.
     Replaying --(Replay(RecordedDelivery), shared on_replay) --> Replaying;
     Replaying --(Replay(RecordedDelivery), shared on_replay) --> Ended;
-    Replaying --(NewTask) --> Idle;
+    Replaying --(NewTask, shared on_new_task) --> Idle;
 
     // Core hasn't read after the cursor in this Workflow Task.
     Idle --(Read(ReadLimits), shared on_read) --> Reading;
@@ -372,6 +372,10 @@ pub(super) struct SharedState {
     outage: Option<StreamFailure>,
     /// The number of backoffs in a row. A delivery of Records or a read that finds no Record resets
     /// it.
+    ///
+    /// History doesn't have such a read. So a replay counts from 0 again at a recorded backoff with
+    /// the first duration. It does the same when it ends, if Workflow code awaited the subscription
+    /// again and got no delivery.
     backoffs: u32,
     /// The entry of the subscription in the next read marker, with the hash of its Records so far.
     delivered: Option<(StreamReadEntry, RecordHash)>,
@@ -441,10 +445,10 @@ impl SharedState {
         self.not_before = Some(*now + pause.min(MAX_RETRY_PAUSE));
     }
 
-    /// Returns the next backoff.
+    /// Returns the next backoff. Its delivery counts it, because Core can drop the page before
+    /// that.
     fn back_off(&mut self, cause: StreamFailure) -> Page {
         let duration = FIRST_BACKOFF * (1 << self.backoffs.min(5));
-        self.backoffs += 1;
         self.failures = 0;
         self.outage = None;
         self.not_before = None;
@@ -539,6 +543,12 @@ impl Replaying {
                 (records, Self.into())
             }
             stream_read_delivery::Result::Backoff(backoff) => {
+                // A backoff with the first duration was the first one after a reset in the first
+                // run.
+                let duration = backoff.duration.and_then(|time| time.try_into().ok());
+                if duration <= Some(FIRST_BACKOFF) {
+                    shared.backoffs = 0;
+                }
                 shared.backoffs += 1;
                 (backoff_status(&backoff), Self.into())
             }
@@ -552,6 +562,15 @@ impl Replaying {
             time: delivery.time,
         };
         TransitionResult::ok([deliver], next)
+    }
+
+    // Workflow code awaited the subscription again, and History has no delivery after that. Most
+    // likely the read found no Record, so the next backoff is a first one.
+    fn on_new_task(self, shared: &mut SharedState) -> StreamSubscriptionMachineTransition<Idle> {
+        if shared.waited {
+            shared.backoffs = 0;
+        }
+        TransitionResult::ok([], Idle)
     }
 }
 
@@ -711,6 +730,7 @@ impl PageReady {
                 return TransitionResult::ok([deliver], Ended.into());
             }
             Page::Backoff(backoff) => {
+                shared.backoffs += 1;
                 let status = backoff_status(&backoff);
                 let result = stream_read_delivery::Result::Backoff(backoff);
                 shared.record_delivery(delivery, &[], result);
@@ -737,12 +757,6 @@ impl PageReady {
 
 #[derive(Debug, Default, Clone, derive_more::Display)]
 pub(super) struct Ended;
-
-impl From<Replaying> for Idle {
-    fn from(_: Replaying) -> Self {
-        Self
-    }
-}
 
 impl From<Replaying> for Ended {
     fn from(_: Replaying) -> Self {
