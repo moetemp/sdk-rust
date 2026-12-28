@@ -379,6 +379,9 @@ impl ManagedRun {
     ) -> Option<OutstandingTask> {
         debug!("Marking WFT completed");
         let retme = self.wft.take();
+        // A replay for a legacy query never goes live, so its end is here.
+        self.wfm.machines.streams_mut().end_read_replay();
+        self.dispatch_store_requests();
 
         if let Some(ot) = &retme
             && let Some(ct) = report_status.completion_time()

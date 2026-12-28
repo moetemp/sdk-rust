@@ -601,6 +601,11 @@ impl WorkflowMachines {
         !self.replaying && !self.update_only_task && !self.worker_config.replay_only
     }
 
+    /// Returns the Workflow Task timeout of the run, if its History has one.
+    fn workflow_task_timeout(&self) -> Option<Duration> {
+        self.get_started_info()?.workflow_task_timeout
+    }
+
     /// Returns start info for the workflow if it has started
     pub(crate) fn get_started_info(&self) -> Option<&WorkflowStartedInfo> {
         self.drive_me.get_started_info()
@@ -1259,7 +1264,8 @@ impl WorkflowMachines {
                     self.streams.peeked(event_id, data);
                 }
                 DelayedAction::StreamReadMarker(event_id, data) => {
-                    self.streams.peeked_reads(event_id, data)?;
+                    let timeout = self.workflow_task_timeout();
+                    self.streams.peeked_reads(event_id, data, timeout)?;
                 }
             }
         }

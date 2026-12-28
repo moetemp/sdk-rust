@@ -300,7 +300,7 @@ async fn step(
 pub(super) struct TestRun {
     pub(super) starter: CoreWfStarter,
     pub(super) core: Arc<Worker>,
-    client: Client,
+    pub(super) client: Client,
     handle: UntypedWorkflowHandle<Client>,
     pub(super) run_id: String,
 }

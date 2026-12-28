@@ -165,8 +165,7 @@ impl WorkflowMachines {
             return Ok(());
         }
         self.streams.end_read_replay();
-        let timeout = self.get_started_info();
-        let timeout = timeout.and_then(|info| info.workflow_task_timeout);
+        let timeout = self.workflow_task_timeout();
         if !self.streams.reads.task_went_live(Instant::now(), timeout) {
             return Ok(());
         }

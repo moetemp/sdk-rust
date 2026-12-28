@@ -15,7 +15,8 @@
 //! can't park without it. All runs of the Worker share the result.
 //!
 //! A replay reads the Records of each read marker again. The task keeps the last page of each
-//! Stream, because the Records of the next markers are often in it too.
+//! Stream, because the Records of the next markers are often in it too. Only a few runs replay from
+//! a Store at the same time, so the first read of a replay waits for the turn of the run.
 //!
 //! # Appends
 //!
@@ -100,7 +101,7 @@ use temporalio_streams::{
 use tokio::{
     runtime::Handle,
     sync::{
-        Mutex,
+        Mutex, OnceCell, OwnedSemaphorePermit, Semaphore,
         mpsc::{self, UnboundedReceiver, UnboundedSender},
     },
     task::AbortHandle,
@@ -183,9 +184,13 @@ pub(crate) enum StreamCall {
     Read(ReadCall),
     /// Drops the read call of subscription `seq`.
     StopRead { seq: u32 },
-    /// Reads the Records of this entry of a read marker again, for a replay.
-    ReadAgain(StreamReadEntry),
-    /// Drops the pages that the task kept for a replay.
+    /// Reads the Records of this entry of a read marker again, for a replay. The read fails if the
+    /// run gets no turn to replay by `turn_by`.
+    ReadAgain {
+        entry: StreamReadEntry,
+        turn_by: Option<std::time::Instant>,
+    },
+    /// Drops the pages that the task kept for a replay, and ends the turn of the run.
     EndReplay,
 }
 
@@ -250,6 +255,7 @@ impl StreamManager {
             reads: HashMap::new(),
             read_calls: FuturesUnordered::new(),
             replay_pages: HashMap::new(),
+            replay_turn: Default::default(),
         };
         let task = self.handle.spawn(task.run());
         RunCalls {
@@ -383,6 +389,11 @@ struct Task {
     read_calls: FuturesUnordered<BoxFuture<'static, Option<(StreamKey, Outcome)>>>,
     /// The last page of each Stream that a replay read.
     replay_pages: HashMap<StreamKey, Arc<Mutex<ReplayPage>>>,
+    /// The turn of the run to replay, from its first read of the replay.
+    ///
+    /// A run takes only the turn at the Store of that read, also if it replays from several Stores.
+    /// Two runs that wait for a second turn could wait for each other.
+    replay_turn: Arc<OnceCell<OwnedSemaphorePermit>>,
 }
 
 impl Task {
@@ -452,11 +463,14 @@ impl Task {
                         stopped.abort();
                     }
                 }
-                StreamCall::ReadAgain(entry) => {
-                    let read = self.read_again(entry);
+                StreamCall::ReadAgain { entry, turn_by } => {
+                    let read = self.read_again(entry, turn_by);
                     self.read_calls.push(read.map(Some).boxed());
                 }
-                StreamCall::EndReplay => self.replay_pages.clear(),
+                StreamCall::EndReplay => {
+                    self.replay_pages.clear();
+                    self.replay_turn = Default::default();
+                }
             }
         }
     }
@@ -466,13 +480,21 @@ impl Task {
     fn read_again(
         &mut self,
         entry: StreamReadEntry,
+        turn_by: Option<std::time::Instant>,
     ) -> impl Future<Output = (StreamKey, Outcome)> + use<> {
         let runtime = self.runtimes.get(&entry.store).cloned();
         let runtime = runtime.expect("The run hands over no read from a Store with no runtime");
+        let turns = self.runtimes.replays(&entry.store).cloned();
+        let turns = turns.expect("Each Store with a runtime has turns");
+        let turn = self.replay_turn.clone();
         let stream = (entry.store.clone(), entry.stream_id.clone());
         let page = self.replay_pages.entry(stream.clone()).or_default().clone();
         async move {
-            let records = page.lock().await.read_again(&runtime, &entry).await;
+            let took_turn = turn.get_or_try_init(|| replay_turn(turns, &entry.store, turn_by));
+            let records = match took_turn.await {
+                Ok(_) => page.lock().await.read_again(&runtime, &entry).await,
+                Err(error) => Err(error),
+            };
             let outcome = Outcome::ReadAgain {
                 seq: entry.seq,
                 records,
@@ -660,6 +682,27 @@ impl Task {
     }
 }
 
+/// Waits for one of the `turns` to replay from `store`, until `turn_by`. After that, the server has
+/// started another attempt of the Workflow Task and drops the result of this one.
+async fn replay_turn(
+    turns: Arc<Semaphore>,
+    store: &str,
+    turn_by: Option<std::time::Instant>,
+) -> Result<OwnedSemaphorePermit, String> {
+    let turn = turns.acquire_owned();
+    let turn = match turn_by {
+        Some(at) => tokio::time::timeout_at(at.into(), turn).await,
+        None => Ok(turn.await),
+    };
+    let turn = turn.map_err(|_| {
+        format!(
+            "The replay waited for its turn to read from Store `{store}` until its Workflow Task \
+             timed out"
+        )
+    })?;
+    Ok(turn.expect("Core never closes the semaphore"))
+}
+
 /// Waits until the time in `first`, and returns its Stream. Doesn't return for `None`.
 async fn due(first: Option<(Instant, StreamKey)>) -> StreamKey {
     let Some((at, stream)) = first else {
@@ -809,6 +852,7 @@ mod tests {
                 reads: HashMap::new(),
                 read_calls: FuturesUnordered::new(),
                 replay_pages: HashMap::new(),
+                replay_turn: Default::default(),
             };
             let mut streams = HashMap::from(ids.map(|id| (id, Seen::default())));
             let mut requests = HashMap::new();

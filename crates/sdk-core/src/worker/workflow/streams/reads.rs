@@ -362,11 +362,12 @@ impl Reads {
 
 impl WorkflowStreamState {
     /// Keeps the read marker that lookahead found in the completion of the replayed Workflow Task,
-    /// and asks the Store for its Records.
+    /// and asks the Store for its Records. `timeout` is the Workflow Task timeout of the run.
     pub(in crate::worker::workflow) fn peeked_reads(
         &mut self,
         event_id: i64,
         data: StreamReadMarkerData,
+        timeout: Option<Duration>,
     ) -> Result<(), WFMachinesError> {
         if self.work != Work::Abandoned {
             for entry in &data.subscriptions {
@@ -376,7 +377,11 @@ impl WorkflowStreamState {
                         id: entry.stream_id.clone(),
                         store: entry.store.clone(),
                     })?;
-                    self.read_calls.push(StreamCall::ReadAgain(entry.clone()));
+                    let received_at = self.reads.received_at;
+                    self.read_calls.push(StreamCall::ReadAgain {
+                        entry: entry.clone(),
+                        turn_by: received_at.zip(timeout).map(|(at, timeout)| at + timeout),
+                    });
                     self.reads.has_replay_pages = true;
                 }
                 let recorded = RecordedReads {

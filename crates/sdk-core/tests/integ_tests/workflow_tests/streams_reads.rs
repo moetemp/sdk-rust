@@ -20,8 +20,12 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime},
 };
-use temporalio_client::{NamespacedClient, UntypedWorkflow, grpc::WorkflowService};
+use temporalio_client::{
+    Client, NamespacedClient, UntypedQuery, UntypedSignal, UntypedWorkflow, UntypedWorkflowHandle,
+    grpc::WorkflowService,
+};
 use temporalio_common::{
+    data_converters::RawValue,
     protos::{
         constants::STREAM_READ_MARKER_NAME,
         coresdk::{
@@ -1213,6 +1217,130 @@ async fn a_replay_waits_for_the_end_of_a_short_outage() {
         count_of(&run.history().await, EventType::WorkflowTaskFailed),
         0
     );
+}
+
+/// One more run than Core replays from a Store at the same time.
+const REPLAYS: usize = 5;
+
+/// Starts [`REPLAYS`] Workflows on one Worker, and steps each one with `workflow` until it received
+/// a Record. All runs then leave the cache. Returns the Store, the first run, and a handle for each
+/// Workflow.
+async fn start_for_replays(
+    name: &str,
+    task_timeout: Duration,
+    mut workflow: impl FnMut(&WorkflowActivation) -> Turn,
+) -> (
+    Arc<MemoryStore>,
+    ReadRun,
+    Vec<UntypedWorkflowHandle<Client>>,
+) {
+    let (store, run) = start_with_window(name, &["s"], SHORT_WINDOW, task_timeout).await;
+    store.append_from_client("s", [1]);
+    let first = run.starter.get_wf_id();
+    let mut workflows = vec![(first.to_string(), run.run_id.clone())];
+    for index in 1..REPLAYS {
+        let id = format!("{first}/{index}");
+        let run_id = run.starter.start_wf_with_id(id.clone()).await;
+        workflows.push((id, run_id));
+    }
+    let mut received = 0;
+    while received < REPLAYS {
+        received += records([&step(&run.lang, &mut workflow).await]).len();
+    }
+    let mut handles = vec![];
+    for (id, run_id) in workflows {
+        run.core.request_workflow_eviction(&run_id);
+        let evicted = step(&run.lang, |_| Turn::default()).await;
+        assert!(is_eviction(&evicted), "{evicted}");
+        handles.push(run.client.get_workflow_handle(id));
+    }
+    (store, run, handles)
+}
+
+// Core replays at most 4 runs from a Store at the same time. A run that gets no turn before its
+// Workflow Task times out gives the Workflow Task up, because the server already started another
+// attempt.
+//
+// 1. Each run received Record 1 in its first Workflow Task, and left the cache.
+// 2. The Store holds its reads, and each run gets a Signal. Four replays wait for the Store, and
+//    the fifth run leaves the cache.
+// 3. The Store responds again. Each run gets both Records in order.
+#[tokio::test]
+async fn a_store_gets_the_reads_of_four_replays_at_a_time() {
+    let mut code = |activation: &WorkflowActivation| match &records([activation])[..] {
+        [1] => Turn::default(),
+        [2] => turn([complete()], []),
+        _ if summary(activation) == ["init"] => turn([subscribe(1, "s")], [1]),
+        _ => turn([], [1]),
+    };
+    let timeout = Duration::from_secs(3);
+    let (store, run, workflows) = start_for_replays("read_replays", timeout, &mut code).await;
+    store.hold_reads("s");
+    store.append_from_client("s", [2]);
+    for workflow in &workflows {
+        let signal = UntypedSignal::new("go");
+        let sent = workflow.signal(signal, RawValue::empty(), Default::default());
+        sent.await.unwrap();
+    }
+    let gave_up = tokio::select! {
+        () = store.wait_until(|store| store.waiting_reads() == REPLAYS) => {
+            panic!("Core replays {REPLAYS} runs at the same time")
+        }
+        activation = step(&run.lang, |_| Turn::default()) => activation,
+    };
+    let Some(Job::RemoveFromCache(eviction)) = &gave_up.jobs[0].variant else {
+        panic!("expected an eviction, received {gave_up:?}");
+    };
+    let message = &eviction.message;
+    assert!(message.contains("waited for its turn"), "{message}");
+    assert_eq!(store.waiting_reads(), REPLAYS - 1);
+
+    store.accept_reads("s");
+    let mut received: HashMap<String, Vec<WorkflowActivation>> = HashMap::new();
+    let mut ended = 0;
+    while ended < REPLAYS {
+        let activation = step(&run.lang, |activation| match is_eviction(activation) {
+            true => Turn::default(),
+            false => code(activation),
+        })
+        .await;
+        let run_id = &activation.run_id;
+        match eviction_reason(&activation) {
+            Some(EvictionReason::WorkflowExecutionEnding) => {
+                assert_eq!(records(&received[run_id]), [1, 2]);
+                ended += 1;
+            }
+            // The Workflow Task timed out while the Store held the reads, so the run replays again.
+            Some(_) => drop(received.remove(run_id)),
+            None => received.entry(run_id.clone()).or_default().push(activation),
+        }
+    }
+}
+
+// A run that replayed for a query gives its turn back, also if it stays in the cache. Otherwise a
+// few queries would stop every later replay of the Worker.
+#[tokio::test]
+async fn a_replay_for_a_query_gives_its_turn_back() {
+    let mut code = answers_queries(|activation| match &summary(activation)[0][..] {
+        "init" => turn([subscribe(1, "s")], [1]),
+        _ => Turn::default(),
+    });
+    let (_store, run, workflows) =
+        start_for_replays("read_replay_turns", TASK_TIMEOUT, &mut code).await;
+    for workflow in &workflows {
+        let query = UntypedQuery::<UntypedWorkflow>::new("q");
+        let answer = workflow.query(query, RawValue::empty(), Default::default());
+        let lang = async {
+            let mut activations = vec![];
+            for _ in 0..3 {
+                activations.push(step(&run.lang, &mut code).await);
+            }
+            activations
+        };
+        let (answer, replayed) = tokio::join!(answer, lang);
+        answer.unwrap();
+        assert_eq!(summaries(&replayed), [["init"], ["read 1"], ["query"]]);
+    }
 }
 
 // If the replay takes most of a Workflow Task, Core still delivers a page in it. Otherwise a run

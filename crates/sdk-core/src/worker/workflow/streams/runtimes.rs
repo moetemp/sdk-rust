@@ -1,8 +1,10 @@
 //! A Worker's Stream runtimes by Store name, and the settings for Core's calls to each Store.
 
+use super::replay::MAX_REPLAYS;
 use crate::worker::workflow::WFMachinesError;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use temporalio_streams::{StreamRuntime, proto::sdk::StreamRef};
+use tokio::sync::Semaphore;
 
 /// Maximum length of a Store name in bytes. Markers in History include the Store name, so this
 /// limit keeps them small.
@@ -54,6 +56,8 @@ pub struct StreamRuntimes {
     runtimes: Arc<HashMap<String, Arc<StreamRuntime>>>,
     settings: StreamSettings,
     store_settings: Arc<HashMap<String, StreamSettings>>,
+    /// The turns of the replays that read from each Store. See [`MAX_REPLAYS`].
+    replays: Arc<HashMap<String, Arc<Semaphore>>>,
 }
 
 impl StreamRuntimes {
@@ -90,7 +94,10 @@ impl StreamRuntimes {
                 });
             }
         }
+        let names = runtimes.keys().cloned();
+        let replays = names.map(|name| (name, Arc::new(Semaphore::new(MAX_REPLAYS))));
         Ok(Self {
+            replays: Arc::new(replays.collect()),
             runtimes: Arc::new(runtimes),
             settings: StreamSettings::default(),
             store_settings: Default::default(),
@@ -137,6 +144,11 @@ impl StreamRuntimes {
     /// Returns the runtime registered under `store`, if any.
     pub fn get(&self, store: &str) -> Option<&Arc<StreamRuntime>> {
         self.runtimes.get(store)
+    }
+
+    /// Returns the turns of the replays that read from `store`, if it has a runtime.
+    pub(super) fn replays(&self, store: &str) -> Option<&Arc<Semaphore>> {
+        self.replays.get(store)
     }
 
     /// Returns the settings for Core's calls to `store`, or the Worker's settings if `store` has no
